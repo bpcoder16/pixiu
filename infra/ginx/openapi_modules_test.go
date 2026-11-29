@@ -1,3 +1,5 @@
+//go:build with_openapi
+
 package ginx
 
 import (

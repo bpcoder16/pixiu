@@ -17,6 +17,13 @@ import (
 
 const TraceHeader = "PIXIU-Log-Id"
 
+// OpenAPIModule 声明一份命名 Swag 文档；Name 同时用作文档实例名和 URL 中的模块名。
+// Name 只允许 ASCII 字母、数字、下划线和连字符；Title 为空时使用 Name。
+type OpenAPIModule struct {
+	Name  string
+	Title string
+}
+
 // Config 只配置当前 Engine;回调须并发安全并快速完成。
 type Config struct {
 	// TrustedProxies 指定可信代理的 IP 或 CIDR;为空时不信任任何代理。
@@ -79,6 +86,7 @@ type RequestResult struct {
 
 type panicKey struct{}
 type abortKey struct{}
+type openAPIRouteKey struct{}
 
 // New 创建独立 Engine,默认关闭自动重定向,不改变 Gin 全局模式、Validator 或注册管理端点。
 func New(cfg Config) (*gin.Engine, error) {

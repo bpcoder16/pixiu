@@ -77,7 +77,7 @@ func main() {
 | 想做什么 | 使用的包 |
 | --- | --- |
 | 给标准 `http.Handler` 配置监听、超时和优雅关闭 | [`infra/httpserver`](infra/httpserver/doc.go) |
-| 创建 Gin 路由，记录访问日志，恢复 panic，按需启用 CORS 和 OpenAPI 文档页 | [`infra/ginx`](infra/ginx/doc.go) |
+| 创建 Gin 路由，记录访问日志，恢复 panic，按需启用 CORS，使用 `with_openapi` 构建文档页 | [`infra/ginx`](infra/ginx/doc.go) |
 | 复用 HTTP 连接池，自动记录每次下游调用的状态和耗时 | [`infra/httpcall`](infra/httpcall/doc.go) |
 | 接入 WebSocket，管理连接、心跳、收发队列和握手认证回调 | [`infra/websocketx`](infra/websocketx/doc.go) |
 | 签发和验证 JWT，在路由中间件中校验签名和声明 | [`infra/jwtx`](infra/jwtx/doc.go) |

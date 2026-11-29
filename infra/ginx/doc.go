@@ -65,7 +65,10 @@
 // 请求日志作用域、原组和业务中间件、Recovery 及独立 panic 日志仍执行；未匹配的 404/405 仍正常观察。
 // 不增加配置文件字段；与其他 Gin 路由一样，服务开始处理请求后不再注册。
 //
-// 直接使用本包时，OpenAPI 文档与 Stoplight Elements 由调用方显式注册，New 不自动启用；先 blank import 应用生成的文档包：
+// 使用 -tags=with_openapi 构建时，调用方可显式注册 OpenAPI 文档与 Stoplight Elements。
+// 将生成文档包的匿名导入放在带相同标签的 Go 文件中，使普通构建排除 Swag 依赖和页面资源。
+// 普通构建中显式调用 RegisterOpenAPI 将返回缺少构建标签的错误。
+// 以下示例在文档构建中注册默认模块。
 //
 //	if err := ginx.RegisterOpenAPI(&router.RouterGroup); err != nil {
 //		return err

@@ -1,3 +1,5 @@
+//go:build with_openapi
+
 package ginx
 
 import (
@@ -22,16 +24,7 @@ var elementsStyles []byte
 //go:embed openapi.js
 var elementsLoader []byte
 
-// OpenAPIModule 声明一份命名 Swag 文档；Name 同时用作文档实例名和 URL 中的模块名。
-// Name 只允许 ASCII 字母、数字、下划线和连字符；Title 为空时使用 Name。
-type OpenAPIModule struct {
-	Name  string
-	Title string
-}
-
 var openAPIModuleName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
-
-type openAPIRouteKey struct{}
 
 // RegisterOpenAPI 注册 Swag 文档与 Elements 页面。
 // 未传 modules 时提供默认文档的 /openapi/doc.json 和 /docs。
