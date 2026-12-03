@@ -33,15 +33,7 @@ func (l restyStderrLogger) write(level, format string, args ...any) {
 	_, _ = os.Stderr.Write(record)
 }
 
-func (c *Client) onBeforeRequest(r *resty.Client, req *resty.Request) error {
-	// Resty() 暴露原生指针，构造后修改的重试配置在发送前拒绝。
-	switches := 0
-	if c.cluster != nil {
-		switches = 1
-	}
-	if !validRetryConfig(r, switches) {
-		return errRestyRetry
-	}
+func (c *Client) onBeforeRequest(_ *resty.Client, req *resty.Request) error {
 	// 首次发送覆盖父请求的计时和路由，重试沿用，curl 预处理不计入。
 	if req.Attempt != 1 {
 		return nil

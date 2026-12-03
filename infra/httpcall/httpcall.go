@@ -114,6 +114,15 @@ func (c *Client) Resty() *resty.Client { return c.resty }
 
 // Request 创建带调用方 context 的 Resty 请求。业务使用返回值的 Get/Post/Put 等方法。
 // 每次调用必须创建新 Request；同一个 Request 不得重复或并发执行，集群模式最多换一次节点。
+// 检测到自定义 Resty 重试配置时会 panic。
 func (c *Client) Request(ctx context.Context) *resty.Request {
+	// Resty 在执行前置回调前已读取重试配置，必须在创建请求时检查。
+	switches := 0
+	if c.cluster != nil {
+		switches = 1
+	}
+	if !validRetryConfig(c.resty, switches) {
+		panic(errRestyRetry)
+	}
 	return c.resty.R().SetContext(ctx)
 }

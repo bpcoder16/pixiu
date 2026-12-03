@@ -385,18 +385,28 @@ func TestRejectRestyRetryConfig(t *testing.T) {
 }
 
 func TestRejectLateRestyRetryConfig(t *testing.T) {
-	for _, cluster := range []httpcall.Option{nil, httpcall.OptCluster(httpcall.ClusterConfig{
-		BaseURLs: []string{"https://one.test", "https://two.test"},
-	})} {
-		client := httpcall.New("late", cluster)
-		defer client.Close()
-		client.Resty().SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			t.Fatal("配置冲突时不能发出请求")
-			return nil, io.EOF
-		}))
-		client.Resty().SetRetryCount(3)
-		if _, err := client.Request(t.Context()).Get("/items"); err == nil || !strings.Contains(err.Error(), "Resty retry") {
-			t.Fatalf("发送前应拒绝冲突配置: %v", err)
+	for mode, opt := range map[string]httpcall.Option{
+		"普通": nil,
+		"集群": httpcall.OptCluster(httpcall.ClusterConfig{
+			BaseURLs: []string{"https://one.test", "https://two.test"},
+		}),
+	} {
+		for name, configure := range map[string]func(*resty.Client){
+			"次数":   func(r *resty.Client) { r.SetRetryCount(3) },
+			"负次数":  func(r *resty.Client) { r.SetRetryCount(-1) },
+			"追加条件": func(r *resty.Client) { r.AddRetryAfterErrorCondition() },
+		} {
+			t.Run(mode+"/"+name, func(t *testing.T) {
+				client := httpcall.New("late", opt)
+				defer client.Close()
+				configure(client.Resty())
+				defer func() {
+					if got := recover(); !strings.Contains(fmt.Sprint(got), "Resty retry") {
+						t.Fatalf("创建请求时应明确拒绝 Resty 重试配置: %v", got)
+					}
+				}()
+				client.Request(t.Context())
+			})
 		}
 	}
 }
