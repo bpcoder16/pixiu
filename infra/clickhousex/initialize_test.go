@@ -8,8 +8,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -45,19 +45,14 @@ func TestNewHTTPInitializationTimeout(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			host, portText, _ := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
-			port, _ := strconv.Atoi(portText)
 			start := time.Now()
 			client, err := New(Config{
 				Name:        "timeout",
 				InitTimeout: 100 * time.Millisecond,
-				Master: Endpoint{
-					Host:     host,
-					Port:     port,
-					Database: "default",
-					Username: "default",
-					Protocol: clickhouse.HTTP,
-				},
+				Nodes:       []Node{listenerNode(server.Listener)},
+				Database:    "default",
+				Username:    "default",
+				Protocol:    clickhouse.HTTP,
 			})
 			if client != nil {
 				_ = client.Close()
@@ -72,19 +67,100 @@ func TestNewHTTPInitializationTimeout(t *testing.T) {
 	}
 }
 
+func listenerNode(listener net.Listener) Node {
+	addr := listener.Addr().(*net.TCPAddr)
+	return Node{
+		Host: addr.IP.String(),
+		Port: addr.Port,
+	}
+}
+
+func TestHTTPNodeFailoverAndRecovery(t *testing.T) {
+	hello := encodeHTTPBlock(t,
+		[]string{"displayName()", "version()", "revision()", "timezone()"},
+		[]string{"String", "String", "UInt32", "String"},
+		"test", "25.1.1", uint32(clickhouse.ClientTCPProtocolVersion), "UTC",
+	)
+	ping := encodeHTTPBlock(t, []string{"1"}, []string{"UInt8"}, uint8(1))
+	var firstDown, secondDown atomic.Bool
+	newNode := func(down *atomic.Bool) Node {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if down.Load() {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			body, _ := io.ReadAll(r.Body)
+			query := r.URL.Query().Get("query")
+			if query == "" {
+				query = string(body)
+			}
+			switch {
+			case strings.HasPrefix(query, "SELECT displayName()"):
+				_, _ = w.Write(hello)
+			case query == "SELECT 1":
+				_, _ = w.Write(ping)
+			default:
+				t.Errorf("非预期查询: %s", query)
+				http.Error(w, "unexpected query", http.StatusBadRequest)
+			}
+		}))
+		t.Cleanup(server.Close)
+		return listenerNode(server.Listener)
+	}
+	cfg := Config{
+		Name:             "failover",
+		Database:         "default",
+		Username:         "default",
+		Protocol:         clickhouse.HTTP,
+		Nodes:            []Node{newNode(&firstDown), newNode(&secondDown)},
+		ConnOpenStrategy: ConnOpenInOrder,
+	}
+	firstDown.Store(true)
+	client, err := New(cfg)
+	if err != nil {
+		t.Fatalf("首节点不可用时应通过第二个节点初始化: %v", err)
+	}
+	defer client.Close()
+	pool, err := client.DB(t.Context()).DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 每次 Ping 都创建新连接，确保验证的是驱动建连选址。
+	pool.SetMaxIdleConns(0)
+	firstDown.Store(false)
+	secondDown.Store(true)
+	if err := pool.PingContext(t.Context()); err != nil {
+		t.Fatalf("首节点恢复后应可重新连接: %v", err)
+	}
+	firstDown.Store(true)
+	secondDown.Store(false)
+	if err := pool.PingContext(t.Context()); err != nil {
+		t.Fatalf("首节点再次故障时应切换至第二个节点: %v", err)
+	}
+	secondDown.Store(true)
+	if other, err := New(cfg); err == nil || other != nil {
+		if other != nil {
+			_ = other.Close()
+		}
+		t.Fatalf("全部节点不可用时应初始化失败: client=%v err=%v", other, err)
+	}
+}
+
 func TestNewNativeInitializationTimeout(t *testing.T) {
 	for _, stage := range []string{"handshake", "tls", "ping"} {
 		t.Run(stage, func(t *testing.T) {
-			endpoint := testNativeEndpoint(t, stage)
-			if stage == "tls" {
-				endpoint.TLS = &tls.Config{ServerName: "localhost"}
-			}
-			start := time.Now()
-			client, err := New(Config{
+			cfg := Config{
 				Name:        "timeout",
 				InitTimeout: 100 * time.Millisecond,
-				Master:      endpoint,
-			})
+				Nodes:       []Node{testNativeNode(t, stage)},
+				Database:    "default",
+				Username:    "default",
+			}
+			if stage == "tls" {
+				cfg.TLS = &tls.Config{ServerName: "localhost"}
+			}
+			start := time.Now()
+			client, err := New(cfg)
 			if client != nil {
 				_ = client.Close()
 			}
@@ -98,25 +174,30 @@ func TestNewNativeInitializationTimeout(t *testing.T) {
 	}
 }
 
-func TestNewNativeReleasesInitializationContext(t *testing.T) {
+func TestNativeFailoverReleasesInitializationContext(t *testing.T) {
 	client, err := New(Config{
-		Name:   "startup",
-		Master: testNativeEndpoint(t, ""),
+		Name:             "startup",
+		Nodes:            []Node{testNativeNode(t, "disconnect"), testNativeNode(t, "")},
+		Database:         "default",
+		Username:         "default",
+		ConnOpenStrategy: ConnOpenInOrder,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	pool, err := client.MasterDB(context.Background()).DB()
+	pool, err := client.DB(t.Context()).DB()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := pool.PingContext(context.Background()); err != nil {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := pool.PingContext(ctx); err != nil {
 		t.Fatalf("初始化 context 取消后关闭了正常连接: %v", err)
 	}
 }
 
-func testNativeEndpoint(t *testing.T, stallAt string) Endpoint {
+func testNativeNode(t *testing.T, stage string) Node {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -130,12 +211,15 @@ func testNativeEndpoint(t *testing.T, stallAt string) Endpoint {
 		}
 		defer conn.Close()
 		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-		if stallAt == "handshake" || stallAt == "tls" {
+		if stage == "handshake" || stage == "tls" {
 			_, _ = io.Copy(io.Discard, conn)
 			return
 		}
 		reader := chproto.NewReader(conn)
 		if packet, err := reader.ReadByte(); err != nil || packet != proto.ClientHello {
+			return
+		}
+		if stage == "disconnect" {
 			return
 		}
 		if _, err := reader.Str(); err != nil {
@@ -169,7 +253,7 @@ func testNativeEndpoint(t *testing.T, stallAt string) Endpoint {
 			if err != nil || packet != proto.ClientPing {
 				return
 			}
-			if stallAt == "ping" {
+			if stage == "ping" {
 				_, _ = io.Copy(io.Discard, conn)
 				return
 			}
@@ -178,12 +262,5 @@ func testNativeEndpoint(t *testing.T, stallAt string) Endpoint {
 			}
 		}
 	}()
-	host, portText, _ := net.SplitHostPort(listener.Addr().String())
-	port, _ := strconv.Atoi(portText)
-	return Endpoint{
-		Host:     host,
-		Port:     port,
-		Database: "default",
-		Username: "default",
-	}
+	return listenerNode(listener)
 }

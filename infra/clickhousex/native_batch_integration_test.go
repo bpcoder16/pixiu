@@ -50,15 +50,15 @@ func TestNativeCreateInBatches(t *testing.T) {
 	}
 	client, err := New(Config{
 		Name: "native-batch-test",
-		Master: Endpoint{
-			Host:     host,
-			Port:     port,
-			Database: opts.Auth.Database,
-			Username: opts.Auth.Username,
-			Password: opts.Auth.Password,
-			TLS:      opts.TLS,
-			Pool:     Pool{MaxOpenConns: 1},
-		},
+		Nodes: []Node{{
+			Host: host,
+			Port: port,
+		}},
+		Database: opts.Auth.Database,
+		Username: opts.Auth.Username,
+		Password: opts.Auth.Password,
+		TLS:      opts.TLS,
+		Pool:     Pool{MaxOpenConns: 1},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -70,7 +70,7 @@ func TestNativeCreateInBatches(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	db := client.MasterDB(ctx)
+	db := client.DB(ctx)
 	if err := db.Exec("CREATE TABLE " + nativeBatchTable + ` (
 		id UInt64,
 		sampled_at DateTime64(9, 'UTC'),
@@ -84,7 +84,7 @@ func TestNativeCreateInBatches(t *testing.T) {
 	t.Cleanup(func() {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := client.MasterDB(cleanupCtx).Exec("DROP TABLE " + nativeBatchTable).Error; err != nil {
+		if err := client.DB(cleanupCtx).Exec("DROP TABLE " + nativeBatchTable).Error; err != nil {
 			t.Error(err)
 		}
 	})

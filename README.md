@@ -89,7 +89,8 @@ func main() {
 
 | 想做什么 | 使用的包 |
 | --- | --- |
-| 管理 GORM 连接池，显式选择 MySQL、PostgreSQL 或 ClickHouse 的主从会话 | [`infra/mysqlx`](infra/mysqlx/doc.go)、[`infra/postgresqlx`](infra/postgresqlx/doc.go)、[`infra/clickhousex`](infra/clickhousex/doc.go) |
+| 管理 GORM 连接池，显式选择 MySQL 或 PostgreSQL 的主从会话 | [`infra/mysqlx`](infra/mysqlx/doc.go)、[`infra/postgresqlx`](infra/postgresqlx/doc.go) |
+| 通过 GORM 读写 ClickHouse，多个节点共享一个连接池 | [`infra/clickhousex`](infra/clickhousex/doc.go) |
 | 打开 SQLite 文件或内存数据库 | [`infra/sqlitex`](infra/sqlitex/doc.go) |
 | 给数据访问层注入主从会话，或对包含通配符的原文做 LIKE 匹配 | [`infra/gormx`](infra/gormx/doc.go) |
 | 迁移应用登记的 GORM 模型，按记录数校准 SQL 种子数据 | [`infra/schemamigrate`](infra/schemamigrate/doc.go) |

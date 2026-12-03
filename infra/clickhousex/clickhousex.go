@@ -9,6 +9,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
@@ -17,16 +18,40 @@ import (
 	"gorm.io/gorm"
 )
 
-// Pool 配置单个端点的连接池。零值分别采用 100、min(10, MaxOpenConns)、
+// Pool 配置所有节点共享的连接池。零值分别采用 100、min(10, MaxOpenConns)、
 // 3 分钟和 1 分钟；负值无效，空闲数不能超过打开数。
 type Pool = gormcore.PoolConfig
 
-// Endpoint 表示一个 ClickHouse 主库或从库的连接配置。
-type Endpoint struct {
+// Node 表示一个可供驱动建连的 ClickHouse 地址。
+type Node struct {
 	// Host 是必填的主机名或 IP 地址，不包含端口。
 	Host string
 	// Port 是服务端端口，零值时原生协议使用 9000，HTTP 使用 8123；TLS 端口应显式设置。
 	Port int
+}
+
+// ConnOpenStrategy 指定新建连接时驱动选择节点的策略。
+type ConnOpenStrategy string
+
+const (
+	// ConnOpenRoundRobin 是默认策略。每次新建连接时轮换起始节点，失败后循环尝试其余节点。
+	ConnOpenRoundRobin ConnOpenStrategy = "round_robin"
+	// ConnOpenInOrder 每次新建连接都从首个节点开始，失败后按配置顺序尝试后续节点。
+	ConnOpenInOrder ConnOpenStrategy = "in_order"
+	// ConnOpenRandom 在每次建连尝试时随机选择节点，可能重复选中同一节点。
+	ConnOpenRandom ConnOpenStrategy = "random"
+)
+
+// Config 配置一个逻辑 ClickHouse 数据库，所有节点共用认证、协议和池参数。
+type Config struct {
+	// Name 是必填的逻辑库名，用作日志中的下游标识。
+	Name string
+	// Nodes 至少包含一个地址，各节点应能处理相同的读写请求。
+	Nodes []Node
+	// ConnOpenStrategy 默认轮换建连起点，复用连接时不会重新选择节点。
+	ConnOpenStrategy ConnOpenStrategy
+	// InitTimeout 限制建连和验活的总耗时，零值默认 10 秒。
+	InitTimeout time.Duration
 	// Database 是必填的数据库名。
 	Database string
 	// Username 是必填的数据库用户名。
@@ -45,20 +70,8 @@ type Endpoint struct {
 	Settings clickhouse.Settings
 	// Compression 指定驱动压缩选项；创建客户端后不得修改。
 	Compression *clickhouse.Compression
-	// Pool 是此端点的连接池配置，零值使用 Pool 的默认值。
+	// Pool 是共享连接池配置，零值使用 Pool 的默认值。
 	Pool Pool
-}
-
-// Config 配置一个逻辑 ClickHouse 数据库及其日志行为。
-type Config struct {
-	// InitTimeout 限制全部端点连接、验活和版本探测的总耗时；零值默认 10 秒，负值无效。
-	InitTimeout time.Duration
-	// Name 是必填的逻辑库名，用作日志中的下游标识。
-	Name string
-	// Master 是必填的主库连接配置，MasterDB 使用它。
-	Master Endpoint
-	// Slaves 是可选的从库配置；SlaveDB 轮询选择，未配置时回退主库。
-	Slaves []Endpoint
 	// SlowThreshold 零值为 200 毫秒，严格超过时记录 Warn。
 	SlowThreshold time.Duration
 	// LogSQL 控制正常查询的 Info SQL 日志；错误和慢查询始终记录 SQL。
@@ -67,20 +80,22 @@ type Config struct {
 	InterpolateSQL bool
 }
 
-// Client 持有一个主库和零个或多个从库的 GORM 连接池。
+// Client 持有一个 GORM 实例和所有节点共享的连接池。
 type Client struct {
-	cluster gormcore.Cluster
+	db       *gorm.DB
+	pool     *sql.DB
+	close    sync.Once
+	closeErr error
 }
 
-type preparedEndpoint struct {
-	name    string
+type preparedConfig struct {
 	options clickhouse.Options
 	pool    Pool
 }
 
-// New 创建并验活全部端点；全部端点共用 InitTimeout 预算，失败时关闭已创建的连接池。
-// 客户端由调用方通过 Close 显式关闭，查询时再传入操作 context。
-func New(cfg Config) (client *Client, err error) {
+// New 创建独立客户端，在 InitTimeout 内完成一次连接池验活。
+// 调用方使用完毕后须调用 Close。
+func New(cfg Config) (*Client, error) {
 	if strings.TrimSpace(cfg.Name) == "" {
 		return nil, errors.New("clickhousex: empty database name")
 	}
@@ -97,69 +112,100 @@ func New(cfg Config) (client *Client, err error) {
 		cfg.SlowThreshold = 200 * time.Millisecond
 	}
 
-	master, err := prepare(cfg.Master, "master")
+	prepared, err := prepare(cfg)
 	if err != nil {
 		return nil, err
 	}
-	slaves := make([]preparedEndpoint, len(cfg.Slaves))
-	for i, slave := range cfg.Slaves {
-		slaves[i], err = prepare(slave, "slave-"+strconv.Itoa(i+1))
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.InitTimeout)
 	defer cancel()
-	c := &Client{}
-	if err := gormcore.BuildCluster(ctx, &c.cluster, master, slaves, func(ctx context.Context, endpoint preparedEndpoint) (*gorm.DB, *sql.DB, error) {
-		return open(ctx, cfg, endpoint)
-	}); err != nil {
-		return nil, err
+	connector := clickhouse.Connector(&prepared.options)
+	if prepared.options.Protocol == clickhouse.Native {
+		connector = nativeConnector{Connector: connector, options: prepared.options}
 	}
-	return c, nil
+	sqlDB := sql.OpenDB(connector)
+	if err = gormcore.ConfigureAndPing(ctx, sqlDB, prepared.pool); err != nil {
+		return nil, fmt.Errorf("clickhousex: ping: %w", err)
+	}
+
+	// 跳过方言版本探测，初始化只执行驱动连接与验活。
+	// 保留默认事务：方言通过 Prepare/Exec 追加批次，驱动在 Commit 时才发送。
+	db, err := gormcore.Open(sqlDB, gormclickhouse.New(gormclickhouse.Config{
+		Conn:                      sqlDB,
+		SkipInitializeWithVersion: true,
+	}), newTraceLogger(cfg))
+	if err != nil {
+		return nil, fmt.Errorf("clickhousex: initialize: %w", err)
+	}
+	return &Client{
+		db:   db,
+		pool: sqlDB,
+	}, nil
 }
 
-func prepare(endpoint Endpoint, name string) (preparedEndpoint, error) {
-	if endpoint.Host == "" || endpoint.Database == "" || endpoint.Username == "" {
-		return preparedEndpoint{}, fmt.Errorf("clickhousex: endpoint %q requires host, database and username", name)
+func prepare(cfg Config) (preparedConfig, error) {
+	if len(cfg.Nodes) == 0 {
+		return preparedConfig{}, errors.New("clickhousex: at least one node is required")
 	}
-	if endpoint.Protocol != clickhouse.Native && endpoint.Protocol != clickhouse.HTTP {
-		return preparedEndpoint{}, fmt.Errorf("clickhousex: endpoint %q has invalid protocol", name)
+	if strings.TrimSpace(cfg.Database) == "" || strings.TrimSpace(cfg.Username) == "" {
+		return preparedConfig{}, errors.New("clickhousex: database and username are required")
 	}
-	if endpoint.Port < 0 || endpoint.Port > 65535 {
-		return preparedEndpoint{}, fmt.Errorf("clickhousex: endpoint %q has invalid port", name)
+	if cfg.DialTimeout < 0 || cfg.ReadTimeout < 0 {
+		return preparedConfig{}, errors.New("clickhousex: negative timeout")
 	}
-	if endpoint.DialTimeout < 0 || endpoint.ReadTimeout < 0 {
-		return preparedEndpoint{}, fmt.Errorf("clickhousex: endpoint %q has negative timeout", name)
+	var defaultPort int
+	switch cfg.Protocol {
+	case clickhouse.Native:
+		defaultPort = 9000
+	case clickhouse.HTTP:
+		defaultPort = 8123
+	default:
+		return preparedConfig{}, errors.New("clickhousex: invalid protocol")
 	}
-	pool, err := normalizePool(endpoint.Pool)
-	if err != nil {
-		return preparedEndpoint{}, fmt.Errorf("clickhousex: endpoint %q: %w", name, err)
+	var strategy clickhouse.ConnOpenStrategy
+	switch cfg.ConnOpenStrategy {
+	case "", ConnOpenRoundRobin:
+		strategy = clickhouse.ConnOpenRoundRobin
+	case ConnOpenInOrder:
+		strategy = clickhouse.ConnOpenInOrder
+	case ConnOpenRandom:
+		strategy = clickhouse.ConnOpenRandom
+	default:
+		return preparedConfig{}, errors.New("clickhousex: invalid connection strategy")
 	}
-	port := endpoint.Port
-	if port == 0 {
-		port = 9000
-		if endpoint.Protocol == clickhouse.HTTP {
-			port = 8123
+
+	addresses := make([]string, len(cfg.Nodes))
+	for i, node := range cfg.Nodes {
+		if strings.TrimSpace(node.Host) == "" {
+			return preparedConfig{}, fmt.Errorf("clickhousex: node %d requires host", i+1)
 		}
+		if node.Port < 0 || node.Port > 65535 {
+			return preparedConfig{}, fmt.Errorf("clickhousex: node %d has invalid port", i+1)
+		}
+		if node.Port == 0 {
+			node.Port = defaultPort
+		}
+		addresses[i] = net.JoinHostPort(node.Host, strconv.Itoa(node.Port))
+	}
+	pool, err := normalizePool(cfg.Pool)
+	if err != nil {
+		return preparedConfig{}, fmt.Errorf("clickhousex: %w", err)
 	}
 	options := clickhouse.Options{
-		Protocol: endpoint.Protocol,
-		Addr:     []string{net.JoinHostPort(endpoint.Host, strconv.Itoa(port))},
+		Protocol:         cfg.Protocol,
+		Addr:             addresses,
+		ConnOpenStrategy: strategy,
 		Auth: clickhouse.Auth{
-			Database: endpoint.Database,
-			Username: endpoint.Username,
-			Password: endpoint.Password,
+			Database: cfg.Database,
+			Username: cfg.Username,
+			Password: cfg.Password,
 		},
-		TLS:         endpoint.TLS,
-		DialTimeout: endpoint.DialTimeout,
-		ReadTimeout: endpoint.ReadTimeout,
-		Settings:    endpoint.Settings,
-		Compression: endpoint.Compression,
+		TLS:         cfg.TLS,
+		DialTimeout: cfg.DialTimeout,
+		ReadTimeout: cfg.ReadTimeout,
+		Settings:    cfg.Settings,
+		Compression: cfg.Compression,
 	}
-	return preparedEndpoint{
-		name:    name,
+	return preparedConfig{
 		options: options,
 		pool:    pool,
 	}, nil
@@ -174,46 +220,19 @@ func normalizePool(pool Pool) (Pool, error) {
 	})
 }
 
-func open(ctx context.Context, cfg Config, prepared preparedEndpoint) (*gorm.DB, *sql.DB, error) {
-	connector := clickhouse.Connector(&prepared.options)
-	if prepared.options.Protocol == clickhouse.Native {
-		connector = nativeConnector{Connector: connector, options: prepared.options}
-	}
-	sqlDB := sql.OpenDB(connector)
-	if err := gormcore.ConfigureAndPing(ctx, sqlDB, prepared.pool); err != nil {
-		return nil, nil, fmt.Errorf("clickhousex: ping endpoint %q: %w", prepared.name, err)
-	}
-
-	// 跳过方言版本探测，初始化只执行驱动连接与验活。
-	// 保留默认事务：方言通过 Prepare/Exec 追加批次，驱动在 Commit 时才发送。
-	db, err := gormcore.Open(sqlDB, gormclickhouse.New(gormclickhouse.Config{
-		Conn:                      sqlDB,
-		SkipInitializeWithVersion: true,
-	}), newTraceLogger(cfg, prepared.name))
-	if err != nil {
-		return nil, nil, fmt.Errorf("clickhousex: initialize endpoint %q: %w", prepared.name, err)
-	}
-	return db, sqlDB, nil
-}
-
-// MasterDB 返回绑定 ctx 的主库会话。
+// DB 返回绑定 ctx 的 GORM 会话，读写共用连接池。
 // 跨批写入请使用 [Client.CreateInBatches]，避免 GORM 拆批共用事务导致漏写。
-func (c *Client) MasterDB(ctx context.Context) *gorm.DB {
+func (c *Client) DB(ctx context.Context) *gorm.DB {
 	if ctx == nil {
 		panic("clickhousex: nil context")
 	}
-	return c.cluster.Master(ctx)
+	return c.db.WithContext(ctx)
 }
 
-// SlaveDB 返回绑定 ctx 的从库会话；未配置从库时使用主库。
-func (c *Client) SlaveDB(ctx context.Context) *gorm.DB {
-	if ctx == nil {
-		panic("clickhousex: nil context")
-	}
-	return c.cluster.Slave(ctx)
-}
-
-// Close 关闭所有连接池；重复调用返回首次关闭结果。
+// Close 关闭连接池，重复调用返回首次关闭结果。
 func (c *Client) Close() error {
-	return c.cluster.Close()
+	c.close.Do(func() {
+		c.closeErr = c.pool.Close()
+	})
+	return c.closeErr
 }

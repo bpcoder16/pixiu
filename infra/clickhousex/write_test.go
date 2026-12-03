@@ -61,9 +61,9 @@ func TestCreateSendsBatchAndReturnsCommitError(t *testing.T) {
 				events = append(events, event{ID: id})
 			}
 			if len(events) == 1 {
-				err = client.MasterDB(ctx).Create(&events[0]).Error
+				err = client.DB(ctx).Create(&events[0]).Error
 			} else {
-				err = client.MasterDB(ctx).Create(&events).Error
+				err = client.DB(ctx).Create(&events).Error
 			}
 			if tc.reject {
 				if err == nil || !strings.Contains(err.Error(), "insert rejected") {
@@ -95,7 +95,7 @@ func TestSinglePreparedBatchCanRollbackAndCommit(t *testing.T) {
 	client := newHTTPWriteClient(t, func(_ http.ResponseWriter, ids []uint64) {
 		writes <- ids
 	})
-	db := client.MasterDB(t.Context())
+	db := client.DB(t.Context())
 	tx := db.Begin()
 	if err := tx.Create(&event{ID: 1}).Error; err != nil {
 		t.Fatal(err)
@@ -279,13 +279,13 @@ func newHTTPWriteClient(t *testing.T, onWrite func(http.ResponseWriter, []uint64
 	}
 	client, err := New(Config{
 		Name: "write-test",
-		Master: Endpoint{
-			Host:     host,
-			Port:     port,
-			Database: "default",
-			Username: "default",
-			Protocol: clickhouse.HTTP,
-		},
+		Nodes: []Node{{
+			Host: host,
+			Port: port,
+		}},
+		Database: "default",
+		Username: "default",
+		Protocol: clickhouse.HTTP,
 	})
 	if err != nil {
 		t.Fatal(err)

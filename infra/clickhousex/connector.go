@@ -21,6 +21,12 @@ func (c nativeConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	var rawConn net.Conn
 	var stop func() bool
 	options.DialContext = func(dialCtx context.Context, addr string) (net.Conn, error) {
+		// 同一次 Connect 可能依次尝试多个地址，先释放上次握手失败的连接。
+		if stop != nil {
+			stop()
+			stop = nil
+			_ = rawConn.Close()
+		}
 		timeout := options.DialTimeout
 		if timeout == 0 {
 			timeout = 30 * time.Second // 与 ClickHouse 驱动的默认建连超时一致。

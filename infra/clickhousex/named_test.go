@@ -14,7 +14,7 @@ func testNamedClient(t *testing.T) (*Client, *sql.DB) {
 		Addr: []string{"127.0.0.1:9000"},
 	})
 	t.Cleanup(func() { _ = pool.Close() })
-	return newTestClientWithPool(t, pool), pool
+	return &Client{pool: pool}, pool
 }
 
 func assertNamedPanic(t *testing.T, want string, lookup func()) {
@@ -36,7 +36,7 @@ func TestNewNamedFailureDoesNotReserveName(t *testing.T) {
 	}
 	name := t.Name()
 	if _, err := NewNamed(Config{Name: name}); err == nil {
-		t.Fatal("无效端点配置被接受")
+		t.Fatal("无效节点配置被接受")
 	}
 	assertNamedPanic(t, fmt.Sprintf("clickhousex: client %q is not registered", name), func() {
 		Named(name)

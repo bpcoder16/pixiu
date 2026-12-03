@@ -1,7 +1,7 @@
-// Package clickhousex 提供基于 GORM 的 ClickHouse 连接池、显式主从选择和统一查询日志。
+// Package clickhousex 提供基于 GORM 的 ClickHouse 多节点连接池和统一查询日志。
 //
 // 创建入口只接收 Config，客户端由应用通过 Close 或 CloseAll 显式关闭。
-// InitTimeout 为全部主从端点共用的初始化超时，默认 10 秒；实际操作仍由请求 context 控制。
+// 各节点共用 InitTimeout 初始化预算，默认 10 秒。实际操作由请求 context 控制。
 // 应用启动时创建客户端，查询时传入请求 context；以下示例需导入
 // github.com/ClickHouse/clickhouse-go/v2 和
 // github.com/bpcoder16/pixiu/infra/clickhousex：
@@ -9,24 +9,29 @@
 //	client, err := clickhousex.New(clickhousex.Config{
 //	    Name: "analytics",
 //	    LogSQL: true,
-//	    Master: clickhousex.Endpoint{
-//	        Host: "clickhouse.example.com",
-//	        Port: 9000,
-//	        Database: "analytics",
-//	        Username: dbUser,
-//	        Password: dbPassword,
-//	        Settings: clickhouse.Settings{
-//	            "session_timezone": "UTC",
-//	        },
+//	    Nodes: []clickhousex.Node{
+//	        {Host: "clickhouse-01.example.com"},
+//	        {Host: "clickhouse-02.example.com"},
+//	    },
+//	    Database: "analytics",
+//	    Username: dbUser,
+//	    Password: dbPassword,
+//	    Settings: clickhouse.Settings{
+//	        "session_timezone": "UTC",
 //	    },
 //	})
 //	if err != nil {
 //	    return err
 //	}
 //	defer client.Close() // 应用退出时在 logit.Close 前调用
-//	return client.SlaveDB(ctx).Where("user_id = ?", id).Find(&events).Error
+//	return client.DB(ctx).Where("user_id = ?", id).Find(&events).Error
 //
-// session_timezone 控制服务端查询使用的会话时区；多个端点需分别配置。
+// 各节点应是可互换的读写入口，例如同一分片的副本或提供相同分布式表的节点。
+// 一个客户端共用一个连接池。驱动新建连接时默认轮换起始节点，建连失败后可在剩余
+// 时间内尝试其他地址。连接池会复用连接，副本异步复制可能导致写后读取存在延迟。
+// 建连后的 Ping 或 SQL 仍可能失败。模块不额外重放请求。
+//
+// session_timezone 控制所有节点上查询使用的会话时区。
 // 时间列需要固定时区时，应在表结构中声明 DateTime('UTC') 或 DateTime64(3, 'UTC')。
 // 会话设置不保证 Go 返回值的 time.Time.Location 为 UTC。
 // ClickHouse 没有 MySQL 式的连接字符集配置；文本建议使用 UTF-8。
@@ -55,11 +60,10 @@
 //	// 停止使用命名客户端的任务后，统一关闭连接池，最后关闭日志。
 //	return stack.Close()
 //
-// 从库可接受延迟的查询使用 SlaveDB；写入及要求最新数据的查询使用 MasterDB。
 // Create 依赖默认事务的 Commit 发送批次，不要设置 SkipDefaultTransaction=true。
 // 提交错误由 Create.Error 返回；此机制不提供 MySQL 式的多语句回滚保证。
 //
-// 单条或单批写入使用 client.MasterDB(ctx).Create(&rows)。当前 ClickHouse 驱动在同一事务中
+// 单条或单批写入使用 client.DB(ctx).Create(&rows)。当前 ClickHouse 驱动在同一事务中
 // 只保留最后一次 Prepare 的发送操作。直接用 GORM 的 CreateInBatches、Session.CreateBatchSize
 // 拆批，或在同一事务内多次 Create，可能返回成功却只写入最后一批，也可能收到协议错误。
 // 跨批写入请使用 [Client.CreateInBatches]。以下示例还需导入 fmt，rows 为模型切片。
@@ -81,7 +85,7 @@
 //	if _, err := clickhousex.NewDefault(cfg); err != nil {
 //	    return err
 //	}
-//	return clickhousex.Default().SlaveDB(ctx).Find(&events).Error
+//	return clickhousex.Default().DB(ctx).Find(&events).Error
 //
 // 启动阶段由调用方串行调用 NewNamed 和 NewDefault，不并发初始化。
 // Name 仍必填；Default() 与 Named(cfg.Name) 返回同一实例，New 和 NewNamed

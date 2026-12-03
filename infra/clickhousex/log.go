@@ -14,7 +14,7 @@ import (
 
 const downstreamClickHouseMessage = "ClickHouse"
 
-// traceLogger 为 ClickHouse 提供 GORM Logger 入口、主从端点标识和服务端错误码。
+// traceLogger 为 ClickHouse 提供 GORM Logger 入口和服务端错误码。
 type traceLogger struct {
 	*gormcore.Logger
 }
@@ -22,12 +22,11 @@ type traceLogger struct {
 var _ logger.Interface = (*traceLogger)(nil)
 var _ gorm.ParamsFilter = (*traceLogger)(nil)
 
-func newTraceLogger(cfg Config, endpoint string) *traceLogger {
+func newTraceLogger(cfg Config) *traceLogger {
 	return &traceLogger{Logger: gormcore.New(gormcore.Config{
 		Message:        downstreamClickHouseMessage,
 		Name:           cfg.Name,
 		DurationPrefix: downstreamClickHouseMessage + "_" + cfg.Name,
-		Endpoint:       endpoint,
 		SlowThreshold:  cfg.SlowThreshold,
 		LogSQL:         cfg.LogSQL,
 		InterpolateSQL: cfg.InterpolateSQL,

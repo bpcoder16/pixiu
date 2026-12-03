@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -50,6 +49,9 @@ func parseRecords(t *testing.T, buf *bytes.Buffer) []map[string]any {
 			t.Fatalf("解析日志: %v", err)
 		}
 		if details, ok := record[logit.DownstreamDetailsKey].(map[string]any); ok {
+			if _, exists := details["endpoint"]; exists {
+				t.Fatalf("单池日志不应标记节点角色: %v", record)
+			}
 			if _, exists := details["endpoint_type"]; exists {
 				t.Fatalf("GORM 日志不应包含 endpoint_type: %v", record)
 			}
@@ -61,9 +63,14 @@ func parseRecords(t *testing.T, buf *bytes.Buffer) []map[string]any {
 
 func TestPrepareConnectionAndPool(t *testing.T) {
 	tlsConfig := &tls.Config{ServerName: "clickhouse.example.com"}
-	prepared, err := prepare(Endpoint{
-		Host:        "::1",
-		Port:        8443,
+	prepared, err := prepare(Config{
+		Nodes: []Node{
+			{
+				Host: "::1",
+				Port: 8443,
+			},
+			{Host: "backup"},
+		},
 		Database:    "analytics",
 		Username:    "reader",
 		Password:    "secret",
@@ -76,12 +83,12 @@ func TestPrepareConnectionAndPool(t *testing.T) {
 		},
 		Compression: &clickhouse.Compression{Method: clickhouse.CompressionLZ4},
 		Pool:        Pool{MaxOpenConns: 3},
-	}, "master")
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	opts := prepared.options
-	if prepared.name != "master" || len(opts.Addr) != 1 || opts.Addr[0] != "[::1]:8443" ||
+	if len(opts.Addr) != 2 || opts.Addr[1] != "backup:8123" || opts.Addr[0] != "[::1]:8443" ||
 		opts.Auth.Database != "analytics" || opts.Auth.Username != "reader" || opts.Auth.Password != "secret" ||
 		opts.Protocol != clickhouse.HTTP || opts.TLS != tlsConfig ||
 		opts.DialTimeout != 2*time.Second || opts.ReadTimeout != 3*time.Second ||
@@ -89,22 +96,22 @@ func TestPrepareConnectionAndPool(t *testing.T) {
 		prepared.pool.MaxOpenConns != 3 || prepared.pool.MaxIdleConns != 3 {
 		t.Fatal("ClickHouse 驱动配置映射错误")
 	}
-	defaults, err := prepare(Endpoint{
-		Host:     "localhost",
+	defaults, err := prepare(Config{
+		Nodes:    []Node{{Host: "localhost"}},
 		Database: "analytics",
 		Username: "reader",
-	}, "slave-1")
+	})
 	if err != nil || defaults.options.Addr[0] != "localhost:9000" || defaults.pool.MaxOpenConns != 100 ||
 		defaults.pool.MaxIdleConns != 10 || defaults.pool.ConnMaxLifetime != 3*time.Minute ||
 		defaults.pool.ConnMaxIdleTime != time.Minute {
 		t.Fatalf("原生协议与连接池默认值错误: %+v err=%v", defaults, err)
 	}
-	httpDefault, err := prepare(Endpoint{
-		Host:     "localhost",
+	httpDefault, err := prepare(Config{
+		Nodes:    []Node{{Host: "localhost"}},
 		Database: "analytics",
 		Username: "reader",
 		Protocol: clickhouse.HTTP,
-	}, "slave-2")
+	})
 	if err != nil || httpDefault.options.Addr[0] != "localhost:8123" {
 		t.Fatalf("HTTP 默认端口错误: %+v err=%v", httpDefault, err)
 	}
@@ -114,96 +121,55 @@ func TestNewRejectsInvalidConfig(t *testing.T) {
 	if _, err := New(Config{Name: " \t "}); err == nil || err.Error() != "clickhousex: empty database name" {
 		t.Fatalf("仅含空白的逻辑库名未被拒绝: %v", err)
 	}
-	valid := Endpoint{
-		Host:     "127.0.0.1",
+	valid := Config{
+		Name:     "analytics",
+		Nodes:    []Node{{Host: "127.0.0.1"}},
 		Database: "analytics",
 		Username: "reader",
 		Password: "secret",
 	}
-	cases := []Config{
-		{Name: "timeout", Master: valid, InitTimeout: -time.Second},
-		{},
-		{
-			Name: "analytics",
-			Master: Endpoint{
-				Database: "analytics",
-				Username: "reader",
-			},
-		},
-		{
-			Name: "analytics",
-			Master: Endpoint{
-				Host:     "127.0.0.1",
-				Username: "reader",
-			},
-		},
-		{
-			Name: "analytics",
-			Master: Endpoint{
-				Host:     "127.0.0.1",
-				Database: "analytics",
-			},
-		},
-		{
-			Name: "analytics",
-			Master: Endpoint{
-				Host:     "127.0.0.1",
-				Database: "analytics",
-				Username: "reader",
-				Port:     65536,
-			},
-		},
-		{
-			Name: "analytics",
-			Master: Endpoint{
-				Host:        "127.0.0.1",
-				Database:    "analytics",
-				Username:    "reader",
-				ReadTimeout: -time.Second,
-			},
-		},
-		{
-			Name: "analytics",
-			Master: Endpoint{
-				Host:     "127.0.0.1",
-				Database: "analytics",
-				Username: "reader",
-				Pool:     Pool{MaxOpenConns: -1},
-			},
-		},
-		{
-			Name:   "analytics",
-			Master: valid,
-			Slaves: []Endpoint{{
-				Host:     "127.0.0.1",
-				Username: "reader",
-			}},
-		},
-		{
-			Name:          "analytics",
-			Master:        valid,
-			SlowThreshold: -time.Second,
-		},
-	}
-	for _, cfg := range cases {
+	for _, tc := range []struct {
+		change func(*Config)
+		want   string
+	}{
+		{func(c *Config) { c.InitTimeout = -time.Second }, "initialization timeout"},
+		{func(c *Config) { c.Nodes = nil }, "node"},
+		{func(c *Config) { c.Nodes = append(c.Nodes, Node{Host: "  "}) }, "node 2"},
+		{func(c *Config) { c.Nodes = []Node{{Host: "localhost", Port: 65536}} }, "port"},
+		{func(c *Config) { c.Username = "" }, "username"},
+		{func(c *Config) { c.Database = "" }, "database"},
+		{func(c *Config) { c.Protocol = 99 }, "protocol"},
+		{func(c *Config) { c.ConnOpenStrategy = "unknown" }, "strategy"},
+		{func(c *Config) { c.ReadTimeout = -time.Second }, "timeout"},
+		{func(c *Config) { c.DialTimeout = -time.Second }, "timeout"},
+		{func(c *Config) { c.Pool.MaxOpenConns = -1 }, "pool"},
+		{func(c *Config) { c.SlowThreshold = -time.Second }, "slow threshold"},
+	} {
+		cfg := valid
+		tc.change(&cfg)
 		client, err := New(cfg)
-		if err == nil || client != nil || strings.Contains(err.Error(), "secret") {
-			t.Fatalf("无效配置未正确拒绝或泄露密码: client=%v err=%v", client, err)
+		if err == nil || client != nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("无效配置应返回包含 %q 的错误且隐藏密码: %v", tc.want, err)
 		}
 	}
-	_, err := New(Config{
-		Name:   "analytics",
-		Master: valid,
-		Slaves: []Endpoint{
-			valid,
-			{
-				Host:     "127.0.0.1",
-				Username: "reader",
-			},
-		},
-	})
-	if err == nil || !strings.Contains(err.Error(), `endpoint "slave-2"`) {
-		t.Fatalf("从库错误缺少端点序号: %v", err)
+}
+
+func TestConnectionStrategies(t *testing.T) {
+	for strategy, want := range map[ConnOpenStrategy]clickhouse.ConnOpenStrategy{
+		"":            clickhouse.ConnOpenRoundRobin,
+		"round_robin": clickhouse.ConnOpenRoundRobin,
+		"in_order":    clickhouse.ConnOpenInOrder,
+		"random":      clickhouse.ConnOpenRandom,
+	} {
+		prepared, err := prepare(Config{
+			Nodes:            []Node{{Host: "localhost"}},
+			Database:         "default",
+			Username:         "default",
+			ConnOpenStrategy: strategy,
+		})
+		if err != nil || prepared.options.ConnOpenStrategy != want {
+			t.Fatalf("策略 %q 映射错误: got=%v err=%v", strategy, prepared.options.ConnOpenStrategy, err)
+		}
 	}
 }
 
@@ -225,7 +191,7 @@ func TestGORMCaller(t *testing.T) {
 		Name:          "analytics",
 		SlowThreshold: time.Hour,
 		LogSQL:        true,
-	}, "master")
+	})
 	ctx := context.Background()
 	diagnostic.Info(ctx, "info")
 	diagnostic.Warn(ctx, "warn")
@@ -254,7 +220,7 @@ func TestTracePolicyDiagnosticsAndDuration(t *testing.T) {
 	l := newTraceLogger(Config{
 		Name:          "analytics",
 		SlowThreshold: 200 * time.Millisecond,
-	}, "master")
+	})
 	called := 0
 	query := func() (string, int64) {
 		called++
@@ -281,19 +247,18 @@ func TestTracePolicyDiagnosticsAndDuration(t *testing.T) {
 		}
 	}
 	queryDetails := records[1][logit.DownstreamDetailsKey].(map[string]any)
-	if queryDetails["endpoint"] != "master" ||
-		queryDetails["rows"] != float64(2) || queryDetails["sql"] != "SELECT * FROM events WHERE secret = ?" ||
+	if queryDetails["rows"] != float64(2) || queryDetails["sql"] != "SELECT * FROM events WHERE secret = ?" ||
 		queryDetails["err"] != "failed secret" {
 		t.Fatalf("查询详情错误: %v", queryDetails)
 	}
 	diagnostic := records[3][logit.DownstreamDetailsKey].(map[string]any)
-	if len(diagnostic) != 2 || diagnostic["msg"] != "callback ready" {
+	if len(diagnostic) != 1 || diagnostic["msg"] != "callback ready" {
 		t.Fatalf("诊断详情错误: %v", diagnostic)
 	}
 	newTraceLogger(Config{
 		Name:          "reports",
 		SlowThreshold: time.Hour,
-	}, "master").Trace(ctx, time.Now(), func() (string, int64) {
+	}).Trace(ctx, time.Now(), func() (string, int64) {
 		t.Fatal("禁用 SQL 日志时不应生成 SQL")
 		return "", 0
 	}, nil)
@@ -320,7 +285,7 @@ func TestTraceClickHouseExceptionDetails(t *testing.T) {
 	l := newTraceLogger(Config{
 		Name:          "analytics",
 		SlowThreshold: time.Hour,
-	}, "master")
+	})
 	query := func() (string, int64) {
 		return "SELECT * FROM missing_table", -1
 	}
@@ -385,7 +350,7 @@ func TestTraceUsesNamedLogger(t *testing.T) {
 	l := newTraceLogger(Config{
 		Name:   "analytics",
 		LogSQL: true,
-	}, "slave-1")
+	})
 	l.Trace(ctx, time.Now(), func() (string, int64) {
 		return "SELECT 1", 1
 	}, nil)
@@ -418,59 +383,25 @@ func newDryRunDB(t *testing.T, l logger.Interface) *gorm.DB {
 	return db
 }
 
-func newTestClient(t *testing.T, master *gorm.DB, slaves ...*gorm.DB) *Client {
-	t.Helper()
-	client := &Client{}
-	if err := gormcore.BuildCluster(context.Background(), &client.cluster, master, slaves, func(_ context.Context, db *gorm.DB) (*gorm.DB, *sql.DB, error) {
-		return db, nil, nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return client
-}
-
-func newTestClientWithPool(t *testing.T, pool *sql.DB) *Client {
-	t.Helper()
-	client := &Client{}
-	if err := gormcore.BuildCluster(context.Background(), &client.cluster, pool, []*sql.DB(nil), func(_ context.Context, pool *sql.DB) (*gorm.DB, *sql.DB, error) {
-		return nil, pool, nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return client
-}
-
-func TestGORMRoutingAndParameterFilter(t *testing.T) {
+func TestGORMParameterFilter(t *testing.T) {
 	buf, ctx := captureRecords(t)
 	config := Config{
 		Name:          "analytics",
 		SlowThreshold: time.Second,
 		LogSQL:        true,
 	}
-	master := newDryRunDB(t, newTraceLogger(config, "master"))
-	slaveA := newDryRunDB(t, newTraceLogger(config, "slave-1"))
-	slaveB := newDryRunDB(t, newTraceLogger(config, "slave-2"))
-	client := newTestClient(t, master, slaveA, slaveB)
-	for _, db := range []*gorm.DB{
-		client.MasterDB(ctx),
-		client.SlaveDB(ctx),
-		client.SlaveDB(ctx),
-		client.SlaveDB(ctx),
-	} {
-		if err := db.Session(&gorm.Session{DryRun: true}).Where("token = ?", "hidden-secret").Find(&[]testRow{}).Error; err != nil {
-			t.Fatal(err)
-		}
+	client := &Client{db: newDryRunDB(t, newTraceLogger(config))}
+	db := client.DB(ctx).Session(&gorm.Session{DryRun: true})
+	if err := db.Where("token = ?", "hidden-secret").Find(&[]testRow{}).Error; err != nil {
+		t.Fatal(err)
 	}
 	records := parseRecords(t, buf)
-	if len(records) != 4 {
-		t.Fatalf("GORM 查询日志数=%d: %s", len(records), buf.String())
+	if len(records) != 1 || records[0]["level"] != "INFO" {
+		t.Fatalf("GORM 查询日志错误: %s", buf.String())
 	}
-	for i, want := range []string{"master", "slave-1", "slave-2", "slave-1"} {
-		details := records[i][logit.DownstreamDetailsKey].(map[string]any)
-		if details["endpoint"] != want || records[i]["level"] != "INFO" ||
-			details["sql"] == "" || !strings.Contains(details["sql"].(string), "token = ?") {
-			t.Fatalf("查询 %d 路由或 SQL 不正确: %v", i, records[i])
-		}
+	details := records[0][logit.DownstreamDetailsKey].(map[string]any)
+	if !strings.Contains(details["sql"].(string), "token = ?") {
+		t.Fatalf("查询 SQL 不正确: %v", records[0])
 	}
 	if strings.Contains(buf.String(), "hidden-secret") {
 		t.Fatalf("占位符模式泄露参数: %s", buf.String())
@@ -478,7 +409,7 @@ func TestGORMRoutingAndParameterFilter(t *testing.T) {
 	interpolated := newTraceLogger(Config{
 		Name:           "analytics",
 		InterpolateSQL: true,
-	}, "master")
+	})
 	_, vars := interpolated.ParamsFilter(ctx, "SELECT ?", "hidden-secret")
 	if len(vars) != 1 || vars[0] != "hidden-secret" {
 		t.Fatalf("插值开关没有保留参数: %v", vars)
@@ -488,7 +419,7 @@ func TestGORMRoutingAndParameterFilter(t *testing.T) {
 		SlowThreshold:  time.Second,
 		LogSQL:         true,
 		InterpolateSQL: true,
-	}, "master"))
+	}))
 	if err := interpolatedDB.WithContext(ctx).Session(&gorm.Session{DryRun: true}).
 		Where("token = ?", "hidden-secret").Find(&[]testRow{}).Error; err != nil {
 		t.Fatal(err)
@@ -500,36 +431,28 @@ func TestGORMRoutingAndParameterFilter(t *testing.T) {
 	}
 }
 
-func TestSlaveFallbackConcurrentSelectionAndClose(t *testing.T) {
-	master := newDryRunDB(t, newTraceLogger(Config{Name: "analytics"}, "master"))
-	slaveA := newDryRunDB(t, newTraceLogger(Config{Name: "analytics"}, "slave-1"))
-	slaveB := newDryRunDB(t, newTraceLogger(Config{Name: "analytics"}, "slave-2"))
-	ctx := context.Background()
-	client := newTestClient(t, master)
-	if got := client.SlaveDB(ctx); got.Config.Logger != master.Config.Logger || got.Statement.Context != ctx {
-		t.Fatalf("没有从库时未使用主库: %v", got)
+func TestConcurrentSessionsAndClose(t *testing.T) {
+	db := newDryRunDB(t, newTraceLogger(Config{Name: "analytics"}))
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
 	}
-	client = newTestClient(t, master, slaveA, slaveB)
-	const count = 100
-	selected := make(chan *traceLogger, count)
+	client := &Client{db: db, pool: pool}
+	ctx := t.Context()
 	var workers sync.WaitGroup
-	for range count {
+	for range 100 {
 		workers.Go(func() {
-			selected <- client.SlaveDB(ctx).Config.Logger.(*traceLogger)
+			request, cancel := context.WithCancel(ctx)
+			defer cancel()
+			session := client.DB(request).Where("id = ?", 1)
+			next := client.DB(ctx)
+			if session.Statement.Context != request || next.Statement.Context != ctx ||
+				next.Statement.ConnPool != pool || len(next.Statement.Clauses) != 0 {
+				t.Error("会话应共享连接池并隔离请求和查询条件")
+			}
 		})
 	}
 	workers.Wait()
-	close(selected)
-	seen := map[*traceLogger]int{}
-	for selectedLogger := range selected {
-		seen[selectedLogger]++
-	}
-	if seen[slaveA.Config.Logger.(*traceLogger)] != count/2 ||
-		seen[slaveB.Config.Logger.(*traceLogger)] != count/2 {
-		t.Fatalf("并发轮询分布错误: %v", seen)
-	}
-	pool := clickhouse.OpenDB(&clickhouse.Options{Addr: []string{"127.0.0.1:9000"}})
-	client = newTestClientWithPool(t, pool)
 	if err := client.Close(); err != nil {
 		t.Fatal(err)
 	}
