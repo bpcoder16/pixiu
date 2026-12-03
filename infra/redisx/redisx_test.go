@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -652,6 +653,33 @@ func TestHookRecordsDurationForMissErrorAndBatch(t *testing.T) {
 	}
 	if _, ok := record["Redis_cache_5_duration_ms"]; ok {
 		t.Fatalf("批量执行被重复计数: %v", record)
+	}
+}
+
+func TestHookSkipsHandshakeOnlyTxPipeline(t *testing.T) {
+	var buf bytes.Buffer
+	useLogger(t, &buf, logit.InfoLevel)
+	ctx := logit.WithStart(t.Context())
+	hook := testLoggerHook("cache", time.Hour, true)
+	cmds := []redis.Cmder{
+		redis.NewStatusCmd(ctx, "MULTI"),
+		redis.NewStatusCmd(ctx, "SELECT", 1),
+		redis.NewStatusCmd(ctx, "CLIENT", "SETNAME", "test"),
+		redis.NewStatusCmd(ctx, "EXEC"),
+	}
+	wantErr := errors.New("transaction failed")
+	err := hook.ProcessPipelineHook(func(_ context.Context, got []redis.Cmder) error {
+		if !slices.Equal(got, cmds) {
+			t.Fatalf("驱动未收到完整事务命令: %v", got)
+		}
+		return wantErr
+	})(ctx, cmds)
+	if err != wantErr || buf.Len() != 0 {
+		t.Fatalf("纯握手事务应透传错误且不记录日志: err=%v log=%s", err, buf.String())
+	}
+	logit.InfoDuration(ctx, "request done")
+	if _, ok := onlyRecord(t, &buf)["Redis_cache_1_duration_ms"]; ok {
+		t.Fatal("纯握手事务不应登记耗时")
 	}
 }
 

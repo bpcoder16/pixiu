@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"runtime/debug"
@@ -276,10 +277,17 @@ func logResult(ctx context.Context, result RequestResult, request *requestInfo, 
 func callObserver(ctx context.Context, fn func(context.Context, RequestResult), result RequestResult) {
 	defer func() {
 		if value := recover(); value != nil {
-			logit.Error(ctx, "HTTPObserverPanic", logit.Any("panic", value), logit.Str("stack", string(debug.Stack())))
+			logit.Error(ctx, "HTTPObserverPanic", panicField(value), logit.Str("stack", string(debug.Stack())))
 		}
 	}()
 	fn(ctx, result)
+}
+
+// 恢复期间不调用异常值的 MarshalJSON，普通 error 也能保留错误文本。
+func panicField(value any) logit.Field {
+	return logit.Defer("panic", func() logit.Field {
+		return logit.Str("panic", fmt.Sprint(value))
+	})
 }
 
 func recovery() gin.HandlerFunc {
@@ -292,7 +300,7 @@ func recovery() gin.HandlerFunc {
 				}
 				ctx := context.WithValue(c.Request.Context(), panicKey{}, true)
 				c.Request = c.Request.WithContext(ctx)
-				logit.Error(ctx, "HTTPPanic", logit.Any("panic", value), logit.Str("stack", string(debug.Stack())))
+				logit.Error(ctx, "HTTPPanic", panicField(value), logit.Str("stack", string(debug.Stack())))
 				c.Abort()
 				if !c.Writer.Written() {
 					c.Status(http.StatusInternalServerError)

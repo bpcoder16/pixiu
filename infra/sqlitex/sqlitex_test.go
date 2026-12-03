@@ -578,6 +578,37 @@ func TestCreateInBatches(t *testing.T) {
 	}
 }
 
+func TestCreateInBatchesPreservesCancellationAfterRollback(t *testing.T) {
+	client, err := New(Config{
+		Name: "cancel-batch",
+		DSN:  testDSN(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if err := client.DB(ctx).Callback().Create().Before("gorm:create").Register("test:cancel_batch", func(tx *gorm.DB) {
+		cancel()
+		// 连接池上限为 1，能再次取到连接说明 database/sql 已先于 GORM 回滚事务。
+		waitCtx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+		defer stop()
+		conn, err := client.pool.Conn(waitCtx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.Close()
+		tx.AddError(ctx.Err())
+	}); err != nil {
+		t.Fatal(err)
+	}
+	n, err := client.CreateInBatches(ctx, []testRecord{{ID: 1}}, 1)
+	if n != 0 || !errors.Is(err, context.Canceled) || !errors.Is(err, sql.ErrTxDone) {
+		t.Fatalf("应同时保留取消和回滚错误: n=%d err=%v", n, err)
+	}
+}
+
 // 事务取消触发 database/sql 自动回滚并丢弃连接；内存库可能随最后一条连接关闭而消失。
 func TestCanceledTransactionDatabaseLifetime(t *testing.T) {
 	for _, tc := range []struct {

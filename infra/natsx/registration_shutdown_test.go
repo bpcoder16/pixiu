@@ -16,6 +16,67 @@ type registrationWriteFunc func([]byte) (int, error)
 
 func (f registrationWriteFunc) Write(p []byte) (int, error) { return f(p) }
 
+func TestCloseDeadlineIncludesDrainErrorLog(t *testing.T) {
+	c, err := New(Config{
+		Name:         "drain-log",
+		URLs:         []string{startServer(t)},
+		DrainTimeout: 50 * time.Millisecond,
+		CloseTimeout: 500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	logging := make(chan struct{})
+	release := make(chan struct{})
+	logger := logit.MustNew(logit.OptWriter(logit.NewWriter(registrationWriteFunc(func(p []byte) (int, error) {
+		if strings.Contains(string(p), "close_error") {
+			close(logging)
+			<-release
+		}
+		return len(p), nil
+	}))))
+	previous := logit.Default()
+	logit.SetDefault(logger)
+	t.Cleanup(func() {
+		close(release)
+		_ = c.Close()
+		<-c.closedEvent
+		logit.SetDefault(previous)
+		_ = logit.Close(logger)
+	})
+	// 原生订阅直到连接 Drain 时才排空，阻塞它以触发真实的 SDK 排空超时。
+	if _, err := c.Conn().Subscribe("blocked", func(*nats.Msg) {
+		close(entered)
+		<-release
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Publish(context.Background(), "blocked", nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("原生订阅未收到消息")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- c.Close() }()
+	select {
+	case <-logging:
+	case <-time.After(time.Second):
+		t.Fatal("未触发排空错误日志")
+	}
+	select {
+	case err := <-closed:
+		if !errors.Is(err, ErrCloseTimeout) {
+			t.Fatalf("排空错误日志仍阻塞时 Close = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("排空错误日志阻塞了整体超时返回")
+	}
+}
+
 func TestWaitConsumersIncludesRegistrationLogging(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

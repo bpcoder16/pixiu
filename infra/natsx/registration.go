@@ -43,11 +43,13 @@ const (
 )
 
 // JetStreamHandler 返回 nil 时由组件 ACK，错误或 panic 按配置重投。
+// 不得直接或间接调用 runtime.Goexit，否则可能导致消费停滞或排空超时。
 // handler 须支持配置的并发度并在返回前完成本条工作；不得自行 ACK/NAK/Term 或调用 Client.Close。
 // 消息只在回调期间借用，不得修改 Header，跨回调保留数据须自行复制。
 type JetStreamHandler func(context.Context, jetstream.Msg) error
 
 // CoreHandler 返回的错误仅记录日志，不重投；panic 恢复后记录堆栈。
+// 不得直接或间接调用 runtime.Goexit，否则会终止 SDK 的消费协程。
 // 需要响应时显式调用 Msg.Respond；不得在回调中调用 Client.Close。
 type CoreHandler func(context.Context, *nats.Msg) error
 

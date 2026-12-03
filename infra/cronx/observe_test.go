@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -140,6 +141,28 @@ func TestWaitIncludesShutdownLogging(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-waited
+}
+
+func TestTimeoutWhenHandlerOutrunsTimer(t *testing.T) {
+	// 单核运行短暂忙循环，使回调有机会在定时器执行前越过期限。
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	records := recordLogs(t)
+	s := &Scheduler{ctx: t.Context()}
+	s.execute(Job{
+		Name:         "late",
+		Timeout:      time.Millisecond,
+		SuccessLevel: logit.InfoLevel,
+		Handler: func(ctx context.Context) error {
+			deadline, _ := ctx.Deadline()
+			for time.Now().Before(deadline) {
+			}
+			return nil
+		},
+	})
+	got := records()
+	if len(got) != 2 || !strings.Contains(got[0], "CronJobTimeout") || countResults(got, "timeout") != 1 {
+		t.Fatalf("越过期限后应先告警一次，再记录超时结果: %v", got)
+	}
 }
 
 func TestTimeoutWarningAndUnlockFailure(t *testing.T) {

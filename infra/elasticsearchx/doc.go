@@ -35,8 +35,8 @@
 // Index 校验成功响应，仅副本失败时仍返回成功，不应据此重试；副本恢复由 ES 负责。
 // 开启请求日志时记 Warn 和 failed_shards；Body 关闭等独立错误仍正常返回并记 Error。
 // 未分配副本不算失败，ingest pipeline 丢弃文档产生的 noop 仍按成功处理。
-// Took（服务端耗时）和 TerminatedEarly（提前终止标记）暂以注释保留，
-// 需要时同步恢复解析、映射和测试；使用 terminate_after 时按需启用 TerminatedEarly。
+// 使用 terminate_after 时可检查 TerminatedEarly，未返回标记时为 nil。
+// 提前终止本身不产生 PartialSearchError，是否接受结果由调用方决定。
 // Hits、Aggregations 和 Shards.Failures 保留原始 JSON，业务解析时应使用明确的字段类型
 // 或 json.Decoder.UseNumber 保持整数精度。
 // DecodeSources[T](result.Hits) 按命中顺序解码 _source，零命中返回非 nil 空切片；

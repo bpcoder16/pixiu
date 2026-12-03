@@ -255,6 +255,10 @@ func New(cfg Config, options ...nats.Option) (*Client, error) {
 	js, err := jetstream.New(nc,
 		jetstream.WithPublishAsyncTimeout(cfg.JetStream.PublishAsyncTimeout),
 		jetstream.WithPublishAsyncErrHandler(func(_ jetstream.JetStream, msg *nats.Msg, err error) {
+			// 强关清理在 Close 的调用栈上逐条通知，结果已通过 future 交付。
+			if err == jetstream.ErrJetStreamPublisherClosed && c.publishClosed.Load() {
+				return
+			}
 			subject := ""
 			var fields []logit.Field
 			if msg != nil {
@@ -299,7 +303,12 @@ func (c *Client) installCallbacks(opts *nats.Options, asyncErrorHandler nats.Err
 	opts.ClosedCB = func(nc *nats.Conn) {
 		// 连接永久关闭也应通知仍在执行的回调；临时断连和重连不取消。
 		c.cancelHandlers()
-		c.logState(logit.InfoLevel, "closed", "", nc.LastError())
+		err := nc.LastError()
+		c.logState(logit.InfoLevel, "closed", "", err)
+		// 在发布完成通知前记录排空错误，使慢日志仍受 Close 的剩余期限约束。
+		if errors.Is(err, nats.ErrDrainTimeout) || errors.Is(err, nats.ErrTimeout) {
+			c.logState(logit.ErrorLevel, "close_error", "", err)
+		}
 		// 官方客户端对同一连接最多触发一次 ClosedCB；通知通道仅在此关闭。
 		close(c.closedEvent)
 	}
@@ -374,10 +383,6 @@ func (c *Client) close() error {
 	case <-timer.C:
 		return c.forceClose()
 	}
-	// 仅记录排空超时及通用超时；其他运行时错误不在此重复记录，均不作为关闭结果返回。
-	if err := c.nc.LastError(); errors.Is(err, nats.ErrDrainTimeout) || errors.Is(err, nats.ErrTimeout) {
-		c.logState(logit.ErrorLevel, "close_error", "", err)
-	}
 	return nil
 }
 
@@ -448,10 +453,10 @@ func (c *Client) CancelConsumers() {
 }
 
 func (c *Client) forceClose() error {
+	c.publishClosed.Store(true)
 	c.nc.Close()
 	// 关闭连接不会立即结束 SDK 的待确认 future，显式清理，避免继续等待原有确认超时。
 	c.js.CleanupPublisher()
-	c.logState(logit.ErrorLevel, "close_timeout", "", ErrCloseTimeout)
 	return ErrCloseTimeout
 }
 

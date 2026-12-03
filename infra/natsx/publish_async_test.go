@@ -1,6 +1,7 @@
 package natsx
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -191,8 +192,31 @@ func TestCloseTimeoutResolvesPendingAsyncPublish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Close(); !errors.Is(err, ErrCloseTimeout) {
-		t.Fatalf("关闭应保留整体超时错误: %v", err)
+	// SDK 清理未确认消息时同步调用错误回调，强关不能等待该日志或额外的超时日志。
+	release := make(chan struct{})
+	logger := logit.MustNew(logit.OptWriter(logit.NewWriter(registrationWriteFunc(func(p []byte) (int, error) {
+		if bytes.Contains(p, []byte("async_publish_error")) || bytes.Contains(p, []byte("close_timeout")) {
+			<-release
+		}
+		return len(p), nil
+	}))))
+	previous := logit.Default()
+	logit.SetDefault(logger)
+	t.Cleanup(func() {
+		close(release)
+		_ = c.Close()
+		logit.SetDefault(previous)
+		_ = logit.Close(logger)
+	})
+	closed := make(chan error, 1)
+	go func() { closed <- c.Close() }()
+	select {
+	case err := <-closed:
+		if !errors.Is(err, ErrCloseTimeout) {
+			t.Fatalf("关闭应保留整体超时错误: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("强关被同步日志阻塞")
 	}
 	select {
 	case err := <-future.Err():

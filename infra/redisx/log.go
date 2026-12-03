@@ -53,14 +53,20 @@ func (h *loggerHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 
 func (h *loggerHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
 	return func(ctx context.Context, cmds []redis.Cmder) error {
-		if ctx.Value(startupPingKey{}) != nil || allInternal(cmds) {
+		// 仅观测时去掉事务包装，驱动仍接收完整的命令序列。
+		batch := cmds
+		transaction := len(cmds) >= 2 && cmds[0].Name() == "multi" && cmds[len(cmds)-1].Name() == "exec"
+		if transaction {
+			batch = cmds[1 : len(cmds)-1]
+		}
+		if ctx.Value(startupPingKey{}) != nil || allInternal(batch) {
 			return next(ctx, cmds)
 		}
 		begin := time.Now()
 		err := next(ctx, cmds)
 		elapsed := time.Since(begin)
 		logit.AddDownstreamDurationAuto(ctx, h.durationPrefix, elapsed)
-		h.logBatch(ctx, elapsed, cmds, err)
+		h.logBatch(ctx, elapsed, batch, transaction, err)
 		return err
 	}
 }
@@ -138,15 +144,10 @@ func (h *loggerHook) addCommandArgs(details map[string]any, cmd redis.Cmder) {
 	details["args"] = args[1:]
 }
 
-func (h *loggerHook) logBatch(ctx context.Context, elapsed time.Duration, cmds []redis.Cmder, resultErr error) {
-	transaction := len(cmds) >= 2 && cmds[0].Name() == "multi" && cmds[len(cmds)-1].Name() == "exec"
-	start, end := 0, len(cmds)
-	if transaction {
-		start, end = 1, len(cmds)-1
-	}
+func (h *loggerHook) logBatch(ctx context.Context, elapsed time.Duration, cmds []redis.Cmder, transaction bool, resultErr error) {
 	misses, failures := 0, 0
 	var firstError error
-	for _, cmd := range cmds[start:end] {
+	for _, cmd := range cmds {
 		err := cmd.Err()
 		switch {
 		case errors.Is(err, redis.Nil):
@@ -181,13 +182,13 @@ func (h *loggerHook) logBatch(ctx context.Context, elapsed time.Duration, cmds [
 		"status":      status,
 		"error_type":  classifyError(firstError),
 		"error_code":  redisErrorCode(firstError),
-		"count":       end - start,
+		"count":       len(cmds),
 		"misses":      misses,
 		"errors":      failures,
 		"transaction": transaction,
 	}
-	commands := make([]map[string]any, 0, end-start)
-	for _, cmd := range cmds[start:end] {
+	commands := make([]map[string]any, 0, len(cmds))
+	for _, cmd := range cmds {
 		// 混合批量中也不能把 AUTH 等握手命令的参数写入日志。
 		if isInternalCommand(cmd) {
 			continue

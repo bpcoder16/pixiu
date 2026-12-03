@@ -41,8 +41,7 @@ func TestSearchWithoutTotal(t *testing.T) {
 }
 
 func TestSearchPreservesResponseStatus(t *testing.T) {
-	// TerminatedEarly 启用后同步恢复变量和下方对应断言。
-	// terminated, notTerminated := true, false
+	terminated, notTerminated := true, false
 	tests := []struct {
 		name string
 		body string
@@ -64,7 +63,7 @@ func TestSearchPreservesResponseStatus(t *testing.T) {
 			},
 		},
 		{
-			name: "数量下限与暂不启用的提前终止标记",
+			name: "数量下限与未提前终止",
 			body: `{"took":17,"timed_out":false,"_shards":{"total":2,"successful":2,"skipped":1,"failed":0},"hits":{"total":{"value":10000,"relation":"gte"},"hits":[]},"terminated_early":false}`,
 			want: SearchResult{
 				Total: &Total{
@@ -78,7 +77,7 @@ func TestSearchPreservesResponseStatus(t *testing.T) {
 					Successful: 2,
 					Skipped:    1,
 				},
-				// TerminatedEarly: &notTerminated,
+				TerminatedEarly: &notTerminated,
 			},
 		},
 		{
@@ -114,11 +113,12 @@ func TestSearchPreservesResponseStatus(t *testing.T) {
 			},
 		},
 		{
-			name: "超时与分片失败同时保留",
-			body: `{"timed_out":true,"_shards":{"total":2,"successful":1,"failed":1},"hits":{"hits":[]}}`,
+			name: "超时与分片失败同时保留提前终止标记",
+			body: `{"timed_out":true,"terminated_early":true,"_shards":{"total":2,"successful":1,"failed":1},"hits":{"hits":[]}}`,
 			want: SearchResult{
-				Hits:     json.RawMessage(`[]`),
-				TimedOut: true,
+				Hits:            json.RawMessage(`[]`),
+				TimedOut:        true,
+				TerminatedEarly: &terminated,
 				Shards: ShardsInfo{
 					Total:      2,
 					Successful: 1,
@@ -127,7 +127,7 @@ func TestSearchPreservesResponseStatus(t *testing.T) {
 			},
 		},
 		{
-			name: "提前终止标记暂不启用",
+			name: "仅提前终止不产生部分结果错误",
 			body: `{"took":1,"timed_out":false,"_shards":{"total":1,"successful":1,"skipped":0,"failed":0},"hits":{"total":{"value":1,"relation":"eq"},"hits":[{"_id":"1"}]},"terminated_early":true}`,
 			want: SearchResult{
 				Total: &Total{
@@ -140,7 +140,7 @@ func TestSearchPreservesResponseStatus(t *testing.T) {
 					Total:      1,
 					Successful: 1,
 				},
-				// TerminatedEarly: &terminated,
+				TerminatedEarly: &terminated,
 			},
 		},
 	}

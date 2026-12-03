@@ -15,6 +15,10 @@ func CreateInBatches[T any](db *gormlib.DB, rows []T, batchSize int) (int, error
 		return 0, nil
 	}
 	if err := db.CreateInBatches(&rows, batchSize).Error; err != nil {
+		// database/sql 先自动回滚时，GORM 可能只包装二次回滚的错误。
+		if ctxErr := db.Statement.Context.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+			err = errors.Join(err, ctxErr)
+		}
 		// 回滚后 GORM 的 RowsAffected 仍可能包含前面批次的行数。
 		return 0, err
 	}

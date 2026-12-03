@@ -112,6 +112,10 @@ func New(cfg Config, handler http.Handler) (*Server, error) {
 		s.mu.Unlock()
 		defer s.work.Done()
 		handler.ServeHTTP(w, r)
+		// 强关异步执行，已取消的请求可能先返回，禁止 net/http 此时补发默认 200。
+		if s.ctx.Err() != nil {
+			panic(http.ErrAbortHandler)
+		}
 	})
 	return s, nil
 }
@@ -183,7 +187,11 @@ func (s *Server) Stop() error {
 	s.mu.Unlock()
 	go func() {
 		// 只由外部 Wait 的 context 限制等待，不在这里另起组件计时器。
-		err := s.http.Shutdown(context.Background())
+		// Cancel 中断自然排空，由同一个协程强关连接，避免阻塞其他服务的取消通知。
+		err := s.http.Shutdown(s.ctx)
+		if errors.Is(err, context.Canceled) {
+			err = s.http.Close()
+		}
 		s.work.Wait()
 		s.closeErr = err
 		s.cancel()
@@ -210,9 +218,8 @@ func (s *Server) Wait(ctx context.Context) error {
 	}
 }
 
-// Cancel 先复用 Stop，再通知剩余请求取消并关闭普通连接；不管理 hijacked 连接。
+// Cancel 先复用 Stop，再通知剩余请求取消；普通连接由排空协程强关，不管理 hijacked 连接。
 func (s *Server) Cancel() {
 	_ = s.Stop()
 	s.cancel()
-	_ = s.http.Close()
 }

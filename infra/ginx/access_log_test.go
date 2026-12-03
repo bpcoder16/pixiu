@@ -38,6 +38,47 @@ func captureAccessLogs(t *testing.T, options ...logit.Option) *bytes.Buffer {
 	return &output
 }
 
+type panicWithBrokenJSON string
+
+func (panicWithBrokenJSON) MarshalJSON() ([]byte, error) {
+	panic("不应编码异常值")
+}
+
+func TestRecoveryLogsPanicText(t *testing.T) {
+	for _, value := range []any{errors.New("原始异常"), panicWithBrokenJSON("原始异常")} {
+		t.Run(fmt.Sprintf("%T", value), func(t *testing.T) {
+			output := captureAccessLogs(t)
+			var observed RequestResult
+			router, err := New(Config{
+				Observe: func(_ context.Context, result RequestResult) {
+					observed = result
+					panic(value)
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			router.GET("/", func(*gin.Context) { panic(value) })
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+			if w.Code != http.StatusInternalServerError || !observed.Panicked || observed.Status != w.Code {
+				t.Fatalf("异常后响应或观察结果错误，状态=%d，结果=%+v", w.Code, observed)
+			}
+			records := accessLogRecords(t, output)
+			if len(records) != 3 || records[1]["msg"] != "HTTPRequest" {
+				t.Fatalf("异常请求日志不完整: %v", records)
+			}
+			for index, msg := range map[int]string{0: "HTTPPanic", 2: "HTTPObserverPanic"} {
+				record := records[index]
+				stack, _ := record["stack"].(string)
+				if record["msg"] != msg || record["panic"] != "原始异常" || stack == "" {
+					t.Errorf("%s 未保留原始异常及堆栈: %v", msg, record)
+				}
+			}
+		})
+	}
+}
+
 func TestAccessLogDetailSwitches(t *testing.T) {
 	for _, disabled := range []bool{false, true} {
 		for _, requestInfo := range []bool{false, true} {

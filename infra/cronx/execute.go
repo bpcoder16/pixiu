@@ -28,18 +28,27 @@ func (s *Scheduler) execute(job Job) {
 	defer cancel()
 	started := time.Now()
 	// 超时立即告警，但等待回调结束后才输出最终结果；收尾等待告警本身，避免日志关闭后迟到写入。
-	warned := make(chan struct{})
+	warningDone := make(chan bool, 1)
 	stopWarning := context.AfterFunc(ctx, func() {
-		defer close(warned)
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
+		if timedOut {
 			logit.Warn(ctx, "CronJobTimeout", logit.Dur("duration", time.Since(started)))
 		}
+		warningDone <- timedOut
 	})
 	err, panicked, stack := invoke(ctx, job.Handler)
 	// 结果以业务实际返回时为准，后续日志等待不增加执行耗时，也不改变取消归类。
 	ended, ctxErr := time.Now(), ctx.Err()
+	// 定时器可能还未获调度；只补判尚未观察到取消的任务。
+	if deadline, ok := ctx.Deadline(); ok && ctxErr == nil && !ended.Before(deadline) {
+		ctxErr = context.DeadlineExceeded
+	}
+	warned := false
 	if !stopWarning() {
-		<-warned
+		warned = <-warningDone
+	}
+	if !warned && errors.Is(ctxErr, context.DeadlineExceeded) {
+		logit.Warn(ctx, "CronJobTimeout", logit.Dur("duration", ended.Sub(started)))
 	}
 	status, level := "success", job.SuccessLevel
 	switch {

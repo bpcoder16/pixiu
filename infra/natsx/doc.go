@@ -265,6 +265,8 @@
 // AckWait（或覆盖它的 BackOff）从消息投递时开始计时，应覆盖预取等待和业务处理时间，
 // 不自动 InProgress，业务仍须幂等。
 // 注册入口的 handler panic 被恢复并按业务失败处理。
+// JetStream 和 Core 回调及其同步调用的函数不得调用 runtime.Goexit（包括测试中的 t.Fatal、t.FailNow）。
+// 这会直接终止消费协程，可能导致消费停滞或排空超时。业务失败应返回 error。
 // 操作结果日志仅在 Error 级别启用时读取原始错误文本。Error 方法 panic 时记录 <panic in Error()>，后续消息继续按原规则处理。
 //
 // Core 通过 RegisterCoreConsumers(setupCtx, CoreConsumer{...}) 集中注册：
@@ -298,4 +300,5 @@
 // Close 排空消费后等待异步结果；全部完成不等于全部成功。
 // 整体关闭超时时，清理默认发布者并以 jetstream.ErrJetStreamPublisherClosed 结束剩余 future；
 // Close 自身仍返回 ErrCloseTimeout，发布者关闭错误不保证消息未写入服务端。
+// 强关超时和清理产生的发布者关闭错误通过 Close 和 future 观察，不再同步追加错误日志。
 package natsx

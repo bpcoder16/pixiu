@@ -64,15 +64,15 @@ type ShardsInfo struct {
 
 // SearchResult 是扁平的搜索结果，保留命中与聚合的原始 JSON，避免业务 ID 经 float64 丢失精度。
 // 超时或分片失败时与 PartialSearchError 一起返回，调用方按业务要求处理部分结果。
-// Took 和 TerminatedEarly 暂不启用，恢复时同步恢复解析、结果映射和测试断言。
+// 提前终止本身不产生 PartialSearchError，调用方按需检查 TerminatedEarly。
 type SearchResult struct {
 	Total        *Total // 未统计总数时为 nil，与零命中区分。
 	Hits         json.RawMessage
 	Aggregations json.RawMessage
 	// Took int64 // 服务端耗时，单位毫秒。
-	TimedOut bool
-	Shards   ShardsInfo
-	// TerminatedEarly *bool // 使用 terminate_after 时按需启用，未返回标记时为 nil。
+	TimedOut        bool
+	Shards          ShardsInfo
+	TerminatedEarly *bool // 服务端未返回提前终止标记时为 nil。
 }
 
 // Search 在指定索引执行调用方提供的 DSL。
@@ -89,9 +89,9 @@ func (c *Client) Search(ctx context.Context, index string, dsl any) (SearchResul
 		} `json:"hits"`
 		Aggregations json.RawMessage `json:"aggregations"`
 		// Took int64 `json:"took"`
-		TimedOut bool       `json:"timed_out"`
-		Shards   ShardsInfo `json:"_shards"`
-		// TerminatedEarly *bool `json:"terminated_early"`
+		TimedOut        bool       `json:"timed_out"`
+		Shards          ShardsInfo `json:"_shards"`
+		TerminatedEarly *bool      `json:"terminated_early"`
 	}
 	var partialErr *PartialSearchError
 	op := operation{
@@ -125,9 +125,9 @@ func (c *Client) Search(ctx context.Context, index string, dsl any) (SearchResul
 		Hits:         payload.Hits.Hits,
 		Aggregations: payload.Aggregations,
 		// Took: payload.Took,
-		TimedOut: payload.TimedOut,
-		Shards:   payload.Shards,
-		// TerminatedEarly: payload.TerminatedEarly,
+		TimedOut:        payload.TimedOut,
+		Shards:          payload.Shards,
+		TerminatedEarly: payload.TerminatedEarly,
 	}, err
 }
 

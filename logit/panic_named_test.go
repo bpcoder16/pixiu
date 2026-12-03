@@ -49,6 +49,48 @@ func TestReportPanicMultilineStack(t *testing.T) {
 	}
 }
 
+type brokenPanicField struct{}
+
+func (brokenPanicField) MarshalJSON() ([]byte, error) {
+	panic("编码失败")
+}
+
+func TestRecoverAndReportIsolatesBrokenFields(t *testing.T) {
+	buf := capturePanicLogger(t)
+	ctx := WithContext(t.Context())
+	calls := 0
+	AddMeta(ctx, Str("where", "worker"))
+	AddDebugField(ctx, Defer("hidden", func() Field {
+		t.Fatal("不应求值调试字段")
+		return Field{}
+	}))
+	AddField(ctx, Defer("lazy", func() Field {
+		calls++
+		panic("求值失败")
+	}), Any("payload", brokenPanicField{}), Str("after", "ok"))
+
+	func() {
+		defer RecoverAndReport(ctx)
+		panic("原始异常")
+	}()
+
+	out := buf.String()
+	if calls != 1 || !strings.Contains(out, "where=[worker] lazy=[<panic in field>] payload=[<panic in field>] after=[ok]") ||
+		!strings.Contains(out, "panic=[原始异常] stack=[\ngoroutine") || strings.Count(out, "FATAL:") != 1 {
+		t.Fatalf("异常字段影响了原始记录，求值次数=%d，输出=%q", calls, out)
+	}
+}
+
+func TestReportPanicIsolatesCallFields(t *testing.T) {
+	buf := capturePanicLogger(t)
+	err := ReportPanic(nil, "原始异常", Defer("body", func() Field {
+		return Any("unused", brokenPanicField{})
+	}))
+	if err != nil || !strings.Contains(buf.String(), "body=[<panic in field>]") || !strings.Contains(buf.String(), "panic=[原始异常]") {
+		t.Fatalf("调用点编码异常影响了原始记录，err=%v，输出=%q", err, buf.String())
+	}
+}
+
 func TestReportPanicErrorValue(t *testing.T) {
 	buf := capturePanicLogger(t)
 	ctx := WithContext(context.Background())

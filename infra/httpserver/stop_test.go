@@ -45,6 +45,67 @@ func TestCancelBeforeRun(t *testing.T) {
 	}
 }
 
+// 模拟监听器已关闭，但 Accept 尚未返回，标准库 Close 和 Shutdown 都会等待它。
+type delayedAcceptListener struct {
+	net.Listener
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (ln *delayedAcceptListener) Accept() (net.Conn, error) {
+	close(ln.entered)
+	conn, err := ln.Listener.Accept()
+	<-ln.release
+	return conn, err
+}
+
+func TestCancelDoesNotWaitForListener(t *testing.T) {
+	s, err := New(Config{}, http.NotFoundHandler())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln := &delayedAcceptListener{
+		Listener: base,
+		entered:  make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	release := sync.OnceFunc(func() { close(ln.release) })
+	defer release()
+	served := make(chan error, 1)
+	go func() { served <- s.serve(ln) }()
+	awaitResult(t, ln.entered)
+	returned := make(chan struct{})
+	go func() {
+		s.Cancel()
+		s.Cancel()
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("Cancel 等待了监听器退出")
+	}
+	if s.ctx.Err() != context.Canceled {
+		t.Fatal("Cancel 返回前未通知请求取消")
+	}
+	select {
+	case <-s.done:
+		t.Fatal("监听器尚未退出就报告排空")
+	default:
+	}
+	release()
+	if err := awaitResult(t, served); err != nil {
+		t.Fatal(err)
+	}
+	if err := stopAndWait(s.Stop, s.Wait, s.Cancel); err != nil {
+		t.Fatal(err)
+	}
+}
+
 type startupWriteFunc func([]byte) (int, error)
 
 func (f startupWriteFunc) Write(p []byte) (int, error) { return f(p) }
