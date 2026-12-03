@@ -419,6 +419,62 @@ func TestClusterTruncatedResponseCanRetry(t *testing.T) {
 	}
 }
 
+type countedBody struct {
+	io.Reader
+	closes int
+}
+
+func (b *countedBody) Close() error {
+	b.closes++
+	return nil
+}
+
+func TestClusterRetryClosesBodyOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stream bool
+		broken bool
+	}{
+		{name: "普通响应"},
+		{name: "读取中断", broken: true},
+		{name: "流式响应", stream: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := &countedBody{Reader: strings.NewReader("busy")}
+			last := &countedBody{Reader: strings.NewReader("ok")}
+			client := httpcall.New("orders", httpcall.OptCluster(httpcall.ClusterConfig{
+				BaseURLs: []string{"https://one.test", "https://two.test"},
+			}), httpcall.OptResty(func(r *resty.Client) {
+				r.SetRetryWaitTime(time.Millisecond)
+				r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					res := response(req, 200)
+					res.Body = last
+					if req.URL.Host == "one.test" {
+						res.Body = first
+						if tc.broken {
+							first.Reader = iotest.ErrReader(io.ErrUnexpectedEOF)
+						} else {
+							res.StatusCode = 503
+						}
+					}
+					return res, nil
+				}))
+			}))
+			defer client.Close()
+			resp, err := client.Request(t.Context()).SetDoNotParseResponse(tc.stream).Get("/items")
+			if err != nil || resp.StatusCode() != 200 {
+				t.Fatalf("应切换到第二个节点: resp=%v err=%v", resp, err)
+			}
+			if tc.stream {
+				_ = resp.RawBody().Close()
+			}
+			if first.closes != 1 || last.closes != 1 {
+				t.Fatalf("响应体应各关闭一次: first=%d last=%d", first.closes, last.closes)
+			}
+		})
+	}
+}
+
 func TestClusterGatewayCallbackError(t *testing.T) {
 	var hits clusterHits
 	want := errors.New("业务拒绝响应")

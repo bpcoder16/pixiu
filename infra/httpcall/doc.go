@@ -181,6 +181,8 @@
 // 仅复用 Client；每次调用必须创建新 Request，每个 Request 只执行一次，
 // 不得重复或并发执行，也不应改写 Attempt；同次执行内的自动重试由 Resty 管理。
 // HTTP 4xx/5xx 遵循 Resty 语义，不自动返回 Go error，业务应检查响应状态。
+// 重试时 Resty 可能复用 SetError 指定的错误对象，后一次响应缺少的字段可能保留前一次的值。
+// 如需只解析最终错误响应，可在请求结束后将 resp.Body() 解码到新对象中。
 // 普通模式默认不自动重试。OptResty 中可用 SetRetryCount、SetRetryWaitTime、
 // SetRetryMaxWaitTime 和 AddRetryCondition 配置重试次数、退避和条件。
 // OptResty 中的 SetTimeout(0) 可关闭客户端级上限，此时应通过请求 context 设置截止时间。

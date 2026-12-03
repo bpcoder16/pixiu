@@ -296,7 +296,8 @@ func (c *cluster) retry(resp *resty.Response, err error) bool {
 		strings.HasPrefix(strings.ToLower(req.Header.Get("Content-Type")), "multipart/") {
 		return false
 	}
-	if resp.RawResponse != nil {
+	// 普通响应即使读取失败也由 Resty 关闭，只有未解析的流式响应需要在切换前关闭。
+	if err == nil && !state.responseRead && resp.RawResponse != nil {
 		_ = resp.RawResponse.Body.Close()
 	}
 	state.retry = true
