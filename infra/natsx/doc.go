@@ -14,10 +14,10 @@
 // Stream/Consumer 使用官方配置；JetStream 消费统一通过 RegisterJetStreamConsumers 注册并自动确认。
 // 第一版原样记录错误文本并保留原始错误链，不脱敏其中可能包含的 URL、密码或 Token。
 //
-// Config.Namespace 可选，空值保持原样；非空仅允许 ASCII 字母、数字、_，在拨号前校验并固定。
+// Config.Namespace 可选，空字符串不添加前缀，非空仅允许小写英文字母和数字，在拨号前校验并固定。
 // 四个发布/Request 入口和各 Register 入口都接受原始名称与主题；Default 工厂不添加前缀。
-// 例如 namespace 为 test01_v1 时，主题 orders.created 变为 test01_v1.orders.created，Stream ORDERS 变为 TEST01_V1_ORDERS。
-// 仅 Stream 名称及引用中的 namespace 转大写，逻辑名称保留原样；含 - 的 namespace 直接报错，不自动替换。
+// 例如 namespace 为 test01v1 时，主题 orders.created 变为 test01v1.orders.created，Stream ORDERS 变为 TEST01V1_ORDERS。
+// 仅 Stream 名称及引用中的 namespace 转大写，逻辑名称保留原样，仍可包含下划线。
 // 注册的 Stream Name 和 Consumer Stream 添加大写 NAMESPACE_；Durable/非空 Name、Core Name/非空 Queue 添加原始 namespace_。
 // Stream Subjects、Consumer FilterSubject/FilterSubjects、Core Subject 添加原始 namespace.，保留大小写和通配符。
 // 空 queue 保持广播，空过滤条件保持整个 Stream；原始参数先校验，转换不修改调用方配置或主题切片。
@@ -27,7 +27,7 @@
 // Request 回复使用 Msg.Respond/RespondMsg；回复 inbox、JetStream ACK 和管理协议主题保持原样。
 // 原生 Conn()/JetStream() 不添加 namespace，直接操作时须使用完整名称和主题。
 // 每个 Client 独立配置；修改 namespace 不迁移或删除旧 Stream/Durable。
-// namespace 不能仅靠大小写区分环境；升级时旧 Stream 若仍占用相同主题，新 Stream 会因主题重叠而创建失败，须显式迁移。
+// 升级前须改掉含大写字母或下划线的 namespace，核对同名流、主题和已有消费进度。
 //
 // Handler 注册表可独立于客户端使用，供应用按名称选择强类型处理函数：
 //
@@ -206,9 +206,10 @@
 //		return err
 //	}
 //
-// Mode 的 Go 零值及 create 使用 CreateStream；upsert 使用 CreateOrUpdateStream；existing 仅查询一次 Stream Info。
+// Mode 的 Go 零值及 create 使用 CreateStream，同配置复用；existing 仅查询一次 Stream Info。
 // existing 只允许 Config.Name，要求 Stream 已存在且允许读取信息，不填充或比较远端配置。
-// upsert 提交完整配置，包括默认值，非字段合并；不可变字段或非法更新继续返回服务端错误。
+// upsert 统一调用 CreateOrUpdateStream，按完整配置创建或更新同名流，Metadata 原样传递。
+// 注册 Stream 时不预查远端 Subjects。使用 upsert 前须确认实际流名未被其他应用占用。
 // 三种模式可混用，只影响 Stream；Consumer 的 Mode 独立配置。
 // Consumer 的 Go 零值及 ConsumerModeCreate 使用 CreateConsumer，同配置复用、冲突报错；
 // ConsumerModeUpsert 使用 CreateOrUpdateConsumer，创建或按完整配置更新，保留已有 Durable 的消费进度。

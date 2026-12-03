@@ -25,6 +25,14 @@
 //	}
 //	return client.DB(ctx).Create(&record).Error
 //
+// [Client.CreateInBatches] 通过 DB(ctx) 写入当前 SQLite 数据库，所有批次在同一个 GORM 事务中提交。
+// 在返回 (int, error) 的函数中，可直接传入 records（[]LocalRecord），例如每批最多写入 500 行。
+//
+//	return client.CreateInBatches(ctx, records, 500)
+//
+// batchSize 必须大于 0。空切片返回 (0, nil)，成功时返回确认提交的输入行数。
+// 发生错误时返回 0 和原错误。若提交应答不明，重试前应按业务标识核对写入结果。
+//
 // 多个逻辑库可用 NewNamed 按 Config.Name 登记，再用 Named 取得共享客户端。
 // 使用 lifecycle 统一关闭时，应先登记日志关闭函数，再登记 CloseAll，使日志
 // 最后关闭。以下示例还需导入 errors、github.com/bpcoder16/pixiu/lifecycle

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 // namespaceValue 仅用于已校验的原始值；空 queue、Name 和过滤条件保持其原有语义。
@@ -28,7 +30,21 @@ func namespaceSubjects(prefix string, subjects []string) []string {
 	return result
 }
 
-// 下划线可以出现在 namespace 和逻辑名内；绑定整条流前须核对服务端主题，不能仅信任物理名称。
+// 只有普通 Stream 的非空主题清单能直接证明全部配置主题归属同一 namespace。
+func checkStreamSubjects(cfg jetstream.StreamConfig, prefix string) error {
+	namespace := strings.TrimSuffix(prefix, ".")
+	if len(cfg.Subjects) == 0 || cfg.Mirror != nil || len(cfg.Sources) > 0 || cfg.SubjectTransform != nil {
+		return fmt.Errorf("stream %q subject ownership is ambiguous for namespace %q", cfg.Name, namespace)
+	}
+	for _, subject := range cfg.Subjects {
+		if !strings.HasPrefix(subject, prefix) {
+			return fmt.Errorf("stream %q subject %q is outside namespace %q", cfg.Name, subject, namespace)
+		}
+	}
+	return nil
+}
+
+// 外部管理的流可能混有其他主题，绑定整条流前须核对服务端配置。
 func (c *Client) checkUnfilteredStreams(ctx context.Context, specs []JetStreamConsumer) error {
 	checked := make(map[string]bool)
 	namespace := strings.TrimSuffix(c.subjectPrefix, ".")
@@ -40,14 +56,8 @@ func (c *Client) checkUnfilteredStreams(ctx context.Context, specs []JetStreamCo
 		if err != nil {
 			return fmt.Errorf("natsx: inspect stream %q for namespace %q: %w", spec.Stream, namespace, err)
 		}
-		cfg := stream.CachedInfo().Config
-		if len(cfg.Subjects) == 0 || cfg.Mirror != nil || len(cfg.Sources) > 0 || cfg.SubjectTransform != nil {
-			return fmt.Errorf("natsx: stream %q requires an explicit consumer filter for namespace %q", spec.Stream, namespace)
-		}
-		for _, subject := range cfg.Subjects {
-			if !strings.HasPrefix(subject, c.subjectPrefix) {
-				return fmt.Errorf("natsx: stream %q subject %q is outside namespace %q; specify a consumer filter", spec.Stream, subject, namespace)
-			}
+		if err = checkStreamSubjects(stream.CachedInfo().Config, c.subjectPrefix); err != nil {
+			return fmt.Errorf("natsx: %w; specify an explicit consumer filter", err)
 		}
 		checked[spec.Stream] = true
 	}

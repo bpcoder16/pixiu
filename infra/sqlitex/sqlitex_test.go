@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -504,6 +505,76 @@ func TestOperationContextDoesNotCloseClient(t *testing.T) {
 	}
 	if err := client.DB(context.Background()).Exec("SELECT 1").Error; err == nil {
 		t.Fatal("显式关闭后仍可执行查询")
+	}
+}
+
+func TestCreateInBatches(t *testing.T) {
+	type batchRecord struct {
+		ID    int
+		Token string `gorm:"uniqueIndex"`
+	}
+	client, err := New(Config{
+		Name: "batch",
+		DSN:  ":memory:",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx := t.Context()
+	db := client.DB(ctx)
+	if err := db.AutoMigrate(&batchRecord{}); err != nil {
+		t.Fatal(err)
+	}
+	// 记录真实 INSERT 的影响行数，区分按批写入、逐行写入和一次写入整片。
+	var batches []int64
+	if err := db.Callback().Create().After("gorm:create").Register("test:batch_sizes", func(tx *gorm.DB) {
+		batches = append(batches, tx.RowsAffected)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rows := []batchRecord{{Token: "a"}, {Token: "b"}, {Token: "c"}, {Token: "d"}, {Token: "e"}}
+	n, err := client.CreateInBatches(ctx, rows, 2)
+	if err != nil || n != 5 || !slices.Equal(batches, []int64{2, 2, 1}) {
+		t.Fatalf("分批写入: n=%d batches=%v err=%v", n, batches, err)
+	}
+	for i, row := range rows {
+		if row.ID != i+1 {
+			t.Fatalf("第 %d 行自增 ID 回填为 %d", i+1, row.ID)
+		}
+	}
+
+	batches = nil
+	conflict := []batchRecord{{Token: "f"}, {Token: "g"}, {Token: "a"}, {Token: "h"}, {Token: "i"}}
+	n, err = client.CreateInBatches(ctx, conflict, 2)
+	sqliteErr, ok := errors.AsType[sqlite3.Error](err)
+	if n != 0 || !ok || sqliteErr.ExtendedCode != sqlite3.ErrConstraintUnique {
+		t.Fatalf("第二批应保留唯一键错误且已提交零行: n=%d err=%v", n, err)
+	}
+	if len(batches) != 2 || batches[0] != 2 {
+		t.Fatalf("应在第一批写入后因第二批失败而停止: %v", batches)
+	}
+	var persisted []batchRecord
+	if err := db.Order("id").Find(&persisted).Error; err != nil || !slices.Equal(persisted, rows) {
+		t.Fatalf("失败事务应整体回滚并保留原始数据: rows=%v err=%v", persisted, err)
+	}
+
+	batches = nil
+	for _, size := range []int{0, -1} {
+		if n, err := client.CreateInBatches(ctx, rows, size); n != 0 || err == nil {
+			t.Fatalf("非法批大小 %d: n=%d err=%v", size, n, err)
+		}
+	}
+	if n, err := client.CreateInBatches(ctx, []batchRecord(nil), 2); n != 0 || err != nil {
+		t.Fatalf("空输入: n=%d err=%v", n, err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if n, err := client.CreateInBatches(canceled, rows, 2); n != 0 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("已取消请求: n=%d err=%v", n, err)
+	}
+	if len(batches) != 0 {
+		t.Fatalf("边界输入不应触发写入: %v", batches)
 	}
 }
 

@@ -428,6 +428,34 @@ func newDryRunDB(t *testing.T, l logger.Interface) *gorm.DB {
 	return db
 }
 
+func TestCreateInBatchesUsesMaster(t *testing.T) {
+	buf, ctx := captureRecords(t)
+	cfg := Config{Name: "orders", LogSQL: true}
+	// 仅验证方言生成的分批 SQL、主库路由和请求上下文，演练时跳过真实连接。
+	session := &gorm.Session{
+		DryRun:                 true,
+		SkipDefaultTransaction: true,
+	}
+	master := newDryRunDB(t, newTraceLogger(cfg, "master")).Session(session)
+	slave := newDryRunDB(t, newTraceLogger(cfg, "slave-1")).Session(session)
+	client := testClusterClient(t, master, nil, slave)
+	rows := []testRow{{ID: 1}, {ID: 2}, {ID: 3}}
+	if _, err := client.CreateInBatches(ctx, rows, 2); err != nil {
+		t.Fatal(err)
+	}
+	records := parseRecords(t, buf)
+	if len(records) != 2 {
+		t.Fatalf("应生成两批 INSERT，实际日志 %s", buf)
+	}
+	for _, record := range records {
+		details := record[logit.DownstreamDetailsKey].(map[string]any)
+		if details["endpoint"] != "master" || record["request_id"] != "request-1" ||
+			!strings.HasPrefix(details["sql"].(string), "INSERT INTO") {
+			t.Fatalf("批量写入路由、上下文或 SQL 错误: %v", record)
+		}
+	}
+}
+
 func TestGORMTraceAndSlaveRouting(t *testing.T) {
 	buf, ctx := captureRecords(t)
 	master := newDryRunDB(t, newTraceLogger(Config{Name: "orders", SlowThreshold: time.Second, LogSQL: true}, "master"))

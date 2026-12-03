@@ -254,6 +254,15 @@ func (c *Client) DB(ctx context.Context) *gorm.DB {
 	return c.db.WithContext(ctx)
 }
 
+// CreateInBatches 在当前数据库上通过 GORM 分批写入，各批共用一个事务。
+// batchSize 必须为正数。成功返回已确认的输入行数，失败返回 0 和原错误。
+func (c *Client) CreateInBatches[T any](ctx context.Context, rows []T, batchSize int) (int, error) {
+	if ctx == nil || c == nil {
+		return 0, errors.New("sqlitex: context and client are required")
+	}
+	return gormcore.CreateInBatches(c.DB(ctx), rows, batchSize)
+}
+
 // Close 关闭连接池；重复调用返回首次关闭结果。
 func (c *Client) Close() error {
 	c.close.Do(func() {

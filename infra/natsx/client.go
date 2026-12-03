@@ -31,7 +31,7 @@ type Config struct {
 	// LogDetails 开启操作日志中的完整正文、Header 和正文编码；默认仅记录概要及正文字节数。
 	// 详情不截断或脱敏，实例创建后固定；不影响连接状态、异步错误事件及原始错误文本。
 	LogDetails bool
-	// Namespace 是当前实例的业务资源前缀；空值不启用，非空仅接受 ASCII 字母、数字、_。
+	// Namespace 是当前实例的业务资源前缀；空值不启用，非空仅接受小写英文字母和数字。
 	// 仅 Stream 名称及引用使用大写 namespace，其他名称和 subject 保留大小写；初始化后固定。
 	Namespace string
 	// URLs 是服务器地址列表；至少提供一个地址，且每项非空、无首尾空白，不自动裁剪。
@@ -125,9 +125,9 @@ func New(cfg Config, options ...nats.Option) (*Client, error) {
 		return nil, errors.New("natsx: empty connection name")
 	}
 	if strings.IndexFunc(cfg.Namespace, func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_')
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
 	}) >= 0 {
-		return nil, fmt.Errorf("natsx: namespace %q must contain only ASCII letters, digits or underscores", cfg.Namespace)
+		return nil, fmt.Errorf("natsx: namespace %q must contain only lowercase ASCII letters and digits", cfg.Namespace)
 	}
 	if len(cfg.URLs) == 0 {
 		return nil, errors.New("natsx: no server URLs")

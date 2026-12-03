@@ -197,6 +197,7 @@ func open(ctx context.Context, cfg Config, prepared preparedEndpoint) (*gorm.DB,
 }
 
 // MasterDB 返回绑定 ctx 的主库会话。
+// 跨批写入请使用 [Client.CreateInBatches]，避免 GORM 拆批共用事务导致漏写。
 func (c *Client) MasterDB(ctx context.Context) *gorm.DB {
 	if ctx == nil {
 		panic("clickhousex: nil context")

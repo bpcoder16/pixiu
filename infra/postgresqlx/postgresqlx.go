@@ -276,6 +276,15 @@ func (c *Client) MasterDB(ctx context.Context) *gorm.DB {
 	return c.cluster.Master(ctx)
 }
 
+// CreateInBatches 在主库上通过 GORM 分批写入，各批共用一个事务。
+// batchSize 必须为正数。成功返回已确认的输入行数，失败返回 0 和原错误。
+func (c *Client) CreateInBatches[T any](ctx context.Context, rows []T, batchSize int) (int, error) {
+	if ctx == nil || c == nil {
+		return 0, errors.New("postgresqlx: context and client are required")
+	}
+	return gormcore.CreateInBatches(c.MasterDB(ctx), rows, batchSize)
+}
+
 // SlaveDB 返回带 ctx 的从库会话；未配置从库时使用主库。
 func (c *Client) SlaveDB(ctx context.Context) *gorm.DB {
 	if ctx == nil {

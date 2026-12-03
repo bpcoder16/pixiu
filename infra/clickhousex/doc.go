@@ -58,6 +58,20 @@
 // 从库可接受延迟的查询使用 SlaveDB；写入及要求最新数据的查询使用 MasterDB。
 // Create 依赖默认事务的 Commit 发送批次，不要设置 SkipDefaultTransaction=true。
 // 提交错误由 Create.Error 返回；此机制不提供 MySQL 式的多语句回滚保证。
+//
+// 单条或单批写入使用 client.MasterDB(ctx).Create(&rows)。当前 ClickHouse 驱动在同一事务中
+// 只保留最后一次 Prepare 的发送操作。直接用 GORM 的 CreateInBatches、Session.CreateBatchSize
+// 拆批，或在同一事务内多次 Create，可能返回成功却只写入最后一批，也可能收到协议错误。
+// 跨批写入请使用 [Client.CreateInBatches]。以下示例还需导入 fmt，rows 为模型切片。
+//
+//	confirmed, err := client.CreateInBatches(ctx, rows, 1000)
+//	if err != nil {
+//	    return fmt.Errorf("ClickHouse 已确认 %d 行: %w", confirmed, err)
+//	}
+//
+// 每批独立提交，遇到错误停止。confirmed 只统计已确认提交的输入行数。
+// 传输中断时，重试前需核对出错批次是否已写入。
+//
 // GORM 的 Info、Warn、Error 诊断消息按对应级别记录；慢查询和错误总会记录 SQL，
 // InterpolateSQL 默认关闭，以保留占位符。ctx 已调用 logit.WithStart 时，每次
 // GORM Trace 以 ClickHouse_<Name> 为前缀自动编号登记下游耗时，供 logit.InfoDuration 汇总。

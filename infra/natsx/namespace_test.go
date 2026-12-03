@@ -14,7 +14,11 @@ import (
 )
 
 func TestNamespaceValidationBeforeDial(t *testing.T) {
-	for _, namespace := range []string{"test01-v1", "-", "qa.team", "qa*", "qa>", "qa/name", "qa\\name", "qa@team", " qa", "qa ", "测试", "é", "\xff", "\n"} {
+	for _, namespace := range []string{
+		"QA", "Qa", "test2A", "_", "qa_blue", "_qa", "qa_", "123_456",
+		"test01-v1", "-", "qa.team", "qa*", "qa>", "qa/name", "qa\\name",
+		"qa@team", " qa", "qa ", "测试", "é", "\xff", "\n",
+	} {
 		t.Run(namespace, func(t *testing.T) {
 			dialer := &authCountingDialer{}
 			client, err := New(Config{
@@ -74,7 +78,7 @@ func TestNamespacePublishRequestAndRegistration(t *testing.T) {
 	core := []CoreConsumer{
 		DefaultCoreConsumer("broadcast", "updates.*", coreHandler),
 		DefaultCoreQueueConsumer("queue", "jobs", "workers", 2, coreHandler),
-		DefaultCoreConsumer("literal", "test01_v1.orders", coreHandler),
+		DefaultCoreConsumer("literal", "test01v1.orders", coreHandler),
 	}
 	// 跨客户端复用同一组声明，验证转换不改写调用方结构体和切片。
 	for _, tc := range []struct {
@@ -83,24 +87,20 @@ func TestNamespacePublishRequestAndRegistration(t *testing.T) {
 	}{
 		{},
 		{
-			namespace:  "test01_v1",
-			normalized: "TEST01_V1",
+			namespace:  "test01v1",
+			normalized: "TEST01V1",
 		},
 		{
-			namespace:  "TeSt2",
-			normalized: "TEST2",
+			namespace:  "qa",
+			normalized: "QA",
 		},
 		{
-			namespace:  "TEST3",
-			normalized: "TEST3",
+			namespace:  "123456",
+			normalized: "123456",
 		},
 		{
-			namespace:  "123_456",
-			normalized: "123_456",
-		},
-		{
-			namespace:  "_",
-			normalized: "_",
+			namespace:  "0a9z",
+			normalized: "0A9Z",
 		},
 	} {
 		t.Run("namespace="+tc.namespace, func(t *testing.T) {
@@ -168,7 +168,7 @@ func TestNamespacePublishRequestAndRegistration(t *testing.T) {
 			if future.Msg().Subject != subjectPrefix+"events.single" || future.Msg().Header.Get(jetstream.MsgIDHeader) != "async" {
 				t.Fatalf("实际主题或 messageID 错误: %+v", future.Msg())
 			}
-			for _, subject := range []string{"updates.changed", "test01_v1.orders"} {
+			for _, subject := range []string{"updates.changed", "test01v1.orders"} {
 				if err := publisher.Publish(ctx, subject, nil); err != nil {
 					t.Fatal(err)
 				}
@@ -207,9 +207,9 @@ func TestNamespacePublishRequestAndRegistration(t *testing.T) {
 					stream:   streamPrefix + "EVENTS",
 					consumer: namePrefix + "all",
 				}: 1,
-				{subject: subjectPrefix + "updates.changed"}:  1,
-				{subject: subjectPrefix + "jobs"}:             1,
-				{subject: subjectPrefix + "test01_v1.orders"}: 1,
+				{subject: subjectPrefix + "updates.changed"}: 1,
+				{subject: subjectPrefix + "jobs"}:            1,
+				{subject: subjectPrefix + "test01v1.orders"}: 1,
 			}
 			if !reflect.DeepEqual(counts, want) {
 				t.Fatalf("主题或资源前缀错误: got=%v, want=%v", counts, want)
@@ -255,7 +255,7 @@ func TestNamespacePublishRequestAndRegistration(t *testing.T) {
 	var found bool
 	for _, record := range readLogs(t, buf) {
 		details, _ := record[logit.DownstreamDetailsKey].(map[string]any)
-		if details["subject"] == "test01_v1.events.created" {
+		if details["subject"] == "test01v1.events.created" {
 			found = true
 		}
 	}
@@ -354,18 +354,26 @@ func TestNamespaceLegacyStreamAndDurable(t *testing.T) {
 		t.Fatalf("旧 Durable 未形成预期确认进度: %+v", before)
 	}
 
-	t.Run("拒绝碰撞", func(t *testing.T) {
-		foreign := connect(t, "qa_blue")
+	t.Run("拒绝无过滤消费外部主题", func(t *testing.T) {
+		// 外部管理的流可能具有相同的名称前缀，但订阅其他 namespace 的主题。
+		foreign, err := legacy.JetStream().CreateStream(ctx, DefaultStreamConfig("QA_foreign", 1, "other.events"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := legacy.JetStream().Publish(ctx, "other.events", []byte("pending")); err != nil {
+			t.Fatal(err)
+		}
+		c := connect(t, "qa")
 		called := make(chan struct{}, 2)
-		spec := DefaultJetStreamConsumer("orders", "reader", func(context.Context, jetstream.Msg) error {
+		spec := DefaultJetStreamConsumer("foreign", "reader", func(context.Context, jetstream.Msg) error {
 			called <- struct{}{}
 			return nil
 		})
-		err := foreign.RegisterJetStreamConsumers(ctx, spec)
-		if err == nil || !strings.Contains(err.Error(), "QA_BLUE_orders") || !strings.Contains(err.Error(), "qa.events") || !strings.Contains(err.Error(), `namespace "qa_blue"`) {
+		err = c.RegisterJetStreamConsumers(ctx, spec)
+		if err == nil || !strings.Contains(err.Error(), "QA_foreign") || !strings.Contains(err.Error(), "other.events") || !strings.Contains(err.Error(), `namespace "qa"`) {
 			t.Fatalf("应报告 namespace、冲突 Stream 和主题: %v", err)
 		}
-		if _, err := stream.Consumer(ctx, "qa_blue_reader"); !errors.Is(err, jetstream.ErrConsumerNotFound) {
+		if _, err := foreign.Consumer(ctx, "qa_reader"); !errors.Is(err, jetstream.ErrConsumerNotFound) {
 			t.Fatalf("冲突注册创建了 Durable: %v", err)
 		}
 		if len(called) != 0 {
@@ -377,6 +385,28 @@ func TestNamespaceLegacyStreamAndDurable(t *testing.T) {
 		c := connect(t, "qa")
 		if err := c.RegisterStreams(ctx, DefaultStreamConfig("BLUE_orders", 1, "events")); err != nil {
 			t.Fatal(err)
+		}
+		// 保留已有积压消息的主题，先扩展再替换第二个主题，验证同 namespace 可调整订阅范围。
+		for _, extra := range []string{"payments", "shipments"} {
+			cfg := DefaultStreamConfig("BLUE_orders", 1, "events", extra)
+			cfg.Description = "订单与 " + extra
+			want := stream.CachedInfo().Config
+			want.Subjects = []string{"qa.events", "qa." + extra}
+			want.Description = cfg.Description
+			updater := connect(t, "qa")
+			if err := updater.RegisterStreamRegistrations(ctx, StreamRegistration{
+				Mode:   StreamModeUpsert,
+				Config: cfg,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			info, err := stream.Info(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(info.Config, want) || info.State.Msgs != 2 {
+				t.Fatalf("同 namespace 更新应应用新主题并保留两条消息: %+v", info)
+			}
 		}
 		received := make(chan string, 2)
 		spec := DefaultJetStreamConsumer("BLUE_orders", "reader", func(_ context.Context, msg jetstream.Msg) error {
