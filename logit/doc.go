@@ -44,6 +44,8 @@
 //	logit.Info(ctx, "downstream call", fields...)
 //
 // 四个标准字段名也可通过普通字段构造器直接写入。
+// 使用 JSONEncoder 时，调用方须保证 Any 中的 json.RawMessage（含嵌套字段）和自定义
+// MarshalJSON 的输出是有效的 UTF-8 JSON。编码器不额外检查或修复这些原始字节。
 //
 // 构造专属实例(依赖注入 / 测试):
 //

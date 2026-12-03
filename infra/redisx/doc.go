@@ -81,8 +81,9 @@
 // 默认只记录失败与慢调用；LogCommands 开启后正常命令也以 Info 输出。
 // 未配置 logit 时，命令结果日志为空操作；go-redis 自有诊断沿用驱动配置，
 // 仍可能写入 stderr，与 logit 初始化状态无关。
-// 默认记录完整请求参数，可能包含 key、值和凭据。设置 OmitLogArgs 后，所有级别的命令结果日志
-// 均省略 args 字段；Pipeline 和 TxPipeline 仍按顺序列出业务命令名并保留批量统计。
+// 即使 LogCommands=false，慢调用和错误日志默认仍包含完整请求参数，例如 SET 的 key 和值。
+// 生产环境中若参数可能含会话数据、凭据等敏感信息，建议显式设置 OmitLogArgs=true。
+// 此时所有级别的命令结果日志均省略 args，Pipeline 和 TxPipeline 仍按顺序列出业务命令名并保留批量统计。
 // 日志保留 error_type 分类，并以 error_code 输出白名单内的 Redis 错误码，
 // 其他情况为空字符串；不包含命令返回值或原始错误文本。底层客户端供业务使用全部命令、
 // Pipeline、Lua 和 Pub/Sub；调用方不能自行关闭它或在运行期修改配置与 Hook。
