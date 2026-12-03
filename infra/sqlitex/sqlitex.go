@@ -98,7 +98,16 @@ func New(cfg Config) (*Client, error) {
 	if strings.HasPrefix(cfg.DSN, "file:") {
 		cfg.DSN, _, _ = strings.Cut(cfg.DSN, "#")
 	}
-	isMemory, isPrivate, err := classifyMemoryDSN(cfg.DSN)
+	// 驱动把 DSN 传给 C 字符串；截断会改变实际文件名或参数。
+	if strings.IndexByte(cfg.DSN, 0) >= 0 {
+		return nil, errors.New("sqlitex: NUL in DSN")
+	}
+	name, rawQuery, _ := strings.Cut(cfg.DSN, "?")
+	query, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return nil, fmt.Errorf("sqlitex: invalid DSN parameters: %w", err)
+	}
+	isMemory, isPrivate, err := classifyMemoryDSN(name, query)
 	if err != nil {
 		return nil, err
 	}
@@ -108,7 +117,7 @@ func New(cfg Config) (*Client, error) {
 	if poolCfg.MaxOpenConns > 1 && isPrivate {
 		return nil, errors.New("sqlitex: private in-memory database requires one open connection")
 	}
-	dsn, err := configureDSN(cfg, isMemory)
+	dsn, err := configureDSN(cfg, name, query, isMemory)
 	if err != nil {
 		return nil, err
 	}
@@ -131,10 +140,20 @@ func New(cfg Config) (*Client, error) {
 	return &Client{db: db, pool: pool}, nil
 }
 
-func configureDSN(cfg Config, isMemory bool) (string, error) {
-	// 模式取值由驱动校验；内存库不支持 WAL，不能让驱动静默降级。
-	if isMemory && strings.EqualFold(string(cfg.JournalMode), string(JournalModeWAL)) {
-		return "", errors.New("sqlitex: WAL requires a file database")
+func configureDSN(cfg Config, name string, query url.Values, isMemory bool) (string, error) {
+	if cfg.JournalMode != "" {
+		query.Del("_journal")
+		query.Set("_journal_mode", string(cfg.JournalMode))
+	}
+	if isMemory {
+		// 驱动优先使用短参数（包括空值），同名参数取首值；内存库会将 WAL 静默降级。
+		key := "_journal_mode"
+		if query.Has("_journal") {
+			key = "_journal"
+		}
+		if strings.EqualFold(query.Get(key), string(JournalModeWAL)) {
+			return "", errors.New("sqlitex: WAL requires a file database")
+		}
 	}
 	// 转换为驱动使用的整数毫秒前，拒绝负值、精度丢失和溢出。
 	if cfg.BusyTimeout < 0 || cfg.BusyTimeout%time.Millisecond != 0 || cfg.BusyTimeout/time.Millisecond > 1<<31-1 {
@@ -144,16 +163,7 @@ func configureDSN(cfg Config, isMemory bool) (string, error) {
 		return cfg.DSN, nil
 	}
 
-	name, rawQuery, _ := strings.Cut(cfg.DSN, "?")
-	query, err := url.ParseQuery(rawQuery)
-	if err != nil {
-		return "", fmt.Errorf("sqlitex: invalid DSN parameters: %w", err)
-	}
 	// 驱动同时支持长短参数名；显式字段覆盖 DSN 中的两种写法。
-	if cfg.JournalMode != "" {
-		query.Del("_journal")
-		query.Set("_journal_mode", string(cfg.JournalMode))
-	}
 	if cfg.Synchronous != "" {
 		query.Del("_sync")
 		query.Set("_synchronous", string(cfg.Synchronous))
@@ -177,16 +187,7 @@ func normalizePool(pool Pool) (Pool, error) {
 }
 
 // 私有内存库的每条物理连接各自持有一份数据；所有内存库都会在最后一条连接关闭后消失。
-func classifyMemoryDSN(dsn string) (memory, private bool, err error) {
-	// 驱动把 DSN 传给 C 字符串；必须在分类前拒绝会截断实际文件名或参数的 NUL。
-	if strings.IndexByte(dsn, 0) >= 0 {
-		return false, false, errors.New("sqlitex: NUL in DSN")
-	}
-	name, rawQuery, _ := strings.Cut(dsn, "?")
-	query, err := url.ParseQuery(rawQuery)
-	if err != nil {
-		return false, false, fmt.Errorf("sqlitex: invalid DSN parameters: %w", err)
-	}
+func classifyMemoryDSN(name string, query url.Values) (memory, private bool, err error) {
 	for key, values := range query {
 		// 只保护影响内存库分类的参数；SQLite 会截断参数名中的 NUL 后缀。
 		parameter, _, _ := strings.Cut(key, "\x00")

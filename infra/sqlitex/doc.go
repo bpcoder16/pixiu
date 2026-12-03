@@ -57,6 +57,8 @@
 // 优先采用原生内存模式，此时仍由 cache=shared 决定是否共享。
 // JournalMode 和 Synchronous 的取值由驱动校验，支持大小写写法及同步级别的数字别名；
 // 模块保留连接池、内存库和 BusyTimeout 的精度与范围限制。
+// 内存库的最终日志模式为 WAL 时初始化失败。显式 JournalMode 优先；否则 DSN 中
+// _journal 优先于 _journal_mode（含空值），同名参数取首值。
 //
 // 业务仓库负责创建目录、决定迁移时机及配置 SQLite 参数。常用的日志模式、
 // 锁等待时间、同步级别和外键可用 Config 字段设置，其他驱动参数仍可写入 DSN。

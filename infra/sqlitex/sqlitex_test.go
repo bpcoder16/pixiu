@@ -185,6 +185,79 @@ func TestNewProtectsMemoryDSN(t *testing.T) {
 	}
 }
 
+func TestNewChecksEffectiveJournalMode(t *testing.T) {
+	cases := []struct {
+		name        string
+		dsn         string
+		journalMode JournalMode
+		wantMode    string // 空值表示内存库必须拒绝 WAL。
+	}{
+		{
+			name: "long alias",
+			dsn:  ":memory:?_journal_mode=wAl",
+		},
+		{
+			name: "short alias",
+			dsn:  "file:shared?mode=memory&cache=shared&_journal=WAL",
+		},
+		{
+			name: "short alias takes precedence",
+			dsn:  "file:/journal-test?vfs=memdb&_journal_mode=MEMORY&_journal=WAL",
+		},
+		{
+			name:     "short alias overrides WAL",
+			dsn:      ":memory:?_journal=OFF&_journal_mode=WAL",
+			wantMode: "off",
+		},
+		{
+			name:     "empty short alias overrides WAL",
+			dsn:      ":memory:?_journal_mode=WAL&_journal=",
+			wantMode: "memory",
+		},
+		{
+			name:     "first value wins",
+			dsn:      ":memory:?_journal=OFF&_journal=WAL",
+			wantMode: "off",
+		},
+		{
+			name:        "explicit mode overrides aliases",
+			dsn:         ":memory:?_journal_mode=WAL&_journal=wal",
+			journalMode: JournalModeOff,
+			wantMode:    "off",
+		},
+		{
+			name:     "file allows WAL",
+			dsn:      testDSN(t) + "&_journal_mode=WAL",
+			wantMode: "wal",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, err := New(Config{
+				Name:        "journal",
+				DSN:         tc.dsn,
+				JournalMode: tc.journalMode,
+			})
+			if client != nil {
+				defer client.Close()
+			}
+			if tc.wantMode == "" {
+				if client != nil || err == nil || !strings.Contains(err.Error(), "WAL requires a file database") {
+					t.Fatalf("内存库应拒绝 WAL: client=%v err=%v", client, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var mode string
+			if err := client.DB(t.Context()).Raw("PRAGMA journal_mode").Scan(&mode).Error; err != nil || mode != tc.wantMode {
+				t.Fatalf("实际日志模式 = %q, err=%v, want %q", mode, err, tc.wantMode)
+			}
+		})
+	}
+}
+
 func TestSharedMemoryUsesSameDatabase(t *testing.T) {
 	for _, dsn := range []string{
 		"file:%3Amemory%3A?cache=shared",

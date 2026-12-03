@@ -264,7 +264,7 @@
 // AckWait（或覆盖它的 BackOff）从消息投递时开始计时，应覆盖预取等待和业务处理时间，
 // 不自动 InProgress，业务仍须幂等。
 // 注册入口的 handler panic 被恢复并按业务失败处理。
-// 消费错误文本直接调用 err.Error() 获取，调用方须保证 Error 方法可安全调用；日志被过滤后不求值错误。
+// 操作结果日志仅在 Error 级别启用时读取原始错误文本。Error 方法 panic 时记录 <panic in Error()>，后续消息继续按原规则处理。
 //
 // Core 通过 RegisterCoreConsumers(setupCtx, CoreConsumer{...}) 集中注册：
 // Name 必须非空且无首尾空白，同批名称按原值判重；不同 Name 可使用相同 Subject 和 Queue，不同 Client 可使用相同 Name。

@@ -76,7 +76,7 @@ func OptFileName(name string) Option {
 }
 
 // OptDispatch 设置分级分发目标(如 Warn 以上写 .wf 文件)。
-// 同一 Writer 可被多个 Target 复用。
+// 同一级别可重复登记到相同 WriterKey，日志只写一次。分给不同 WriterKey 时 New 返回错误。
 func OptDispatch(targets ...Target) Option {
 	return func(c *config) {
 		c.fileName = ""
@@ -144,7 +144,8 @@ func New(opts ...Option) (Logger, error) {
 		if isNilInterface(t.Writer) {
 			return nil, errors.New("log: target with nil writer")
 		}
-		if t.Writer.WriterKey() == (WriterKey{}) {
+		key := t.Writer.WriterKey()
+		if key == (WriterKey{}) {
 			return nil, errors.New("log: target with zero writer key")
 		}
 		if len(t.Levels) == 0 {
@@ -154,6 +155,9 @@ func New(opts ...Option) (Logger, error) {
 			i := bitIndex(lv)
 			if i < 0 {
 				return nil, fmt.Errorf("log: invalid level %d in target", lv)
+			}
+			if previous := l.levelWriter[i]; previous != nil && previous.WriterKey() != key {
+				return nil, fmt.Errorf("log: level %s is assigned to different writers", lv)
 			}
 			l.levelWriter[i] = t.Writer
 		}

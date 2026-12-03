@@ -60,6 +60,9 @@
 //	defer logit.Close(logger) // 应用退出最后一步
 //	_ = logit.SetMinLevel(logger, logit.InfoLevel) // 可在运行期原子调整
 //
+// OptDispatch 按 WriterKey 识别目标。同一级别重复指向相同 WriterKey 时只写一次，
+// 指向不同 WriterKey 时 New 返回包含冲突级别的错误。
+//
 // 应用退出时，先停止接收新请求、等待后台任务结束并关闭其他组件，再关闭 Logger。
 // 其他组件在收尾期间可能仍需记录日志，因此 logit.Close 应是资源关闭的最后一步。
 //

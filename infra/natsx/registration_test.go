@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -1081,7 +1082,10 @@ func TestRegisteredJetStreamAckRetryPanicAndExhaustion(t *testing.T) {
 				if name == "panic" && meta.NumDelivered == 1 {
 					panic("expected panic")
 				}
-				if name == "exhausted" || meta.NumDelivered == 1 {
+				if name == "success" && meta.NumDelivered == 1 {
+					return (*os.PathError)(nil)
+				}
+				if name == "exhausted" {
 					return errors.New("expected failure")
 				}
 				return nil
@@ -1137,7 +1141,7 @@ func TestRegisteredJetStreamAckRetryPanicAndExhaustion(t *testing.T) {
 		waitWorkerPending(t, consumer, want)
 	}
 	var callbacks, failures int
-	var panicStack, exhausted bool
+	var panicStack, exhausted, retriedAfterErrorPanic bool
 	for _, record := range readLogs(t, buf) {
 		details, _ := record[logit.DownstreamDetailsKey].(map[string]any)
 		if details["operation"] != "jetStreamCallback" {
@@ -1149,6 +1153,12 @@ func TestRegisteredJetStreamAckRetryPanicAndExhaustion(t *testing.T) {
 		}
 		panicStack = panicStack || record["panic_stack"] != nil
 		exhausted = exhausted || record["outcome"] == "exhausted"
+		if record["consumer"] == "success" && record["outcome"] == "retry" && details["err"] == "<panic in Error()>" {
+			retriedAfterErrorPanic = true
+		}
+	}
+	if !retriedAfterErrorPanic {
+		t.Error("缺少错误文本求值 panic 后的重投日志")
 	}
 	if callbacks != 7 || failures != 5 || !panicStack || !exhausted {
 		t.Fatalf("结果日志重复或缺失: callbacks=%d failures=%d panic=%v exhausted=%v", callbacks, failures, panicStack, exhausted)
@@ -1250,6 +1260,12 @@ func TestRegisteredJetStreamZeroRetryDelay(t *testing.T) {
 	}
 }
 
+type formattedCoreError struct{}
+
+func (formattedCoreError) Error() string { return "core failure" }
+
+func (formattedCoreError) Format(s fmt.State, verb rune) { fmt.Fprint(s, "formatted") }
+
 func TestRegisteredCoreBroadcastQueueReplyAndFailure(t *testing.T) {
 	buf := captureLogs(t)
 	c := registrationClient(t)
@@ -1281,7 +1297,9 @@ func TestRegisteredCoreBroadcastQueueReplyAndFailure(t *testing.T) {
 			case "panic":
 				panic("core panic")
 			case "error":
-				return errors.New("core failure")
+				return formattedCoreError{}
+			case "typed-nil":
+				return (*os.PathError)(nil)
 			}
 			return msg.Respond([]byte("reply"))
 		},
@@ -1289,7 +1307,7 @@ func TestRegisteredCoreBroadcastQueueReplyAndFailure(t *testing.T) {
 	if err := c.RegisterCoreConsumers(ctx, specs...); err != nil {
 		t.Fatal(err)
 	}
-	for _, payload := range []string{"panic", "error"} {
+	for _, payload := range []string{"panic", "error", "typed-nil"} {
 		if err := c.Publish(ctx, "core.request", []byte(payload)); err != nil {
 			t.Fatal(err)
 		}
@@ -1309,16 +1327,21 @@ func TestRegisteredCoreBroadcastQueueReplyAndFailure(t *testing.T) {
 		t.Fatal("广播或 Queue 分发不正确")
 	}
 	var failures, panicStacks int
+	var errorTexts []string
 	for _, record := range readLogs(t, buf) {
 		details, _ := record[logit.DownstreamDetailsKey].(map[string]any)
 		if details["operation"] == "coreCallback" && record["level"] == "ERROR" {
 			failures++
+			errorTexts = append(errorTexts, fmt.Sprint(details["err"]))
 			if record["panic_stack"] != nil {
 				panicStacks++
 			}
 		}
 	}
-	if failures != 2 || panicStacks != 1 {
+	if !slices.Contains(errorTexts, "core failure") || !slices.Contains(errorTexts, "<panic in Error()>") {
+		t.Errorf("消费错误文本异常: %q", errorTexts)
+	}
+	if failures != 3 || panicStacks != 1 {
 		t.Fatalf("Core 错误或 panic 堆栈日志数量: failures=%d panicStacks=%d", failures, panicStacks)
 	}
 }

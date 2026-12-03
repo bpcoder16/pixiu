@@ -216,13 +216,23 @@ func (c *Client) logResult(ctx context.Context, action, subject string, msg, rep
 	c.appendMessageDetails(details, "request", msg)
 	c.appendMessageDetails(details, "response", reply)
 	if err != nil {
-		details["err"] = err.Error()
+		details["err"] = operationErrorText(err)
 	}
 	if ack != nil {
 		details["ack"] = ack
 	}
 	fields := logit.DownstreamFields(downstreamType, c.name, elapsed, details)
 	logit.Output(ctx, level, 1, downstreamType, fields...)
+}
+
+// 保留 Error 方法的原始文本，并隔离该方法自身的 panic，避免消费协程因写日志而退出。
+func operationErrorText(err error) (message string) {
+	defer func() {
+		if recover() != nil {
+			message = "<panic in Error()>"
+		}
+	}()
+	return err.Error()
 }
 
 func (c *Client) appendMessageDetails(details map[string]any, prefix string, msg *nats.Msg) {

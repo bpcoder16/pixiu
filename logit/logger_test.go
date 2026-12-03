@@ -343,6 +343,40 @@ func TestLoggerDispatch(t *testing.T) {
 	}
 }
 
+func TestLoggerDispatchRejectsConflictingWriters(t *testing.T) {
+	closes := 0
+	first := &countedStatsWriter{key: NewWriterKey(), closes: &closes}
+	second := &countedStatsWriter{key: NewWriterKey(), closes: &closes}
+	l, err := New(OptDispatch(
+		Target{Levels: []Level{InfoLevel, ErrorLevel}, Writer: first},
+		Target{Levels: []Level{WarnLevel, ErrorLevel}, Writer: second},
+	))
+	if l != nil || err == nil || !strings.Contains(err.Error(), ErrorLevel.String()) {
+		t.Fatalf("路由冲突时应返回 nil Logger 和包含 ERROR 的错误，得到 %T, %v", l, err)
+	}
+	if closes != 0 {
+		t.Fatalf("构造失败时关闭了调用方的 Writer %d 次", closes)
+	}
+}
+
+func TestLoggerDispatchAcceptsRepeatedWriterKey(t *testing.T) {
+	var out bytes.Buffer
+	// 值副本共享底层 Writer 和标识，动态值本身不可比较。
+	type writerCopy struct {
+		Writer
+		state []byte
+	}
+	w := writerCopy{Writer: NewWriter(&out)}
+	l := MustNew(OptDispatch(
+		Target{Levels: []Level{ErrorLevel, ErrorLevel}, Writer: w},
+		Target{Levels: []Level{ErrorLevel}, Writer: w},
+	))
+	l.Error(context.Background(), "重复路由")
+	if got := strings.Count(out.String(), "重复路由"); got != 1 {
+		t.Fatalf("重复登记的级别写入了 %d 次", got)
+	}
+}
+
 func TestLoggerCaller(t *testing.T) {
 	l, buf := newTestLogger(t, OptCaller(true))
 	ctx := WithContext(context.Background())
