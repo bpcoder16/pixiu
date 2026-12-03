@@ -32,7 +32,8 @@ type Config struct {
 	// LoggerName 指定请求使用的命名 Logger;为空时沿用请求 context 的 Logger 路由。
 	LoggerName string
 
-	// RequireLogID 要求入站请求携带非空的 PIXIU-Log-Id，缺少时返回 HTTP 400。RegisterOpenAPI 的文档请求可省略此头。
+	// RequireLogID 要求入站请求携带非空的 PIXIU-Log-Id，缺少时返回 HTTP 400。
+	// Middlewares 中的 CORS 策略处理的预检和 RegisterOpenAPI 的文档请求可省略此头。
 	RequireLogID bool
 
 	// DisableAccessLog 关闭 HTTP 访问日志,不影响 Observe 回调或 panic 错误日志。
@@ -87,6 +88,7 @@ type RequestResult struct {
 type panicKey struct{}
 type abortKey struct{}
 type openAPIRouteKey struct{}
+type preflightMissingLogIDKey struct{}
 
 // New 创建独立 Engine,默认关闭自动重定向,不改变 Gin 全局模式、Validator 或注册管理端点。
 func New(cfg Config) (*gin.Engine, error) {
@@ -108,13 +110,31 @@ func New(cfg Config) (*gin.Engine, error) {
 	if cfg.RequireLogID {
 		// 校验调用方的原始头，响应头可能已经由 requestContext 生成。拒绝结果仍由 observe 采集。
 		r.Use(func(c *gin.Context) {
-			if strings.TrimSpace(c.GetHeader(TraceHeader)) == "" && !c.GetBool(openAPIRouteKey{}) {
-				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": TraceHeader + " header is required"})
+			if strings.TrimSpace(c.GetHeader(TraceHeader)) != "" || c.GetBool(openAPIRouteKey{}) {
+				return
 			}
+			if isCORSPreflight(c.Request) {
+				// 浏览器仅声明正式请求的头名，先让配置的 CORS 中间件答复预检。
+				c.Set(preflightMissingLogIDKey{}, true)
+				return
+			}
+			rejectMissingLogID(c)
 		})
 	}
 	r.Use(cfg.Middlewares...)
+	if cfg.RequireLogID {
+		r.Use(func(c *gin.Context) {
+			// CORS 未接管的预检仍须在进入路由前按原始请求头校验。
+			if c.GetBool(preflightMissingLogIDKey{}) {
+				rejectMissingLogID(c)
+			}
+		})
+	}
 	return r, nil
+}
+
+func rejectMissingLogID(c *gin.Context) {
+	c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": TraceHeader + " header is required"})
 }
 
 func requestContext(loggerName string) gin.HandlerFunc {

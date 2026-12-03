@@ -123,6 +123,69 @@ func TestCORS(t *testing.T) {
 	}
 }
 
+func TestCORSPreflightWithRequiredLogID(t *testing.T) {
+	const origin = "https://web.example.com"
+	cors, err := NewCORS(CORSRule{
+		PathPrefix:   "/api",
+		AllowOrigins: []string{origin},
+		AllowMethods: []string{http.MethodPost},
+		AllowHeaders: []string{TraceHeader},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := New(Config{
+		RequireLogID: true,
+		Middlewares:  []gin.HandlerFunc{cors},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := func(c *gin.Context) { c.String(http.StatusOK, "handled") }
+	engine.POST("/api/items", handler)
+	engine.OPTIONS("/outside", handler)
+
+	for _, tc := range []struct {
+		name, method, path, origin, requestedMethod, logID string
+		status                                             int
+		allowOrigin                                        string
+	}{
+		{"允许的预检", "OPTIONS", "/api/items", origin, "POST", "", 204, origin},
+		{"拒绝的来源", "OPTIONS", "/api/items", "https://other.example.com", "POST", "", 204, ""},
+		{"规则外的预检", "OPTIONS", "/outside", origin, "POST", "", 400, ""},
+		{"普通 OPTIONS", "OPTIONS", "/api/items", origin, "", "", 400, ""},
+		{"正式请求缺少 ID", "POST", "/api/items", origin, "", "", 400, ""},
+		{"正式请求携带 ID", "POST", "/api/items", origin, "", "upstream-id", 200, origin},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			req.Header.Set("Origin", tc.origin)
+			if tc.requestedMethod != "" {
+				req.Header.Set("Access-Control-Request-Method", tc.requestedMethod)
+				req.Header.Set("Access-Control-Request-Headers", TraceHeader)
+			}
+			if tc.logID != "" {
+				req.Header.Set(TraceHeader, tc.logID)
+			}
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, req)
+			h := w.Result().Header
+			if w.Code != tc.status || h.Get("Access-Control-Allow-Origin") != tc.allowOrigin {
+				t.Fatalf("响应 %d，头 %v", w.Code, h)
+			}
+			if tc.requestedMethod != "" && tc.allowOrigin != "" {
+				if h.Get("Access-Control-Allow-Methods") != tc.requestedMethod ||
+					!httpguts.HeaderValuesContainsToken(h.Values("Access-Control-Allow-Headers"), TraceHeader) {
+					t.Fatalf("预检未放行正式请求的方法和日志头: %v", h)
+				}
+			}
+			if tc.status == http.StatusOK && (w.Body.String() != "handled" || h.Get(TraceHeader) != tc.logID) {
+				t.Fatalf("正式请求未携带原 ID 完成: %s %v", w.Body, h)
+			}
+		})
+	}
+}
+
 func TestCORSUsesSameScopeAsRouter(t *testing.T) {
 	mw, err := NewCORS(CORSRule{
 		PathPrefix:   "/web",

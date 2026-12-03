@@ -42,7 +42,9 @@
 // 自行重新开启 Gin 自动重定向会绕过内置中间件,不产生访问日志、Observe 或日志 ID 响应头。
 // 通过 TraceHeader(PIXIU-Log-Id)接收并回写日志 ID;非空值原样使用,缺失或为空时生成。
 // 服务间接口可设置 Config.RequireLogID；缺少该请求头、值为空或仅含空白时，返回 HTTP 400 并跳过业务处理。
-// 业务接口、探针和 OPTIONS 预检均执行校验。RegisterOpenAPI 注册的文档页面、资源和 JSON 可省略请求头，由框架生成日志 ID。
+// 将 NewCORS 加入 Config.Middlewares 后，匹配路径的浏览器预检由 CORS 策略答复，预检本身可省略日志 ID。
+// 浏览器要在正式请求中发送日志 ID，规则的 AllowHeaders 须包含 TraceHeader。
+// 正式请求、普通 OPTIONS 和超出规则路径的预检仍执行校验。RegisterOpenAPI 注册的文档请求可省略日志 ID。
 // 每个请求从进入 ginx 开始独立计时，父 context 和其他请求的下游耗时分别汇总。
 // 访问日志统一使用 logit.InfoDuration,不随状态码改变 Info 级别。
 // LogRequestInfo、LogResponseInfo 默认关闭,分别追加 request_info、response_info 详情;

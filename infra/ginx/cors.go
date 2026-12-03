@@ -204,6 +204,11 @@ func serializedOrigin(raw string) (string, error) {
 	return u.Scheme + "://" + host, nil
 }
 
+func isCORSPreflight(req *http.Request) bool {
+	return req.Method == http.MethodOptions &&
+		req.Header.Get("Origin") != "" && req.Header.Get("Access-Control-Request-Method") != ""
+}
+
 func (p *corsPolicy) apply(c *gin.Context) {
 	req := c.Request
 	h := c.Writer.Header()
@@ -216,11 +221,11 @@ func (p *corsPolicy) apply(c *gin.Context) {
 			addVary(h, "Access-Control-Request-Headers")
 		}
 	}
-	requestMethod := req.Header.Values("Access-Control-Request-Method")
 	origin := req.Header.Get("Origin")
-	preflight := method == http.MethodOptions && origin != "" && len(requestMethod) > 0 && requestMethod[0] != ""
+	preflight := isCORSPreflight(req)
 	if preflight {
 		defer c.AbortWithStatus(http.StatusNoContent)
+		requestMethod := req.Header.Values("Access-Control-Request-Method")
 		method = requestMethod[0]
 		if len(requestMethod) != 1 || !p.allowsHeaders(req.Header.Values("Access-Control-Request-Headers")) {
 			return
