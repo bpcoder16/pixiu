@@ -187,8 +187,10 @@
 // 仅复用 Client；每次调用必须创建新 Request，每个 Request 只执行一次，
 // 不得重复或并发执行，也不应改写 Attempt；同次执行内的节点切换由 httpcall 管理。
 // HTTP 4xx/5xx 遵循 Resty 语义，不自动返回 Go error，业务应检查响应状态。
-// 重试时 Resty 可能复用 SetError 指定的错误对象，后一次响应缺少的字段可能保留前一次的值。
-// 如需只解析最终错误响应，可在请求结束后将 resp.Body() 解码到新对象中。
+// 集群换节点沿用 Resty 原生行为。v2.17.2 可能复用请求级或客户端级 SetError 目标，
+// 最终错误对象可能保留前一次响应的字段，甚至纯文本 200 响应的 resp.Error() 也可能非 nil。
+// 先处理 Go 错误，再按最终 HTTP 状态码判断结果。需要准确的 JSON 错误字段时，避免设置
+// SetError，将最终 resp.Body() 解码到新声明的零值对象，并检查解码错误。
 // OptResty 中的 SetTimeout(0) 可关闭客户端级上限，此时应通过请求 context 设置截止时间。
 // 超时参数遵循 Resty 自身语义。OptResty 可在 New 时配置认证和传输器等底层参数；
 // nil 回调会 panic。自定义 Resty 事件回调也应在 OptResty 中注册；New 后通过

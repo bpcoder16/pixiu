@@ -8,7 +8,7 @@
 
 顶层包彼此独立，生产代码只依赖 Go 标准库，适合直接用在服务或命令行工具中。例如，`moneyx.YuanToCent("19.90")` 会得到整数 `1990` 分。`infra/` 中的组件封装 Gin、GORM、NATS 等库，应用按需创建客户端、注册路由或消息处理函数，并控制服务的启动和关闭。
 
-[快速开始](#快速开始) · [按场景选包](#按场景选包) · [HTTP 调用示例](#http-调用示例) · [开发与验证](#开发与验证)
+[快速开始](#快速开始) · [按场景选包](#按场景选包) · [HTTP 调用示例](#http-调用示例) · [升级到 v1.0.0](#升级到-v100) · [开发与验证](#开发与验证)
 
 ## 快速开始
 
@@ -18,7 +18,7 @@
 mkdir hello-pixiu
 cd hello-pixiu
 go mod init example.com/hello-pixiu
-go get github.com/bpcoder16/pixiu/logit@v0.2.12
+go get github.com/bpcoder16/pixiu/logit@v1.0.0
 ```
 
 把下面的代码保存为 `main.go`，然后运行 `go run .`。
@@ -114,7 +114,7 @@ func main() {
 
 一次请求慢在哪里？`httpcall` 把下游调用的耗时写入 `context`，`logit.InfoDuration` 在请求结束时输出汇总。下面的程序会启动临时本地 HTTP 服务并访问一次，只需 Go 环境。
 
-在快速开始的目录运行 `go get github.com/bpcoder16/pixiu/infra/httpcall@v0.2.12`，将 `main.go` 替换为下方程序，再运行 `go run .`。
+在快速开始的目录运行 `go get github.com/bpcoder16/pixiu/infra/httpcall@v1.0.0`，将 `main.go` 替换为下方程序，再运行 `go run .`。
 
 <details>
 <summary>查看完整的 HTTP 示例</summary>
@@ -159,6 +159,7 @@ func checkHealth() error {
 	ctx = logit.WithStart(logit.WithContextLogID(ctx))
 
 	client := httpcall.New("health")
+	defer client.Close()
 	resp, err := client.Request(ctx).Get(server.URL)
 	if err != nil {
 		return err
@@ -183,6 +184,17 @@ func checkHealth() error {
 常驻服务应在启动时创建并复用 `httpcall.Client`，每次调用用 `Request(ctx)` 创建请求，并从响应状态码判断 HTTP 4xx 和 5xx。需要向下游服务传递已有 `logId` 时，启用 `OptPropagateLogID(true)`。[HTTP 客户端用法](infra/httpcall/doc.go)
 
 `httpcall` 默认记录请求摘要，开启详情会记录原始请求头和可读取的正文。`redisx` 默认在慢调用和错误日志中记录完整命令参数，设置 `OmitLogArgs: true` 可省略键和值。[HTTP 日志](infra/httpcall/doc.go) · [Redis 日志](infra/redisx/doc.go)
+
+## 升级到 v1.0.0
+
+从 v0.3.4 升级时，使用 Go 1.27.3 或更高版本，运行 `go get github.com/bpcoder16/pixiu@v1.0.0`。导入路径保持不变。升级前请核对以下配置和调用方式。
+
+| 模块 | 迁移要点 |
+| --- | --- |
+| [ClickHouse](infra/clickhousex/doc.go) | 将 `Master` 和 `Slaves` 改为 `Nodes []clickhousex.Node`。每个节点只填 `Host` 和 `Port`，把原 `Endpoint` 的认证、数据库、协议和连接池等参数移到 `Config`。将 `MasterDB(ctx)` 和 `SlaveDB(ctx)` 改为 `DB(ctx)`。只有能处理相同读写请求的节点才能共用一个池，需隔离读写时分别创建客户端。 |
+| [HTTP 下游](infra/httpcall/doc.go) | 移除自定义 Resty 重试配置，否则构造客户端时会 panic。多节点集群默认允许所有 HTTP 方法换节点重试一次，非幂等写入请使用 `DisableRetry: true` 的独立客户端。换节点后 `SetError` 可能残留上次错误字段，请按最终状态码判断结果，按需将最终错误正文解码到新对象。独立客户端用完调用 `Close()`。 |
+| [NATS](infra/natsx/doc.go) | 非空 `Namespace` 只接受小写英文字母和数字。改名会影响资源名和主题，请同步核对生产者、消费者及现有 Stream。JetStream 消费配置中的 `FilterSubject` 和 `FilterSubjects` 只能选用一个。 |
+| [日志](logit/doc.go) | `SetPanicLogger` 新增可选的脱敏字段名。直接调用仍可只传 Writer，若把它赋给 `func(logit.Writer)` 类型的变量，请改用包装函数。 |
 
 ## 开发与验证
 
