@@ -84,7 +84,7 @@
 //	    {
 //	      "Effect": "Allow",
 //	      "Action": "sts:AssumeRole",
-//	      "Resource": "acs:ram:*:<配置专属ID>:role/de-card-oss-upload-role"
+//	      "Resource": "acs:ram:*:<配置专属ID>:role/example-oss-upload-role"
 //	    }
 //	  ]
 //	}
@@ -108,7 +108,7 @@
 //   - 第 16 行：开始第二条规则，用于授权 STS 角色扮演。
 //   - 第 17 行：Effect 为 Allow，表示允许扮演 Resource 指定的角色。
 //   - 第 18 行：sts:AssumeRole 允许调用 STS 换取该角色的临时凭证，本身不授予 OSS 操作权限。
-//   - 第 19 行：只允许扮演 <配置专属ID> 所属账号下的 de-card-oss-upload-role 角色。
+//   - 第 19 行：只允许扮演 <配置专属ID> 所属账号下的 example-oss-upload-role 角色。
 //   - 第 20 行：结束第二条规则。
 //   - 第 21 行：结束 Statement 规则数组。
 //   - 第 22 行：结束整个权限策略对象。
@@ -125,16 +125,16 @@
 // <配置专属ID> 是目标 RAM 角色所属阿里云主账号的账号 ID（Account ID，也称 UID），
 // 不是 AccessKeyID、RAM 用户 ID、角色 ID、登录名或应用自行生成的 ID。
 // 查找方法：
-//   - 优先使用 RAM 控制台：身份管理 → 角色 → de-card-oss-upload-role → 基本信息，查看角色 ARN。
+//   - 优先使用 RAM 控制台：身份管理 → 角色 → example-oss-upload-role → 基本信息，查看角色 ARN。
 //     若角色不存在，先创建实际需要的角色。ARN 格式为 acs:ram::<账号ID>:role/<角色名称>，
 //     将其中的账号 ID 填入 <配置专属ID>，角色名称也按 ARN 的实际值填写。
 //   - 也可登录目标角色所属账号的阿里云控制台，将鼠标悬停在右上角头像，查看账号 ID；
 //     RAM 用户登录时查看的是主账号 ID，也可由主账号在账号中心的概览页面查看。
 //
-// 例如目标角色 ARN 为 acs:ram::1234567890123456:role/de-card-oss-upload-role，
+// 例如目标角色 ARN 为 acs:ram::1234567890123456:role/example-oss-upload-role，
 // 则示例第 19 行填写为：
 //
-//	"Resource": "acs:ram:*:1234567890123456:role/de-card-oss-upload-role"
+//	"Resource": "acs:ram:*:1234567890123456:role/example-oss-upload-role"
 //
 // 1234567890123456 仅为示例，必须换成实际账号 ID，不保留尖括号；
 // 跨账号扮演时填写目标角色所属账号 ID，不是发起 AssumeRole 的 RAM 用户所属账号 ID。
@@ -155,7 +155,7 @@
 //   - 给目标角色单独授予第一条 OSS 规则，并在该角色的信任策略 Principal 中允许调用者扮演。
 //     用户具有 OSS 权限不会自动使目标角色具有相同权限；上述 JSON 是权限策略，不是角色信任策略。
 //   - 独立初始化 stsx.Client，将角色 ARN、会话名和对象策略传给 AssumeRole。
-//     STS 连接配置见 aliyunstsx.<name>.yaml；OSS 配置不再包含 STS 字段。
+//     应用通过 stsx.Config 单独提供 STS 连接参数。
 //     服务端上传、查询、下载签名仍使用 OSS 实例自身的凭据。
 //
 // 官方参考：

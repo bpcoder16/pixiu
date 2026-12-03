@@ -562,6 +562,8 @@ func TestRunNamedTimeoutCompletesNormally(t *testing.T) {
 			if _, ok := taskCtx.Deadline(); !ok {
 				return nil, errors.New("任务未收到整体截止时间")
 			}
+			// 让任务跨过时钟的最小刻度，避免立即返回时测得零耗时。
+			time.Sleep(time.Millisecond)
 			return 42, nil
 		},
 	}, WithTimeout(time.Second))

@@ -2,17 +2,21 @@
   <img src="assets/pixiu-logo.png" width="160" alt="貔貅 Pixiu 吉祥物">
 </p>
 
-# 貔貅 · Pixiu
+# 貔貅 · Pixiu v1.0.0
 
-**Pixiu 是一个可以按包使用的 Go 后端基础库，涵盖日志、HTTP 服务、消息处理和数据访问。** 你可以只用 `logit` 给现有服务加上结构化日志，也可以把 Gin 入口、下游 HTTP 调用和数据库查询串在同一个请求上下文里，在一条汇总日志中看到时间花在哪里。
+Pixiu 是一个按包使用的 Go 后端基础库。可以从一条结构化日志开始，也可以把 HTTP 入口、下游调用和数据库查询串在同一个 `context.Context` 中，查看一次请求的总耗时和各项下游耗时。
 
-顶层包彼此独立，生产代码只依赖 Go 标准库，适合直接用在服务或命令行工具中。例如，`moneyx.YuanToCent("19.90")` 会得到整数 `1990` 分。`infra/` 中的组件封装 Gin、GORM、NATS 等库，应用按需创建客户端、注册路由或消息处理函数，并控制服务的启动和关闭。
+[快速开始](#快速开始) · [按场景选包](#按场景选包) · [记录下游耗时](#记录下游耗时) · [服务接入约定](#服务接入约定) · [开发与验证](#开发与验证) · [许可证](#许可证)
 
-[快速开始](#快速开始) · [按场景选包](#按场景选包) · [HTTP 调用示例](#http-调用示例) · [升级到 v1.0.0](#升级到-v100) · [开发与验证](#开发与验证)
+## 版本与兼容性
+
+**v1.0.0 是 Pixiu 的首个正式版本。从 v1.0.0 起，后续版本将对所有已发布的公开功能保持向下兼容。** 兼容范围包括公开 API、配置项及其默认行为，以及文档约定的输入、输出和错误语义。已有应用可以继续使用原有的导入路径、调用方式和配置。
+
+所有公开包共用一个 Go 模块 `github.com/bpcoder16/pixiu`。顶层包彼此独立，生产代码只依赖 Go 标准库。`infra/` 提供可以组合使用的客户端、服务和中间件。应用负责选择组件、传入配置和管理资源生命周期。
 
 ## 快速开始
 
-需要 **Go 1.27.3 或更高版本**。下面新建一个 Go module，用同一个 `logId` 关联两条 JSON 日志。已有项目只需在模块目录执行最后一条命令。
+使用 **Go 1.27.3 或更高版本**。在已有 Go 模块中只需执行最后一行。新建示例项目时，依次运行以下命令。
 
 ```sh
 mkdir hello-pixiu
@@ -21,7 +25,7 @@ go mod init example.com/hello-pixiu
 go get github.com/bpcoder16/pixiu/logit@v1.0.0
 ```
 
-把下面的代码保存为 `main.go`，然后运行 `go run .`。
+将下面的代码保存为 `main.go`，运行 `go run .`。
 
 ```go
 package main
@@ -46,78 +50,79 @@ func main() {
 }
 ```
 
-两条日志会带上相同的 `logId` 和 `job`。一次运行的输出节选如下，省略了级别和时间戳。
+两条日志共享同一个 `logId` 和任务名。下面省略了级别和时间戳，实际的 `logId` 由程序生成。
 
 ```jsonl
 {"logId":"6943c048-b4b9-4685-9be8-b05810d34ec3","job":"catalog-sync","msg":"开始同步"}
 {"logId":"6943c048-b4b9-4685-9be8-b05810d34ec3","job":"catalog-sync","msg":"同步完成"}
 ```
 
-这里直接使用创建好的 Logger。希望 Pixiu 的 HTTP、数据库等组件也写入同一目标时，在应用启动时调用 `logit.SetDefault(logger)`。[日志用法](logit/doc.go)
+`WithContextLogID` 初始化日志字段并添加追踪 ID。`AddField` 追加的字段会出现在后续使用该上下文的日志里。需要让 Pixiu 组件也写入这个 Logger 时，在应用启动时调用 `logit.SetDefault(logger)`。
 
 ## 按场景选包
 
-所有包都在 `github.com/bpcoder16/pixiu` 这一个 Go module 下。下表中的包名也是相对导入路径，点开可查看该包的调用示例。使用 SQLite 驱动还需启用 cgo 并准备 C 编译器。[模块定义](go.mod)
+下表使用相对导入路径。点击包名可查看使用示例、参数含义和边界条件。
 
-### 日志、并发与应用退出
+### 基础工具
 
-| 想做什么 | 使用的包 |
+| 包 | 用途 |
 | --- | --- |
-| 输出结构化日志，把请求字段、下游耗时和总耗时放进同一条记录 | [`logit`](logit/doc.go) |
-| 按小时或天轮转文件，通过稳定路径访问当前文件 | [`rotatefile`](rotatefile/doc.go) |
-| 并发执行一组任务，按名称收集结果和错误 | [`conc`](conc/doc.go) |
-| 在一个总期限内按登记逆序关闭资源 | [`lifecycle`](lifecycle/doc.go) |
-| 让多个常驻服务一起运行，退出时停止接收新工作并等待在途工作结束 | [`infra/apprun`](infra/apprun/doc.go) |
-| 提交本地后台任务，或按 Cron 表达式、固定及随机间隔调度 | [`infra/taskpool`](infra/taskpool/doc.go)、[`infra/cronx`](infra/cronx/doc.go) |
+| [`logit`](logit/doc.go) | 输出文本或有序 JSON 日志，按级别分流，关联请求字段和下游耗时 |
+| [`rotatefile`](rotatefile/doc.go) | 按小时或按天轮转文件，通过固定软链接访问当前文件 |
+| [`conc`](conc/doc.go) | 并发执行一组具名任务，按名称收集结果和错误 |
+| [`lifecycle`](lifecycle/doc.go) | 在统一的超时预算内，按登记的逆序关闭资源 |
+| [`moneyx`](moneyx/doc.go) · [`percentx`](percentx/doc.go) | 精确换算金额和百分比，例如 `YuanToCent("19.90")` 得到 1990 分，`Parse("10.01%")` 得到 1001 个万分之一 |
+| [`jsonx`](jsonx/doc.go) | 解码流中的首个 JSON 值，保留解码期间遇到的底层读取错误 |
+| [`cryptox`](cryptox/doc.go) | 使用 HMAC-SHA256、AES-GCM 和密码学安全随机数 |
+| [`netx`](netx/doc.go) · [`validx`](validx/doc.go) | 查询本机 IPv4、IPv6 地址，校验 IP、HTTP URL、邮箱和中国大陆手机号等格式 |
 
-使用文件日志时，把绝对路径交给 `rotatefile.New`，再通过 `logit.NewWriter` 接入日志。使用 `lifecycle.Stack` 回收资源时，先登记日志关闭函数，数据库和其他组件在收尾时仍可写日志。
+### 配置、服务和任务
 
-### HTTP、长连接与消息
-
-| 想做什么 | 使用的包 |
+| 包 | 用途 |
 | --- | --- |
-| 给标准 `http.Handler` 配置监听、超时和优雅关闭 | [`infra/httpserver`](infra/httpserver/doc.go) |
-| 创建 Gin 路由，记录访问日志，恢复 panic，按需启用 CORS，使用 `with_openapi` 构建文档页 | [`infra/ginx`](infra/ginx/doc.go) |
-| 复用 HTTP 连接池，自动记录每次下游调用的状态和耗时 | [`infra/httpcall`](infra/httpcall/doc.go) |
-| 接入 WebSocket，管理连接、心跳、收发队列和握手认证回调 | [`infra/websocketx`](infra/websocketx/doc.go) |
-| 签发和验证 JWT，在路由中间件中校验签名和声明 | [`infra/jwtx`](infra/jwtx/doc.go) |
-| 使用 NATS Core 发布、订阅和请求应答，或用 JetStream 发布、消费并确认消息 | [`infra/natsx`](infra/natsx/doc.go) |
+| [`infra/configx`](infra/configx/doc.go) · [`infra/env`](infra/env/doc.go) | 将 YAML、TOML 或 JSON 解析到结构体，在启动时发布应用名、运行模式和时区 |
+| [`infra/apprun`](infra/apprun/doc.go) | 启动多个常驻服务，统一协调停收、排空和超时取消 |
+| [`infra/taskpool`](infra/taskpool/doc.go) | 在进程内排队执行异步任务，限制队列容量及工作协程数量 |
+| [`infra/cronx`](infra/cronx/doc.go) | 按六字段 Cron 表达式、固定间隔或随机间隔调度任务 |
 
-已有 Gin 路由可以直接作为 `http.Handler` 交给 `httpserver`。在 `ginx` 的处理函数中把 `c.Request.Context()` 传给下游客户端，访问日志就可以汇总本次请求的下游耗时。
+### HTTP、长连接和消息
 
-### 数据、搜索与云服务
-
-| 想做什么 | 使用的包 |
+| 包 | 用途 |
 | --- | --- |
-| 管理 GORM 连接池，显式选择 MySQL 或 PostgreSQL 的主从会话 | [`infra/mysqlx`](infra/mysqlx/doc.go)、[`infra/postgresqlx`](infra/postgresqlx/doc.go) |
-| 通过 GORM 读写 ClickHouse，多个节点共享一个连接池 | [`infra/clickhousex`](infra/clickhousex/doc.go) |
-| 打开 SQLite 文件或内存数据库 | [`infra/sqlitex`](infra/sqlitex/doc.go) |
-| 给数据访问层注入主从会话，或对包含通配符的原文做 LIKE 匹配 | [`infra/gormx`](infra/gormx/doc.go) |
-| 迁移应用登记的 GORM 模型，按记录数校准 SQL 种子数据 | [`infra/schemamigrate`](infra/schemamigrate/doc.go) |
-| 连接单机 Redis，或在进程内使用有容量上限和 TTL 的 LRU 缓存 | [`infra/redisx`](infra/redisx/doc.go)、[`infra/lrucache`](infra/lrucache/doc.go) |
-| 按 Elasticsearch 服务端主版本创建客户端，再通过统一接口读写索引和文档 | [`infra/elasticsearchx/v7`](infra/elasticsearchx/v7/doc.go)、[`infra/elasticsearchx/v8`](infra/elasticsearchx/v8/doc.go)、[`infra/elasticsearchx/v9`](infra/elasticsearchx/v9/doc.go)、[`infra/elasticsearchx`](infra/elasticsearchx/doc.go) |
-| 为短文本检索构建 Elasticsearch 查询子句 | [`infra/elasticsearchx/textsearch`](infra/elasticsearchx/textsearch/doc.go) |
-| 上传 OSS 对象、通过 STS 获取临时凭据、管理阿里云 Elasticsearch 实例和词典 | [`infra/aliyun/ossx`](infra/aliyun/ossx/doc.go)、[`infra/aliyun/stsx`](infra/aliyun/stsx/doc.go)、[`infra/aliyun/esx`](infra/aliyun/esx/doc.go) |
+| [`infra/httpserver`](infra/httpserver/doc.go) | 为标准 `http.Handler` 配置监听地址、超时和优雅关闭 |
+| [`infra/ginx`](infra/ginx/doc.go) | 创建 Gin 引擎，记录访问日志、恢复 panic，按需启用 CORS 和 OpenAPI 文档页 |
+| [`infra/httpcall`](infra/httpcall/doc.go) | 复用 HTTP 连接池，记录调用结果和耗时，按需启用多节点轮询及故障切换 |
+| [`infra/websocketx`](infra/websocketx/doc.go) | 管理 WebSocket 握手、认证回调、心跳和有界收发队列 |
+| [`infra/jwtx`](infra/jwtx/doc.go) | 签发 JWT，验证签名和声明，由应用接入路由中间件 |
+| [`infra/natsx`](infra/natsx/doc.go) | 使用 NATS Core 发布、订阅和请求应答，或通过 JetStream 发布、消费和确认消息 |
 
-### 配置与基础工具
+### 数据库和缓存
 
-| 想做什么 | 使用的包 |
+| 包 | 用途 |
 | --- | --- |
-| 将 YAML、TOML 或 JSON 配置按字段映射到 Go 结构体 | [`infra/configx`](infra/configx/doc.go) |
-| 在应用启动时初始化应用名、运行模式和时区，供其他包读取 | [`infra/env`](infra/env/doc.go) |
-| 在元与整数分、百分比文本与整数万分比之间精确换算 | [`moneyx`](moneyx/doc.go)、[`percentx`](percentx/doc.go) |
-| 读取 JSON 流的首个值，同时保留解码过程中发现的底层读取错误 | [`jsonx`](jsonx/doc.go) |
-| 使用 HMAC-SHA256、AES-GCM 或生成密码学安全随机数 | [`cryptox`](cryptox/doc.go) |
-| 查询本机 IPv4、IPv6 地址，或校验中国大陆手机号、邮箱、HTTP URL 和 IP 的格式 | [`netx`](netx/doc.go)、[`validx`](validx/doc.go) |
+| [`infra/mysqlx`](infra/mysqlx/doc.go) · [`infra/postgresqlx`](infra/postgresqlx/doc.go) | 管理连接池，通过 `MasterDB(ctx)` 和 `SlaveDB(ctx)` 显式选择主从会话 |
+| [`infra/clickhousex`](infra/clickhousex/doc.go) | 通过 `DB(ctx)` 统一读写，多个等价节点共享一个连接池，支持分批写入 |
+| [`infra/sqlitex`](infra/sqlitex/doc.go) | 打开 SQLite 文件或内存数据库，需要启用 cgo 并准备 C 编译器 |
+| [`infra/gormx`](infra/gormx/doc.go) | 向数据访问层注入主从会话，或在 LIKE 查询中按原文匹配关键词 |
+| [`infra/schemamigrate`](infra/schemamigrate/doc.go) | 迁移显式登记的 GORM 模型，按记录数校准 SQL 种子数据 |
+| [`infra/redisx`](infra/redisx/doc.go) · [`infra/lrucache`](infra/lrucache/doc.go) | 连接单机 Redis，或使用有容量上限和 TTL 的进程内 LRU 缓存 |
 
-## HTTP 调用示例
+### 搜索和云服务
 
-一次请求慢在哪里？`httpcall` 把下游调用的耗时写入 `context`，`logit.InfoDuration` 在请求结束时输出汇总。下面的程序会启动临时本地 HTTP 服务并访问一次，只需 Go 环境。
+| 包 | 用途 |
+| --- | --- |
+| [`infra/elasticsearchx`](infra/elasticsearchx/doc.go) | 通过统一接口搜索、计数和读写文档。按服务端主版本选择 [v7](infra/elasticsearchx/v7/doc.go)、[v8](infra/elasticsearchx/v8/doc.go) 或 [v9](infra/elasticsearchx/v9/doc.go) 创建客户端 |
+| [`infra/elasticsearchx/textsearch`](infra/elasticsearchx/textsearch/doc.go) | 为短文本、编号和混合输入构建 Elasticsearch 查询子句 |
+| [`infra/aliyun/ossx`](infra/aliyun/ossx/doc.go) · [`infra/aliyun/stsx`](infra/aliyun/stsx/doc.go) | 上传和管理 OSS 对象，或通过 STS 获取临时凭据 |
+| [`infra/aliyun/esx`](infra/aliyun/esx/doc.go) | 查询阿里云 Elasticsearch 实例信息，读取和更新同义词词典 |
 
-在快速开始的目录运行 `go get github.com/bpcoder16/pixiu/infra/httpcall@v1.0.0`，将 `main.go` 替换为下方程序，再运行 `go run .`。
+## 记录下游耗时
 
-<details>
-<summary>查看完整的 HTTP 示例</summary>
+下面的程序启动一个本地 HTTP 服务，调用一次健康检查接口，再输出汇总日志。它只需要本机回环端口。沿用快速开始的目录，运行以下命令，再将示例保存为 `main.go` 并执行 `go run .`。
+
+```sh
+go get github.com/bpcoder16/pixiu/infra/httpcall@v1.0.0
+```
 
 ```go
 package main
@@ -172,33 +177,31 @@ func checkHealth() error {
 }
 ```
 
-</details>
+用同一个 `logId` 可以找到两条日志。`HttpCall` 记录本次调用的地址、状态码和耗时。`健康检查完成` 中的 `HttpCall_health_1_duration_ms` 表示第一次下游调用的耗时，`total_duration_ms` 表示从 `WithStart` 到输出汇总时的总耗时。
 
-按同一个 `logId` 可以查到两条记录。
+在 Gin 服务中，直接把 `c.Request.Context()` 传给下游客户端，`ginx` 会在访问日志中汇总请求耗时。需要向下游传递已有的 `logId` 时，为 HTTP 客户端设置 `httpcall.OptPropagateLogID(true)`。
 
-| 消息 | 可以看到什么 |
-| --- | --- |
-| `HttpCall` | 客户端名称 `health`、请求方法、URL、HTTP 状态和调用耗时 |
-| `健康检查完成` | `HttpCall_health_1_duration_ms` 是第一次调用的耗时，`total_duration_ms` 是从 `WithStart` 到汇总的总耗时 |
+## 服务接入约定
 
-常驻服务应在启动时创建并复用 `httpcall.Client`，每次调用用 `Request(ctx)` 创建请求，并从响应状态码判断 HTTP 4xx 和 5xx。需要向下游服务传递已有 `logId` 时，启用 `OptPropagateLogID(true)`。[HTTP 客户端用法](infra/httpcall/doc.go)
+### 客户端和退出顺序
 
-`httpcall` 默认记录请求摘要，开启详情会记录原始请求头和可读取的正文。`redisx` 默认在慢调用和错误日志中记录完整命令参数，设置 `OmitLogArgs: true` 可省略键和值。[HTTP 日志](infra/httpcall/doc.go) · [Redis 日志](infra/redisx/doc.go)
+1. **启动时创建客户端。** 对支持命名注册的可关闭客户端，串行调用 `NewNamed` 或 `NewDefault`。只有 `NewDefault` 会设置默认实例，`Default()` 和 `Named(name)` 共享该实例。
+2. **请求期间复用客户端。** 每次 HTTP 调用都用 `Request(ctx)` 创建新请求。多个独立任务从同一父上下文派生时，可用 `logit.NewContextScope` 隔离可变日志字段，用 `logit.NewDurationScope` 单独计时。
+3. **退出时先停收，再回收资源。** `apprun` 通过 `Stop` 启动排空，`Wait(ctx)` 返回 nil 才确认完成。超时取消后，业务回调可能还在运行。确认资源不再被使用后，由所有者调用对应包的 `CloseAll`，独立 `New` 创建的客户端由创建者关闭。使用 `lifecycle.Stack` 时先登记日志关闭函数，让日志最后关闭。
 
-## 升级到 v1.0.0
+### HTTP 重试和日志
 
-从 v0.3.4 升级时，使用 Go 1.27.3 或更高版本，运行 `go get github.com/bpcoder16/pixiu@v1.0.0`。导入路径保持不变。升级前请核对以下配置和调用方式。
+- 普通 HTTP 客户端默认只尝试一次。集群模式下，各 HTTP 方法都可能换节点重试一次。非幂等写入请使用配置了 `DisableRetry: true` 的独立客户端。不要额外配置 Resty 重试策略。
+- 先检查 Go 错误，再按最终 HTTP 状态码判断结果。Resty v2.17.2 在重试时可能复用 `SetError` 目标，导致 `resp.Error()` 保留前一次响应的字段。需要准确的错误内容时，请将最终的 JSON 错误正文 `resp.Body()` 解码到新对象，并检查解码错误。[重试与响应处理](infra/httpcall/doc.go)
+- HTTP 详情日志可能包含原始请求头和正文。Redis 慢调用和错误日志默认包含命令参数，可用 `OmitLogArgs: true` 省略。文件日志使用绝对路径，可将 `rotatefile.New` 创建的文件交给 `logit.NewWriter`。
 
-| 模块 | 迁移要点 |
-| --- | --- |
-| [ClickHouse](infra/clickhousex/doc.go) | 将 `Master` 和 `Slaves` 改为 `Nodes []clickhousex.Node`。每个节点只填 `Host` 和 `Port`，把原 `Endpoint` 的认证、数据库、协议和连接池等参数移到 `Config`。将 `MasterDB(ctx)` 和 `SlaveDB(ctx)` 改为 `DB(ctx)`。只有能处理相同读写请求的节点才能共用一个池，需隔离读写时分别创建客户端。 |
-| [HTTP 下游](infra/httpcall/doc.go) | 移除自定义 Resty 重试配置，否则构造客户端时会 panic。多节点集群默认允许所有 HTTP 方法换节点重试一次，非幂等写入请使用 `DisableRetry: true` 的独立客户端。换节点后 `SetError` 可能残留上次错误字段，请按最终状态码判断结果，按需将最终错误正文解码到新对象。独立客户端用完调用 `Close()`。 |
-| [NATS](infra/natsx/doc.go) | 非空 `Namespace` 只接受小写英文字母和数字。改名会影响资源名和主题，请同步核对生产者、消费者及现有 Stream。JetStream 消费配置中的 `FilterSubject` 和 `FilterSubjects` 只能选用一个。 |
-| [日志](logit/doc.go) | `SetPanicLogger` 新增可选的脱敏字段名。直接调用仍可只传 Writer，若把它赋给 `func(logit.Writer)` 类型的变量，请改用包装函数。 |
+### OpenAPI 文档页
+
+需要文档页时，用 `with_openapi` 构建应用，并给匿名导入生成文档包的 Go 文件加上同名构建标签。调用 `ginx.RegisterOpenAPI` 注册文档页、JSON 和内嵌资源。普通构建调用该函数会返回错误。[Gin 接入示例](infra/ginx/doc.go)
 
 ## 开发与验证
 
-在仓库根目录运行以下命令。全量测试会编译本页的完整 Go 程序，覆盖 SQLite 驱动，并使用回环端口启动本地测试服务。
+在仓库根目录运行以下命令。全量测试需要启用 cgo、安装 C 编译器并允许监听本机回环端口。
 
 ```sh
 go build ./...
@@ -206,6 +209,8 @@ make test
 make test-race
 ```
 
+两组测试均覆盖普通构建和 `ginx` 的 `with_openapi` 构建。[README 示例测试](readme_test.go)会编译本页的完整 Go 程序。连接外部 MySQL、ClickHouse 和 Elasticsearch 的集成测试需要单独配置测试环境，未配置时跳过。
+
 ## 许可证
 
-Pixiu 使用 Apache License 2.0。第三方声明列出了 Go 依赖的版本和许可，以及内嵌 OpenAPI 文档页资源的来源和修改。[项目许可证](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
+Pixiu 采用 [Apache License 2.0](LICENSE)。Go 依赖、内嵌前端资源及其许可和署名见[第三方软件声明](THIRD_PARTY_NOTICES.md)。

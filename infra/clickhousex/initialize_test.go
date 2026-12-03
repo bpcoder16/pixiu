@@ -18,14 +18,20 @@ import (
 	"github.com/ClickHouse/clickhouse-go/v2/lib/proto"
 )
 
+// 与驱动的 HTTP 握手查询保持列顺序和类型一致，readonly 为 0 表示可写。
+func encodeHTTPHello(t *testing.T) []byte {
+	t.Helper()
+	return encodeHTTPBlock(t,
+		[]string{"displayName()", "version()", "revision()", "serverTimezone()", "toUInt8(getSetting('readonly'))"},
+		[]string{"String", "String", "UInt32", "String", "UInt8"},
+		"test", "25.1.1", uint32(clickhouse.ClientTCPProtocolVersion), "UTC", uint8(0),
+	)
+}
+
 func TestNewHTTPInitializationTimeout(t *testing.T) {
 	for _, stage := range []string{"hello", "ping"} {
 		t.Run(stage, func(t *testing.T) {
-			hello := encodeHTTPBlock(t,
-				[]string{"displayName()", "version()", "revision()", "timezone()"},
-				[]string{"String", "String", "UInt32", "String"},
-				"test", "25.1.1", uint32(clickhouse.ClientTCPProtocolVersion), "UTC",
-			)
+			hello := encodeHTTPHello(t)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				body, _ := io.ReadAll(r.Body)
 				query := r.URL.Query().Get("query")
@@ -76,11 +82,7 @@ func listenerNode(listener net.Listener) Node {
 }
 
 func TestHTTPNodeFailoverAndRecovery(t *testing.T) {
-	hello := encodeHTTPBlock(t,
-		[]string{"displayName()", "version()", "revision()", "timezone()"},
-		[]string{"String", "String", "UInt32", "String"},
-		"test", "25.1.1", uint32(clickhouse.ClientTCPProtocolVersion), "UTC",
-	)
+	hello := encodeHTTPHello(t)
 	ping := encodeHTTPBlock(t, []string{"1"}, []string{"UInt8"}, uint8(1))
 	var firstDown, secondDown atomic.Bool
 	newNode := func(down *atomic.Bool) Node {

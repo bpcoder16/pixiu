@@ -218,11 +218,7 @@ func TestCreateInBatchesStopsOnCancellation(t *testing.T) {
 
 func newHTTPWriteClient(t *testing.T, onWrite func(http.ResponseWriter, []uint64)) *Client {
 	t.Helper()
-	hello := encodeHTTPBlock(t,
-		[]string{"displayName()", "version()", "revision()", "timezone()"},
-		[]string{"String", "String", "UInt32", "String"},
-		"test", "25.1.1", uint32(clickhouse.ClientTCPProtocolVersion), "UTC",
-	)
+	hello := encodeHTTPHello(t)
 	ping := encodeHTTPBlock(t, []string{"1"}, []string{"UInt8"}, uint8(1))
 	describe := encodeHTTPBlock(t,
 		[]string{"name", "type", "default_type", "default_expression", "comment", "codec_expression", "ttl_expression"},
