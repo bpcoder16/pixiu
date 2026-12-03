@@ -187,6 +187,8 @@
 // 超时参数遵循 Resty 自身语义。OptResty 可在 New 时配置认证、重试和传输器等底层参数；
 // nil 回调会 panic。自定义 Resty 事件回调也应在 OptResty 中注册；New 后通过
 // Resty() 追加回调，若回调 panic，可能使同一次调用产生两条结果日志。
+// OnBeforeRequest 回调如需设置 context，每次都必须从当前 req.Context() 派生。
+// 直接换回原始 context 或使用 context.Background() 可能丢失取消信号、计时起点和集群路由状态。
 // 公共认证和请求头可在 OptResty 中通过 SetAuthToken、SetHeader 设置；
 // 仅针对单次调用的值应设置在 Request(ctx) 返回的请求上。
 // OptPropagateLogID 默认关闭；开启后从 context 的 meta 读取已有 logId，

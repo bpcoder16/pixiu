@@ -243,30 +243,17 @@ func (c *cluster) route(_ *resty.Client, req *resty.Request) error {
 		return errors.New("httpcall: cluster requires a relative request URL")
 	}
 	var state *requestRoute
-	started := req.Time
 	if req.Attempt == 1 {
 		state = &requestRoute{
 			attempted: make([]*clusterNode, 0, c.cfg.MaxAttempts),
 		}
+		req.SetContext(context.WithValue(req.Context(), routeKey{}, state))
 	} else {
-		// 上次实际发送的请求保留了本次调用的状态，即使业务回调替换了 context。
-		if req.RawRequest != nil {
-			prev := req.RawRequest.Context()
-			state, _ = prev.Value(routeKey{}).(*requestRoute)
-			started, _ = prev.Value(startKey{}).(time.Time)
-		}
+		state, _ = req.Context().Value(routeKey{}).(*requestRoute)
 		if state == nil || !state.retry || req.Attempt > c.cfg.MaxAttempts {
 			return errors.New("httpcall: cluster retry not permitted")
 		}
 	}
-	ctx := req.Context()
-	if ctx.Value(startKey{}) != started {
-		ctx = context.WithValue(ctx, startKey{}, started)
-	}
-	if ctx.Value(routeKey{}) != state {
-		ctx = context.WithValue(ctx, routeKey{}, state)
-	}
-	req.SetContext(ctx)
 	// Resty 设置 Content-Length 时可能读完并清空 Body，须在此之前辨别流。
 	_, reader := req.Body.(io.Reader)
 	state.stream = reader && req.Body != http.NoBody

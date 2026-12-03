@@ -48,17 +48,18 @@ func TestClusterLogIgnoresInheritedRoute(t *testing.T) {
 	}
 }
 
-func TestClusterRouteAfterContextReplacement(t *testing.T) {
+func TestClusterRouteWithDerivedContext(t *testing.T) {
+	type orderKey struct{}
 	client := httpcall.New("orders", httpcall.OptCluster(httpcall.ClusterConfig{
 		BaseURLs: []string{"https://orders.test"},
 	}), httpcall.OptResty(func(r *resty.Client) {
 		r.OnBeforeRequest(func(_ *resty.Client, req *resty.Request) error {
-			req.SetContext(t.Context())
+			req.SetContext(context.WithValue(req.Context(), orderKey{}, "123"))
 			return nil
 		})
 		r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			if req.URL.Host != "orders.test" {
-				t.Fatalf("选址错误: %v", req.URL)
+			if req.URL.Host != "orders.test" || req.Context().Value(orderKey{}) != "123" {
+				t.Fatalf("选址错误或派生字段丢失: %v", req.URL)
 			}
 			return response(req, http.StatusOK), nil
 		}))
@@ -332,7 +333,8 @@ func TestBeforeRequestDurationIncludesCallbacks(t *testing.T) {
 	}
 }
 
-func TestClusterRetryAfterContextReplacement(t *testing.T) {
+func TestClusterRetryWithDerivedContext(t *testing.T) {
+	type attemptKey struct{}
 	synctest.Test(t, func(t *testing.T) {
 		buf := captureLogs(t)
 		ctx := logit.WithStart(t.Context())
@@ -342,12 +344,16 @@ func TestClusterRetryAfterContextReplacement(t *testing.T) {
 			r.SetRetryWaitTime(20 * time.Millisecond).SetRetryMaxWaitTime(20 * time.Millisecond)
 			r.OnBeforeRequest(func(_ *resty.Client, req *resty.Request) error {
 				time.Sleep(5 * time.Millisecond)
-				req.SetContext(ctx)
+				req.SetContext(context.WithValue(req.Context(), attemptKey{}, req.Attempt))
 				return nil
 			})
 			r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				if req.URL.Host == "one.test" {
+				attempt := req.Context().Value(attemptKey{})
+				if req.URL.Host == "one.test" && attempt == 1 {
 					return response(req, 503), nil
+				}
+				if req.URL.Host != "two.test" || attempt != 2 {
+					t.Fatalf("重试节点或派生字段错误: host=%s attempt=%v", req.URL.Host, attempt)
 				}
 				return response(req, 200), nil
 			}))
@@ -355,7 +361,7 @@ func TestClusterRetryAfterContextReplacement(t *testing.T) {
 		defer client.Close()
 		resp, err := client.Request(ctx).Get("/items")
 		if err != nil || resp.StatusCode() != 200 {
-			t.Fatalf("替换 context 后应切换节点: resp=%v err=%v", resp, err)
+			t.Fatalf("派生 context 后应切换节点: resp=%v err=%v", resp, err)
 		}
 		logit.InfoDuration(ctx, "done")
 		logs := records(t, buf)
