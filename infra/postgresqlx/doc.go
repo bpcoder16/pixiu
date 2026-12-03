@@ -35,14 +35,12 @@
 //	}
 //	return client.SlaveDB(ctx).First(&order, id).Error
 //
-// [Client.CreateInBatches] 通过 MasterDB(ctx) 写入主库，所有批次在同一个 GORM 事务中提交。
-// 在返回 (int, error) 的函数中，可直接传入 orders（[]Order），例如每批最多写入 500 行。
+// 在 MasterDB(ctx) 返回的 GORM 会话上分批写入模型切片，批大小须为正数。
 //
-//	return client.CreateInBatches(ctx, orders, 500)
+//	return client.MasterDB(ctx).CreateInBatches(&orders, 500).Error
 //
-// batchSize 必须大于 0。空切片返回 (0, nil)，成功时返回确认提交的输入行数。
-// 失败时返回 0 和原错误，若请求已取消或超时，错误链也保留 ctx.Err()。
-// 若提交应答不明，重试前应按业务标识核对写入结果。
+// 启用默认事务时，各批共用一个事务。失败后 RowsAffected 可能包含已回滚的行，
+// 重试前应检查输入模型中已回填的 ID 和时间戳。
 //
 // 多个逻辑库可用 NewNamed 按 Config.Name 创建并登记；Named 按名称取得共享客户端。
 // 使用 lifecycle 统一管理资源时，由应用先登记日志关闭函数，再登记 CloseAll；

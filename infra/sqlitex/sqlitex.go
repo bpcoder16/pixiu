@@ -46,12 +46,15 @@ type Pool = gormcore.PoolConfig
 type Config struct {
 	// Name 是必填的逻辑库名，用作日志中的下游标识。
 	Name string
-	// DSN 是必填的 SQLite 文件路径或驱动连接字符串；file: URI 中首个字面 # 及其后内容会被忽略。
+	// DSN 是必填的 SQLite 文件路径或驱动连接字符串，普通文件名不能全为空白。
+	// file: URI 中首个字面 # 及其后内容会被忽略。
 	// 显式配置项优先于同名 DSN 参数，重复的 mode、cache、vfs 参数无效。
 	DSN string
 	// JournalMode 设置 SQLite 日志模式；空值沿用 DSN 或驱动默认值。
 	JournalMode JournalMode
-	// BusyTimeout 设置锁等待时间，精度为毫秒；零值沿用 DSN 或驱动默认值。
+	// BusyTimeout 设置锁等待时间，范围为 0～2147483647 毫秒，零值沿用 DSN 或驱动默认值。
+	// DSN 中 _timeout 优先于 _busy_timeout，显式传入 0 可关闭锁等待。
+	// 驱动等待写锁时可能晚于请求 context 的期限返回。
 	BusyTimeout time.Duration
 	// Synchronous 设置同步级别；空值沿用 DSN 或驱动默认值。
 	Synchronous SynchronousMode
@@ -81,9 +84,6 @@ func New(cfg Config) (*Client, error) {
 	if strings.TrimSpace(cfg.Name) == "" {
 		return nil, errors.New("sqlitex: empty database name")
 	}
-	if cfg.DSN == "" {
-		return nil, errors.New("sqlitex: empty DSN")
-	}
 	if cfg.SlowThreshold < 0 {
 		return nil, errors.New("sqlitex: negative slow threshold")
 	}
@@ -103,6 +103,10 @@ func New(cfg Config) (*Client, error) {
 		return nil, errors.New("sqlitex: NUL in DSN")
 	}
 	name, rawQuery, _ := strings.Cut(cfg.DSN, "?")
+	// 驱动只在问号前有文件名时解析参数，否则可能将整段参数当作文件名。
+	if strings.TrimSpace(name) == "" {
+		return nil, errors.New("sqlitex: empty DSN")
+	}
 	query, err := url.ParseQuery(rawQuery)
 	if err != nil {
 		return nil, fmt.Errorf("sqlitex: invalid DSN parameters: %w", err)
@@ -140,24 +144,36 @@ func New(cfg Config) (*Client, error) {
 	return &Client{db: db, pool: pool}, nil
 }
 
+// 驱动优先使用短参数（包括空值），同名参数取首值。
+func driverParam(query url.Values, short, long string) string {
+	if query.Has(short) {
+		return query.Get(short)
+	}
+	return query.Get(long)
+}
+
 func configureDSN(cfg Config, name string, query url.Values, isMemory bool) (string, error) {
 	if cfg.JournalMode != "" {
 		query.Del("_journal")
 		query.Set("_journal_mode", string(cfg.JournalMode))
 	}
-	if isMemory {
-		// 驱动优先使用短参数（包括空值），同名参数取首值；内存库会将 WAL 静默降级。
-		key := "_journal_mode"
-		if query.Has("_journal") {
-			key = "_journal"
-		}
-		if strings.EqualFold(query.Get(key), string(JournalModeWAL)) {
-			return "", errors.New("sqlitex: WAL requires a file database")
-		}
+	// 内存库会将 WAL 静默降级。
+	if isMemory && strings.EqualFold(driverParam(query, "_journal", "_journal_mode"), string(JournalModeWAL)) {
+		return "", errors.New("sqlitex: WAL requires a file database")
 	}
 	// 转换为驱动使用的整数毫秒前，拒绝负值、精度丢失和溢出。
 	if cfg.BusyTimeout < 0 || cfg.BusyTimeout%time.Millisecond != 0 || cfg.BusyTimeout/time.Millisecond > 1<<31-1 {
 		return "", errors.New("sqlitex: invalid busy timeout")
+	}
+	if cfg.BusyTimeout > 0 {
+		query.Del("_timeout")
+		query.Set("_busy_timeout", strconv.FormatInt(cfg.BusyTimeout.Milliseconds(), 10))
+	} else if value := driverParam(query, "_timeout", "_busy_timeout"); value != "" {
+		// 驱动按 64 位解析，超过 SQLite 的有符号 32 位范围可能意外关闭锁等待。
+		ms, err := strconv.ParseInt(value, 10, 32)
+		if err != nil || ms < 0 {
+			return "", errors.New("sqlitex: invalid busy timeout")
+		}
 	}
 	if cfg.JournalMode == "" && cfg.Synchronous == "" && cfg.BusyTimeout == 0 && cfg.ForeignKeys == nil {
 		return cfg.DSN, nil
@@ -167,10 +183,6 @@ func configureDSN(cfg Config, name string, query url.Values, isMemory bool) (str
 	if cfg.Synchronous != "" {
 		query.Del("_sync")
 		query.Set("_synchronous", string(cfg.Synchronous))
-	}
-	if cfg.BusyTimeout > 0 {
-		query.Del("_timeout")
-		query.Set("_busy_timeout", strconv.FormatInt(cfg.BusyTimeout.Milliseconds(), 10))
 	}
 	if cfg.ForeignKeys != nil {
 		query.Del("_fk")
@@ -252,15 +264,6 @@ func (c *Client) DB(ctx context.Context) *gorm.DB {
 		panic("sqlitex: nil context")
 	}
 	return c.db.WithContext(ctx)
-}
-
-// CreateInBatches 在当前数据库上通过 GORM 分批写入，各批共用一个事务。
-// batchSize 必须为正数。成功返回已确认的输入行数，失败返回 0 和原错误。
-func (c *Client) CreateInBatches[T any](ctx context.Context, rows []T, batchSize int) (int, error) {
-	if ctx == nil || c == nil {
-		return 0, errors.New("sqlitex: context and client are required")
-	}
-	return gormcore.CreateInBatches(c.DB(ctx), rows, batchSize)
 }
 
 // Close 关闭连接池；重复调用返回首次关闭结果。

@@ -94,6 +94,27 @@ func TestNewRejectsInvalidConfiguration(t *testing.T) {
 	}
 }
 
+func TestNewRejectsMissingFilenameBeforeOpening(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	for _, dsn := range []string{"?mode=memory", " \t ", "  ?_fk=on"} {
+		client, err := New(Config{
+			Name:        "local",
+			DSN:         dsn,
+			BusyTimeout: time.Second,
+		})
+		if client != nil {
+			_ = client.Close()
+		}
+		if client != nil || err == nil || !strings.Contains(err.Error(), "empty DSN") {
+			t.Errorf("缺少文件名的 DSN %q 应在打开前被拒绝: %v", dsn, err)
+		}
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("无效 DSN 创建了文件: %v err=%v", entries, err)
+	}
+}
+
 func TestNewRejectsDuplicateMemoryDSNParameters(t *testing.T) {
 	for _, dsn := range []string{
 		"file:sqlitex-duplicate-mode?mode=rwc&mode=memory&cache=shared",
@@ -508,7 +529,7 @@ func TestOperationContextDoesNotCloseClient(t *testing.T) {
 	}
 }
 
-func TestCreateInBatches(t *testing.T) {
+func TestGORMCreateInBatches(t *testing.T) {
 	type batchRecord struct {
 		ID    int
 		Token string `gorm:"uniqueIndex"`
@@ -534,9 +555,9 @@ func TestCreateInBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows := []batchRecord{{Token: "a"}, {Token: "b"}, {Token: "c"}, {Token: "d"}, {Token: "e"}}
-	n, err := client.CreateInBatches(ctx, rows, 2)
-	if err != nil || n != 5 || !slices.Equal(batches, []int64{2, 2, 1}) {
-		t.Fatalf("分批写入: n=%d batches=%v err=%v", n, batches, err)
+	result := db.CreateInBatches(&rows, 2)
+	if result.Error != nil || result.RowsAffected != 5 || !slices.Equal(batches, []int64{2, 2, 1}) {
+		t.Fatalf("分批写入: n=%d batches=%v err=%v", result.RowsAffected, batches, result.Error)
 	}
 	for i, row := range rows {
 		if row.ID != i+1 {
@@ -546,10 +567,10 @@ func TestCreateInBatches(t *testing.T) {
 
 	batches = nil
 	conflict := []batchRecord{{Token: "f"}, {Token: "g"}, {Token: "a"}, {Token: "h"}, {Token: "i"}}
-	n, err = client.CreateInBatches(ctx, conflict, 2)
+	err = db.CreateInBatches(&conflict, 2).Error
 	sqliteErr, ok := errors.AsType[sqlite3.Error](err)
-	if n != 0 || !ok || sqliteErr.ExtendedCode != sqlite3.ErrConstraintUnique {
-		t.Fatalf("第二批应保留唯一键错误且已提交零行: n=%d err=%v", n, err)
+	if !ok || sqliteErr.ExtendedCode != sqlite3.ErrConstraintUnique {
+		t.Fatalf("第二批应保留唯一键错误: %v", err)
 	}
 	if len(batches) != 2 || batches[0] != 2 {
 		t.Fatalf("应在第一批写入后因第二批失败而停止: %v", batches)
@@ -560,52 +581,13 @@ func TestCreateInBatches(t *testing.T) {
 	}
 
 	batches = nil
-	for _, size := range []int{0, -1} {
-		if n, err := client.CreateInBatches(ctx, rows, size); n != 0 || err == nil {
-			t.Fatalf("非法批大小 %d: n=%d err=%v", size, n, err)
-		}
-	}
-	if n, err := client.CreateInBatches(ctx, []batchRecord(nil), 2); n != 0 || err != nil {
-		t.Fatalf("空输入: n=%d err=%v", n, err)
-	}
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	if n, err := client.CreateInBatches(canceled, rows, 2); n != 0 || !errors.Is(err, context.Canceled) {
-		t.Fatalf("已取消请求: n=%d err=%v", n, err)
+	if err := client.DB(canceled).CreateInBatches(&rows, 2).Error; !errors.Is(err, context.Canceled) {
+		t.Fatalf("已取消请求应返回取消错误: %v", err)
 	}
 	if len(batches) != 0 {
-		t.Fatalf("边界输入不应触发写入: %v", batches)
-	}
-}
-
-func TestCreateInBatchesPreservesCancellationAfterRollback(t *testing.T) {
-	client, err := New(Config{
-		Name: "cancel-batch",
-		DSN:  testDSN(t),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	if err := client.DB(ctx).Callback().Create().Before("gorm:create").Register("test:cancel_batch", func(tx *gorm.DB) {
-		cancel()
-		// 连接池上限为 1，能再次取到连接说明 database/sql 已先于 GORM 回滚事务。
-		waitCtx, stop := context.WithTimeout(t.Context(), 5*time.Second)
-		defer stop()
-		conn, err := client.pool.Conn(waitCtx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		conn.Close()
-		tx.AddError(ctx.Err())
-	}); err != nil {
-		t.Fatal(err)
-	}
-	n, err := client.CreateInBatches(ctx, []testRecord{{ID: 1}}, 1)
-	if n != 0 || !errors.Is(err, context.Canceled) || !errors.Is(err, sql.ErrTxDone) {
-		t.Fatalf("应同时保留取消和回滚错误: n=%d err=%v", n, err)
+		t.Fatalf("已取消请求不应触发写入: %v", batches)
 	}
 }
 

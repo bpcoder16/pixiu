@@ -25,14 +25,12 @@
 //	}
 //	return client.DB(ctx).Create(&record).Error
 //
-// [Client.CreateInBatches] 通过 DB(ctx) 写入当前 SQLite 数据库，所有批次在同一个 GORM 事务中提交。
-// 在返回 (int, error) 的函数中，可直接传入 records（[]LocalRecord），例如每批最多写入 500 行。
+// 在 DB(ctx) 返回的 GORM 会话上分批写入模型切片，批大小须为正数。
 //
-//	return client.CreateInBatches(ctx, records, 500)
+//	return client.DB(ctx).CreateInBatches(&records, 500).Error
 //
-// batchSize 必须大于 0。空切片返回 (0, nil)，成功时返回确认提交的输入行数。
-// 失败时返回 0 和原错误，若请求已取消或超时，错误链也保留 ctx.Err()。
-// 若提交应答不明，重试前应按业务标识核对写入结果。
+// 启用默认事务时，各批共用一个事务。失败后 RowsAffected 可能包含已回滚的行，
+// 重试前应检查输入模型中已回填的 ID 和时间戳。
 //
 // 多个逻辑库可用 NewNamed 按 Config.Name 登记，再用 Named 取得共享客户端。
 // 使用 lifecycle 统一关闭时，应先登记日志关闭函数，再登记 CloseAll，使日志
@@ -57,6 +55,7 @@
 //	// 停止使用命名客户端的任务后统一关闭。
 //	return stack.Close()
 //
+// 普通 DSN 在首个 ? 前须有文件名，不能仅含空白。
 // file: URI 必须有文件名，解码后的路径不能含 NUL。
 // 有效 DSN 不能含原始 NUL；mode、cache、vfs 的参数名和值解码后不能含 NUL，
 // 包括截断后成为这些名称的参数。其他查询参数交给驱动处理；普通文件名中的 %00 不解码。
@@ -65,14 +64,17 @@
 // memdb 共享名称须以 / 或 \ 开头且不只有一个字符；URI 的 :memory: 或 mode=memory
 // 优先采用原生内存模式，此时仍由 cache=shared 决定是否共享。
 // JournalMode 和 Synchronous 的取值由驱动校验，支持大小写写法及同步级别的数字别名；
-// 模块保留连接池、内存库和 BusyTimeout 的精度与范围限制。
+// BusyTimeout 以毫秒为单位，非零时覆盖 DSN。字段为零时，DSN 中 _timeout
+// 优先于 _busy_timeout，同名参数取首值。空值采用驱动默认值，非空值须为
+// 0～2147483647 的十进制整数，显式传入 0 可关闭锁等待。
 // 内存库的最终日志模式为 WAL 时初始化失败。显式 JournalMode 优先；否则 DSN 中
 // _journal 优先于 _journal_mode（含空值），同名参数取首值。
 //
 // 业务仓库负责创建目录、决定迁移时机及配置 SQLite 参数。常用的日志模式、
 // 锁等待时间、同步级别和外键可用 Config 字段设置，其他驱动参数仍可写入 DSN。
-// 默认连接池只有
-// 一条连接，事务回调内应继续使用传入的 tx 进行查询。LogSQL 控制正常
+// 默认连接池只有一条连接，事务回调内应继续使用传入的 tx 进行查询。
+// 等待写锁时，驱动可能在请求 context 到期后才返回 SQLITE_BUSY。
+// 请结合请求预算配置 BusyTimeout。LogSQL 控制正常
 // 查询的 Info 日志；错误和慢查询始终记录 SQL。InterpolateSQL 默认关闭，
 // 需要输出展开参数后的 SQL 时可显式开启。已调用 logit.WithStart 的请求会
 // 以 SQLite_<Name> 为前缀自动编号记录下游耗时，供 logit.InfoDuration 汇总。命名客户端由

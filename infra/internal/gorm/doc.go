@@ -1,4 +1,4 @@
-// Package gorm 提供 infra 内部共用的 GORM 日志、连接池初始化、主从路由和批量写入能力。
+// Package gorm 提供 infra 内部共用的 GORM 日志、连接池初始化和主从路由能力。
 // 数据库模块负责提供 GORM Logger 入口、下游名称、端点信息及方言连接。
 // 例如模块内部可以创建不带端点的日志核心：
 //
@@ -22,9 +22,6 @@
 //	defer cluster.Close()
 //	readDB := cluster.Slave(ctx)
 //	_ = readDB
-//
-// MySQL、PostgreSQL 和 SQLite 通过 CreateInBatches 复用 GORM 的默认事务。
-// 调用方传入绑定请求 context 的写会话，全部批次成功后才计入确认行数。
 //
 // Open 接收可选的 GORM 配置函数；模块可设置方言所需选项，同时沿用共享的
 // Logger、禁用自动 Ping 和初始化失败时关闭连接池的约定。
