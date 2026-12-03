@@ -33,7 +33,15 @@ func (l restyStderrLogger) write(level, format string, args ...any) {
 	_, _ = os.Stderr.Write(record)
 }
 
-func (c *Client) onBeforeRequest(_ *resty.Client, req *resty.Request) error {
+func (c *Client) onBeforeRequest(r *resty.Client, req *resty.Request) error {
+	// Resty() 暴露原生指针，构造后修改的重试配置在发送前拒绝。
+	switches := 0
+	if c.cluster != nil {
+		switches = 1
+	}
+	if !validRetryConfig(r, switches) {
+		return errRestyRetry
+	}
 	// 首次发送覆盖父请求的计时和路由，重试沿用，curl 预处理不计入。
 	if req.Attempt != 1 {
 		return nil
@@ -123,12 +131,12 @@ func (c *Client) log(req *resty.Request, level logit.Level, resp *resty.Response
 		"err":     resultError(err, c.logDetails),
 	}
 	if c.cluster != nil && req.Attempt > 0 {
-		if state, ok := ctx.Value(routeKey{}).(*requestRoute); ok && len(state.attempted) > 0 {
-			nodes := make([]string, 0, len(state.attempted))
-			for _, node := range state.attempted {
-				nodes = append(nodes, node.base.Host)
+		if state, ok := ctx.Value(routeKey{}).(*requestRoute); ok {
+			if state.previous == nil {
+				details["attempted_nodes"] = []string{state.current.base.Host}
+			} else {
+				details["attempted_nodes"] = []string{state.previous.base.Host, state.current.base.Host}
 			}
-			details["attempted_nodes"] = nodes
 		}
 	}
 	if c.logDetails {

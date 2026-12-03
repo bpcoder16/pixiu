@@ -2,6 +2,7 @@ package httpcall
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -26,7 +27,7 @@ type Client struct {
 // Option 配置下游客户端，创建后不应在运行期并发修改配置。
 type Option func(*Client)
 
-// OptResty 在 New 内配置底层 Resty 客户端；nil 回调会 panic。
+// OptResty 在 New 内配置底层 Resty 客户端；nil 回调或自定义 Resty 重试配置会 panic。
 func OptResty(configure func(*resty.Client)) Option {
 	if configure == nil {
 		panic("httpcall: nil resty configure")
@@ -52,13 +53,26 @@ func OptPropagateLogID(enabled bool) Option {
 	return func(c *Client) { c.propagateLogID = enabled }
 }
 
-// New 创建下游客户端。默认每次 HTTP 尝试最长 60 秒，普通模式默认不重试。
+var errRestyRetry = errors.New("httpcall: custom Resty retry configuration is not supported")
+
+// 普通模式不重试，集群模式由内部设置一次切换和一个判定条件。
+func validRetryConfig(r *resty.Client, switches int) bool {
+	return r.RetryCount == switches && len(r.RetryConditions) == switches &&
+		r.RetryWaitTime == 0 && r.RetryMaxWaitTime == 0 &&
+		len(r.RetryHooks) == 0 && r.RetryAfter == nil && !r.RetryResetReaders
+}
+
+// New 创建下游客户端。默认每次 HTTP 尝试最长 60 秒，只有集群模式可切换一次节点。
 func New(name string, opts ...Option) *Client {
 	c := &Client{
 		name:           name,
 		durationPrefix: downstreamHTTPMessage + "_" + name,
-		resty:          resty.New().SetTimeout(time.Minute).SetLogger(restyStderrLogger{name: name}),
-		logRequests:    true,
+		resty: resty.New().
+			SetTimeout(time.Minute).
+			SetRetryWaitTime(0).
+			SetRetryMaxWaitTime(0).
+			SetLogger(restyStderrLogger{name: name}),
+		logRequests: true,
 	}
 	// 先启动计时，覆盖 OptResty 注册的前置回调及其错误或 panic 路径。
 	c.resty.OnBeforeRequest(c.onBeforeRequest)
@@ -68,6 +82,9 @@ func New(name string, opts ...Option) *Client {
 		if opt != nil {
 			opt(c)
 		}
+	}
+	if !validRetryConfig(c.resty, 0) {
+		panic(errRestyRetry)
 	}
 	if c.cluster != nil {
 		c.cluster.start(c.resty)
@@ -96,7 +113,7 @@ func (c *Client) Close() error {
 func (c *Client) Resty() *resty.Client { return c.resty }
 
 // Request 创建带调用方 context 的 Resty 请求。业务使用返回值的 Get/Post/Put 等方法。
-// 每次调用必须创建新 Request；同一个 Request 不得重复或并发执行，自动重试由 Resty 管理。
+// 每次调用必须创建新 Request；同一个 Request 不得重复或并发执行，集群模式最多换一次节点。
 func (c *Client) Request(ctx context.Context) *resty.Request {
 	return c.resty.R().SetContext(ctx)
 }

@@ -1,7 +1,7 @@
 // Package httpcall 提供可复用的 HTTP 下游客户端，统一记录调用日志与耗时。
 // 它位于基础功能层，依赖 logit 和 Resty v2。
 //
-// # 独立客户端与普通重试
+// # 独立客户端与连接池
 //
 // 应用启动时通过 option 完成 Resty 配置，后续请求复用该实例和连接池。
 // 以下初始化示例需导入 net/http、time、github.com/go-resty/resty/v2 和
@@ -21,13 +21,6 @@
 //
 //	        r.SetTimeout(90 * time.Second)
 //	        r.SetBaseURL("https://inventory.example.com")
-//	        r.SetRetryCount(2) // 最多重试 2 次，加上首次请求最多尝试 3 次
-//	        r.SetRetryWaitTime(200 * time.Millisecond)
-//	        r.SetRetryMaxWaitTime(time.Second)
-//	        r.AddRetryCondition(func(resp *resty.Response, err error) bool {
-//	            return resp != nil && resp.Request.Method == resty.MethodGet &&
-//	                (err != nil || resp.StatusCode() == http.StatusTooManyRequests)
-//	        })
 //	    }),
 //	)
 //
@@ -35,8 +28,10 @@
 // 连接池示例数值应按下游负载调整，所有上限按该客户端的 Transport 分别计算。
 // 空闲连接上限不限制使用中的连接；达到每目标总连接上限时，新请求等待可用连接，
 // 等待受请求 context 和客户端超时约束。空闲超时按每条连接单独计时。
-// 示例只对 GET 的执行错误或 HTTP 429 重试，下面创建资源的 POST 不会自动重试；
-// 需要重试 POST 时，应先确认下游具备幂等保障。
+// 普通模式只发起一次调用。所有模式均禁止配置 Resty 重试次数、等待、条件、
+// 回调和读取器重置。通过 OptResty 配置时，New、NewNamed 和 NewDefault 会 panic。
+// 通过 Resty() 改动这些参数时，发送前检测到冲突会返回错误。不得直接替换内部重试条件。
+// Go 标准库 Transport 仍可能按其自身规则安全重发请求。
 //
 // 在请求处理函数中按接口设置截止时间。下面的函数需要导入 context、fmt、time 和
 // github.com/bpcoder16/pixiu/infra/httpcall：
@@ -102,7 +97,6 @@
 //					"http://127.0.0.1:8082",
 //					"http://127.0.0.1:8083",
 //				},
-//				MaxAttempts:   2,
 //				CheckInterval: time.Minute,
 //				CheckTimeout:  3 * time.Second,
 //				HealthPath:    "/health",
@@ -129,7 +123,7 @@
 //	}
 //
 //	func getOrder(ctx context.Context, id string) (Order, error) {
-//		// 总超时包含所有尝试和重试等待。服务端调用时传入当前请求的 context。
+//		// 总超时覆盖两次尝试。服务端调用时传入当前请求的 context。
 //		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 //		defer cancel()
 //
@@ -150,7 +144,7 @@
 //
 // 假设三个节点初始都可用且没有并发请求。第一次查询若依次收到 8081 的 503 和
 // 8082 的 504，本次调用返回最后一次响应，getOrder 返回 HTTP 504 错误。
-// 两个节点均被摘除，下一次查询从 8083 开始。探测成功的节点重新参与轮询。
+// 下一次查询从 8083 开始，8081 和 8082 仍然参与轮询。
 //
 // # 客户端所有权与关闭
 //
@@ -162,31 +156,40 @@
 //
 // # 多节点轮询与故障恢复
 //
-// 集群请求使用相对路径。连接故障、传输超时、响应体读取意外中断和 HTTP 502、503、504 会摘除节点。
+// 集群请求使用相对路径。节点域名不存在、连接故障、传输超时和响应体读取意外中断会摘除节点。
+// HTTP 502、503、504 允许换节点重试，原节点仍参与轮询。没有其他可用节点时保留最后一次结果。
+// 多节点默认在符合切换条件时立即换到另一个可用节点，最多切换一次。第二次失败直接返回，仍登记传输故障。
+// 标准 *http.Transport 设置 MaxConnsPerHost 后，等待池内连接超时可换节点，但不摘除原节点。
 // 单节点不启动后台探测。多节点集群默认每 60 秒探测已摘除节点，默认 TCP，设置 HealthPath 时只接受 HTTP GET 2xx。
 // 最后一个节点被摘除时立即清空黑名单，每次请求仍会跳过已尝试的节点。
-// 所有 HTTP 方法都遵循 MaxAttempts，默认最多尝试 2 个节点，实际不超过节点总数。
-// 无法保证业务幂等时将 MaxAttempts 设为 1，故障节点仍会被摘除。
+// 单节点自动禁用切换。多节点设置 DisableRetry 后，所有请求只尝试一次，仍轮询、摘除和探测节点。
+// 同一客户端的所有 HTTP 方法共用这项配置。无法保证幂等的写入可使用独立客户端。
+//
+//	writer := httpcall.New("orders-write", httpcall.OptCluster(httpcall.ClusterConfig{
+//		BaseURLs:     urls,
+//		DisableRetry: true,
+//	}))
+//	defer writer.Close()
+//	resp, err := writer.Request(ctx).SetBody(order).Post("/orders")
+//
 // 空请求体允许切换节点。流式请求体和 multipart 只发送一次。
 // 发送流式请求前请勿对同一请求调用 GenerateCurlCommand()。
 // Resty 预处理可能提前消费请求体，导致集群无法识别原始流并在故障时重放请求。
-// 502、503、504 伴随业务响应回调错误时仍摘除节点，停止重试并返回该错误。
+// 502、503、504 伴随业务响应回调错误时停止重试并返回该错误，原节点仍参与轮询。
 // 标准 JSON/XML 解码错误不会摘除节点。自定义解码器对空响应返回传输类错误时，可能触发摘除和重试。
-// 集群接管 Resty 重试次数和条件，禁用重定向。请勿在单次请求上追加重试条件。
+// 集群禁用重定向。不要在单次请求上追加 Resty 重试条件。
 // 多次尝试的总耗时由请求 context 限制。
 //
 // # 请求与日志
 //
 // Request(ctx) 返回 Resty 请求，也可直接调用 Get、Put、Patch、Delete 等方法。
 // 仅复用 Client；每次调用必须创建新 Request，每个 Request 只执行一次，
-// 不得重复或并发执行，也不应改写 Attempt；同次执行内的自动重试由 Resty 管理。
+// 不得重复或并发执行，也不应改写 Attempt；同次执行内的节点切换由 httpcall 管理。
 // HTTP 4xx/5xx 遵循 Resty 语义，不自动返回 Go error，业务应检查响应状态。
 // 重试时 Resty 可能复用 SetError 指定的错误对象，后一次响应缺少的字段可能保留前一次的值。
 // 如需只解析最终错误响应，可在请求结束后将 resp.Body() 解码到新对象中。
-// 普通模式默认不自动重试。OptResty 中可用 SetRetryCount、SetRetryWaitTime、
-// SetRetryMaxWaitTime 和 AddRetryCondition 配置重试次数、退避和条件。
 // OptResty 中的 SetTimeout(0) 可关闭客户端级上限，此时应通过请求 context 设置截止时间。
-// 超时参数遵循 Resty 自身语义。OptResty 可在 New 时配置认证、重试和传输器等底层参数；
+// 超时参数遵循 Resty 自身语义。OptResty 可在 New 时配置认证和传输器等底层参数；
 // nil 回调会 panic。自定义 Resty 事件回调也应在 OptResty 中注册；New 后通过
 // Resty() 追加回调，若回调 panic，可能使同一次调用产生两条结果日志。
 // OnBeforeRequest 回调如需设置 context，每次都必须从当前 req.Context() 派生。
@@ -198,7 +201,7 @@
 // 请求或客户端显式设置的同名 Header 优先，含空值，键名忽略大小写；
 // 不生成 ID 或改写调用方的日志作用域，重试沿用请求 Header。
 // 请求 context 可设置更短的截止时间，但不能放宽单次尝试的上限。
-// 开启重试后，整次调用可能超过单次尝试上限。需要总截止时间时为请求 context 设置超时。
+// 集群切换时，整次调用可能超过单次尝试上限。需要总截止时间时为请求 context 设置超时。
 // 每次调用通过 logit 记录统一的 downstream_type、downstream_duration_ms、
 // downstream_id 和 downstream_details；details 固定包含 method、attempt、url、status、err，
 // 缺值时字符串为 ""、数字为 0；attempt 为实际尝试次数。
@@ -210,7 +213,7 @@
 // OptLogDetails 此时也不输出详细内容，Resty 自身的 stderr 诊断仍会保留。
 // ctx 已调用 logit.WithStart 时，每次 Execute 以 HttpCall_<name> 为前缀自动编号记录下游耗时，
 // 即使关闭结果日志也不受影响，供业务调用 logit.InfoDuration 汇总；未调用 WithStart 时跳过。
-// 首次尝试写入独立起点，包含业务前置回调和重试等待，继承 context 的新请求独立计时。
+// 首次尝试写入独立起点，包含业务前置回调和集群切换，继承 context 的新请求独立计时。
 // 创建请求和预生成 curl 不启动计时；执行前被拒绝的无效请求或 SRV 解析错误记零耗时。
 // 计时信息不引用 Request，集群模式另在请求 context 中记录本次节点选择。
 // OptLogDetails 默认关闭；开启后还会记录双方 Header、可读取的 Body、最终 URL、

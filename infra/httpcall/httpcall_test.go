@@ -10,8 +10,8 @@ import (
 	"net/url"
 	"os"
 	"strings"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bpcoder16/pixiu/infra/httpcall"
@@ -30,6 +30,12 @@ func response(req *http.Request, status int) *http.Response {
 		Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
 		Request:    req,
 	}
+}
+
+func twoNodeCluster() httpcall.Option {
+	return httpcall.OptCluster(httpcall.ClusterConfig{
+		BaseURLs: []string{"https://example.test", "https://backup.test"},
+	})
 }
 
 func captureLogs(t *testing.T) *bytes.Buffer {
@@ -219,10 +225,10 @@ func TestRequestDurationWithMutedResultLogs(t *testing.T) {
 func TestOptLogRequestsKeepsDurationAndRestyDiagnostics(t *testing.T) {
 	buf := captureLogs(t)
 	client := httpcall.New("inventory",
+		twoNodeCluster(),
 		httpcall.OptLogRequests(false),
 		httpcall.OptLogDetails(true),
 		httpcall.OptResty(func(r *resty.Client) {
-			r.SetRetryCount(1).SetRetryWaitTime(time.Millisecond).SetRetryMaxWaitTime(time.Millisecond)
 			r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				switch req.URL.Path {
 				case "/bad":
@@ -235,16 +241,17 @@ func TestOptLogRequestsKeepsDurationAndRestyDiagnostics(t *testing.T) {
 			}))
 		}),
 	)
+	defer client.Close()
 	ctx := logit.WithStart(context.Background())
-	if _, err := client.Request(ctx).Get("https://example.test/ok"); err != nil {
+	if _, err := client.Request(ctx).Get("/ok"); err != nil {
 		t.Fatal(err)
 	}
-	resp, err := client.Request(ctx).Get("https://example.test/bad")
+	resp, err := client.Request(ctx).Get("/bad")
 	if err != nil || resp.StatusCode() != http.StatusServiceUnavailable {
 		t.Fatalf("HTTP 错误状态应原样返回: %v, %v", resp, err)
 	}
 	stderr := captureStderr(t, func() {
-		_, err = client.Request(ctx).Get("https://example.test/fail")
+		_, err = client.Request(ctx).Get("/fail")
 	})
 	if err == nil {
 		t.Fatal("传输失败应返回给调用方")
@@ -409,20 +416,17 @@ func TestLogDetailsMissingResponseAndStreamingBody(t *testing.T) {
 	})
 }
 
-func TestRetryPreparationFailureLogsFixedURLAndCurrentDetails(t *testing.T) {
+func TestRetryPreparationFailureLogsLastURLAndCurrentDetails(t *testing.T) {
 	for _, outcome := range []string{"error", "panic"} {
 		t.Run(outcome, func(t *testing.T) {
 			buf := captureLogs(t)
 			failure := errors.New("prepare retry failed")
 			const target = "https://example.test/items?trace=1"
 			client := httpcall.New("inventory",
+				twoNodeCluster(),
 				httpcall.OptLogDetails(true),
 				httpcall.OptResty(func(r *resty.Client) {
-					r.SetTimeout(0).
-						SetBaseURL("https://example.test").
-						SetRetryCount(1).
-						SetRetryWaitTime(time.Millisecond).
-						SetRetryMaxWaitTime(time.Millisecond)
+					r.SetTimeout(0)
 					r.OnBeforeRequest(func(_ *resty.Client, req *resty.Request) error {
 						if req.Attempt == 1 {
 							return nil
@@ -433,11 +437,12 @@ func TestRetryPreparationFailureLogsFixedURLAndCurrentDetails(t *testing.T) {
 						}
 						return failure
 					})
-					r.SetTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
-						return nil, errors.New("temporary failure")
+					r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						return response(req, http.StatusServiceUnavailable), nil
 					}))
 				}),
 			)
+			defer client.Close()
 			var recovered any
 			var err error
 			func() {
@@ -460,9 +465,9 @@ func TestRetryPreparationFailureLogsFixedURLAndCurrentDetails(t *testing.T) {
 				t.Fatalf("准备失败应恰有一条 Error 日志: %v", logs)
 			}
 			details := downstreamDetails(t, logs[0])
-			// 重试 URL 不变，准备失败时仍保留已构造地址中的 BaseURL 和查询参数。
+			// 业务前置回调在第二次路由前失败，日志保留上次实际发送的完整地址。
 			if details["url"] != target || details["attempt"] != float64(2) {
-				t.Fatalf("重试准备失败应保留固定完整 URL: %v", details)
+				t.Fatalf("重试准备失败应保留上次实际发送的完整 URL: %v", details)
 			}
 			if details["request_body"] != "" || details["request_content_length"] != float64(0) {
 				t.Fatalf("准备失败不应输出上次尝试的请求详情: %v", details)
@@ -612,27 +617,31 @@ func TestHTTPStatusAndTransportError(t *testing.T) {
 	}
 }
 
-func TestRetryDurationIncludesWaitAndLogsOnce(t *testing.T) {
-	buf := captureLogs(t)
-	client := httpcall.New("inventory")
-	client.Resty().SetRetryCount(1).SetRetryWaitTime(30 * time.Millisecond).SetRetryMaxWaitTime(30 * time.Millisecond)
-	var attempts atomic.Int32
-	client.Resty().SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		if attempts.Add(1) == 1 {
-			return nil, errors.New("temporary failure")
+func TestClusterDurationIncludesBothAttemptsAndLogsOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		buf := captureLogs(t)
+		client := httpcall.New("inventory", twoNodeCluster())
+		defer client.Close()
+		var hosts []string
+		client.Resty().SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			hosts = append(hosts, req.URL.Host)
+			time.Sleep(15 * time.Millisecond)
+			if len(hosts) == 1 {
+				return response(req, http.StatusServiceUnavailable), nil
+			}
+			return response(req, http.StatusOK), nil
+		}))
+		if _, err := client.Request(t.Context()).Get("/items"); err != nil {
+			t.Fatal(err)
 		}
-		return response(req, http.StatusOK), nil
-	}))
-	if _, err := client.Request(context.Background()).Get("https://example.test/items"); err != nil {
-		t.Fatal(err)
-	}
-	logs := records(t, buf)
-	if attempts.Load() != 2 || len(logs) != 1 {
-		t.Fatalf("重试 %d 次，日志 %d 条", attempts.Load(), len(logs))
-	}
-	if downstreamDetails(t, logs[0])["attempt"] != float64(2) || logs[0][logit.DownstreamDurationMSKey].(float64) < 25 {
-		t.Fatalf("未计入重试等待: %v", logs[0])
-	}
+		logs := records(t, buf)
+		if strings.Join(hosts, ",") != "example.test,backup.test" || len(logs) != 1 {
+			t.Fatalf("实际访问节点 %v，日志 %d 条", hosts, len(logs))
+		}
+		if downstreamDetails(t, logs[0])["attempt"] != float64(2) || logs[0][logit.DownstreamDurationMSKey] != float64(30) {
+			t.Fatalf("应统计两次请求耗时且不额外退避: %v", logs[0])
+		}
+	})
 }
 
 func TestInvalidRequestAndPanicAreLogged(t *testing.T) {
@@ -794,13 +803,13 @@ func TestRestyOptionRejectsNil(t *testing.T) {
 func TestRestyWarningsAndErrorsGoToStderr(t *testing.T) {
 	logs := captureLogs(t)
 	stderr := captureStderr(t, func() {
-		client := httpcall.New("inventory", httpcall.OptResty(func(r *resty.Client) {
-			r.SetRetryCount(1).SetRetryWaitTime(time.Millisecond).SetRetryMaxWaitTime(time.Millisecond)
+		client := httpcall.New("inventory", twoNodeCluster(), httpcall.OptResty(func(r *resty.Client) {
 			r.SetTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
 				return nil, &url.Error{Op: "Get", URL: "https://user:password@example.test/items?token=private", Err: errors.New("dial failed\nnext line")}
 			}))
 		}))
-		if _, err := client.Request(context.Background()).Get("https://user:password@example.test/items?token=private"); err == nil {
+		defer client.Close()
+		if _, err := client.Request(t.Context()).Get("/items?token=private"); err == nil {
 			t.Error("传输失败应返回给调用方")
 		}
 	})
@@ -868,26 +877,32 @@ func TestClientMaxTimeoutStopsRequestBeforeLongerContext(t *testing.T) {
 	}
 }
 
-func TestRequestDeadlineCoversRetryWait(t *testing.T) {
-	_ = captureLogs(t)
-	client := httpcall.New("inventory", httpcall.OptResty(func(r *resty.Client) {
-		r.SetTimeout(time.Second)
-	}))
-	client.Resty().SetRetryCount(2).SetRetryWaitTime(200 * time.Millisecond).SetRetryMaxWaitTime(200 * time.Millisecond)
-	var attempts atomic.Int32
-	client.Resty().SetTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
-		attempts.Add(1)
-		return nil, errors.New("temporary failure")
-	}))
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	defer cancel()
-	_, err := client.Request(ctx).Get("https://example.test/items")
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("请求截止时间未覆盖重试等待: %v", err)
-	}
-	if got := attempts.Load(); got != 1 {
-		t.Fatalf("截止时间到期后仍重试: %d 次", got)
-	}
+func TestRequestDeadlineCoversBothNodes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_ = captureLogs(t)
+		client := httpcall.New("inventory", twoNodeCluster())
+		defer client.Close()
+		var hosts []string
+		client.Resty().SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			hosts = append(hosts, req.URL.Host)
+			if len(hosts) == 1 {
+				time.Sleep(20 * time.Millisecond)
+				return response(req, http.StatusBadGateway), nil
+			}
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		}))
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+		defer cancel()
+		_, err := client.Request(ctx).Get("/items")
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 30*time.Millisecond {
+			t.Fatalf("换节点后仍应受原截止时间约束: elapsed=%v err=%v", time.Since(start), err)
+		}
+		if strings.Join(hosts, ",") != "example.test,backup.test" {
+			t.Fatalf("请求应切换到备用节点: %v", hosts)
+		}
+	})
 }
 
 func TestDefaultSummaryOmitsSignedURL(t *testing.T) {

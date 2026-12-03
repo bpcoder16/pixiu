@@ -105,16 +105,20 @@ func TestRequestDurationIsolatedAcrossRequests(t *testing.T) {
 				buf := captureLogs(t)
 				failure := errors.New("request failed")
 				attempts := 0
+				var cluster httpcall.Option
+				baseURL := "https://example.test"
+				if outcome == "retry" {
+					cluster = httpcall.OptCluster(httpcall.ClusterConfig{
+						BaseURLs: []string{"https://one.test", "https://two.test"},
+					})
+					baseURL = ""
+				}
 				client := httpcall.New("inventory",
+					cluster,
 					httpcall.OptLogRequests(outcome != "muted"),
 					httpcall.OptResty(func(r *resty.Client) {
 						// 传输器 panic 时标准库不会正常收尾超时 goroutine，隔离该机制。
 						r.SetTimeout(0)
-						if outcome == "retry" {
-							r.SetRetryCount(1).
-								SetRetryWaitTime(20 * time.Millisecond).
-								SetRetryMaxWaitTime(20 * time.Millisecond)
-						}
 						r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 							time.Sleep(5 * time.Millisecond)
 							attempts++
@@ -122,7 +126,10 @@ func TestRequestDurationIsolatedAcrossRequests(t *testing.T) {
 								if outcome == "panic" {
 									panic(failure)
 								}
-								if outcome == "error" || outcome == "retry" && attempts == 1 {
+								if outcome == "retry" && attempts == 1 {
+									return response(req, http.StatusServiceUnavailable), nil
+								}
+								if outcome == "error" {
 									return nil, failure
 								}
 							}
@@ -130,13 +137,14 @@ func TestRequestDurationIsolatedAcrossRequests(t *testing.T) {
 						}))
 					}),
 				)
+				defer client.Close()
 				ctx := logit.WithStart(context.Background())
 				req := client.Request(ctx)
 				var recovered any
 				var err error
 				func() {
 					defer func() { recovered = recover() }()
-					_, err = req.Get("https://example.test/first")
+					_, err = req.Get(baseURL + "/first")
 				}()
 				if outcome == "panic" {
 					if recovered != failure {
@@ -150,7 +158,7 @@ func TestRequestDurationIsolatedAcrossRequests(t *testing.T) {
 				// 复用业务 context，每次执行使用新 Request；创建后的空闲时间不计入耗时。
 				second := client.Request(ctx)
 				time.Sleep(time.Second)
-				if _, err := second.Get("https://example.test/second"); err != nil {
+				if _, err := second.Get(baseURL + "/second"); err != nil {
 					t.Fatal(err)
 				}
 				logit.InfoDuration(ctx, "request done")
@@ -158,7 +166,7 @@ func TestRequestDurationIsolatedAcrossRequests(t *testing.T) {
 				firstDuration := float64(5)
 				firstAttempts := 1
 				if outcome == "retry" {
-					firstDuration = 30
+					firstDuration = 10
 					firstAttempts = 2
 				}
 				if req.Attempt != firstAttempts || second.Attempt != 1 {
@@ -191,10 +199,9 @@ func TestRequestDurationExcludesCurlPreparation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		buf := captureLogs(t)
 		attempts := 0
-		client := httpcall.New("inventory", httpcall.OptResty(func(r *resty.Client) {
-			r.SetRetryCount(1).
-				SetRetryWaitTime(20 * time.Millisecond).
-				SetRetryMaxWaitTime(20 * time.Millisecond)
+		client := httpcall.New("inventory", httpcall.OptCluster(httpcall.ClusterConfig{
+			BaseURLs: []string{"https://one.test", "https://two.test"},
+		}), httpcall.OptResty(func(r *resty.Client) {
 			r.OnBeforeRequest(func(*resty.Client, *resty.Request) error {
 				time.Sleep(20 * time.Millisecond)
 				return nil
@@ -203,15 +210,16 @@ func TestRequestDurationExcludesCurlPreparation(t *testing.T) {
 				time.Sleep(5 * time.Millisecond)
 				attempts++
 				if attempts == 1 {
-					return nil, errors.New("temporary failure")
+					return response(req, http.StatusServiceUnavailable), nil
 				}
 				return response(req, http.StatusOK), nil
 			}))
 		}))
+		defer client.Close()
 		ctx := logit.WithStart(context.Background())
 		req := client.Request(ctx).SetDebug(true).EnableGenerateCurlOnDebug()
 		req.Method = http.MethodGet
-		req.URL = "https://example.test/items"
+		req.URL = "/items"
 		if req.GenerateCurlCommand() == "" {
 			t.Fatal("未生成 curl 命令")
 		}
@@ -221,10 +229,10 @@ func TestRequestDurationExcludesCurlPreparation(t *testing.T) {
 		}
 		logit.InfoDuration(ctx, "request done")
 		logs := records(t, buf)
-		// 两次前置回调与传输各 25ms，加一次 20ms 重试等待；curl 预处理不计入。
+		// 两个节点的前置回调与传输各 25ms，立即切换，curl 预处理不计入。
 		if attempts != 2 || len(logs) != 2 ||
-			logs[0][logit.DownstreamDurationMSKey] != float64(70) ||
-			logs[1]["HttpCall_inventory_1_duration_ms"] != float64(70) {
+			logs[0][logit.DownstreamDurationMSKey] != float64(50) ||
+			logs[1]["HttpCall_inventory_1_duration_ms"] != float64(50) {
 			t.Fatalf("耗时应只包含实际执行及重试: attempts=%d logs=%v", attempts, logs)
 		}
 	})
@@ -341,7 +349,6 @@ func TestClusterRetryWithDerivedContext(t *testing.T) {
 		client := httpcall.New("orders", httpcall.OptCluster(httpcall.ClusterConfig{
 			BaseURLs: []string{"https://one.test", "https://two.test"},
 		}), httpcall.OptResty(func(r *resty.Client) {
-			r.SetRetryWaitTime(20 * time.Millisecond).SetRetryMaxWaitTime(20 * time.Millisecond)
 			r.OnBeforeRequest(func(_ *resty.Client, req *resty.Request) error {
 				time.Sleep(5 * time.Millisecond)
 				req.SetContext(context.WithValue(req.Context(), attemptKey{}, req.Attempt))
@@ -365,8 +372,8 @@ func TestClusterRetryWithDerivedContext(t *testing.T) {
 		}
 		logit.InfoDuration(ctx, "done")
 		logs := records(t, buf)
-		if logs[len(logs)-1]["HttpCall_orders_1_duration_ms"] != float64(30) {
-			t.Fatalf("耗时应覆盖两次回调与退避: %v", logs)
+		if logs[len(logs)-1]["HttpCall_orders_1_duration_ms"] != float64(10) {
+			t.Fatalf("耗时应覆盖两次回调且不含额外退避: %v", logs)
 		}
 	})
 }

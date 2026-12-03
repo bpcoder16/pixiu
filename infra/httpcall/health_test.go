@@ -13,14 +13,25 @@ func TestSingleNodeSkipsMonitor(t *testing.T) {
 		BaseURLs: []string{"https://one.test/api"},
 	}))
 	defer client.Close()
+	if !client.cluster.cfg.DisableRetry {
+		t.Fatal("单节点应自动禁用换节点重试")
+	}
 	if client.cluster.cancel != nil {
 		t.Fatal("单节点不会持续摘除，不应启动探测任务")
 	}
 }
 
 func TestClusterProbeRecovery(t *testing.T) {
-	for name, path := range map[string]string{"TCP": "", "HTTP": "/health"} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		path         string
+		disableRetry bool
+	}{
+		{"TCP", "", false},
+		{"HTTP", "/health", false},
+		{"禁用切换仍探测恢复", "/health", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			var requests, probes atomic.Int32
 			first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
@@ -39,7 +50,8 @@ func TestClusterProbeRecovery(t *testing.T) {
 					}
 				case "/v1/items":
 					if requests.Add(1) == 1 {
-						w.WriteHeader(http.StatusServiceUnavailable)
+						// 首次业务请求在响应前断开连接，触发摘除和主动探测。
+						panic(http.ErrAbortHandler)
 					}
 				default:
 					t.Errorf("探测不应跟随重定向: %s", r.URL)
@@ -56,7 +68,8 @@ func TestClusterProbeRecovery(t *testing.T) {
 				BaseURLs:      []string{first.URL + "/v1", second.URL},
 				CheckInterval: 20 * time.Millisecond,
 				CheckTimeout:  100 * time.Millisecond,
-				HealthPath:    path,
+				HealthPath:    tc.path,
+				DisableRetry:  tc.disableRetry,
 			}))
 			defer client.Close()
 			get := func() {
@@ -66,10 +79,17 @@ func TestClusterProbeRecovery(t *testing.T) {
 					t.Fatalf("请求未成功: resp=%v err=%v", resp, err)
 				}
 			}
-			get()
+			if tc.disableRetry {
+				req := client.Request(t.Context())
+				if _, err := req.Get("/items"); err == nil || req.Attempt != 1 {
+					t.Fatalf("禁用切换应直接返回首次断连错误: attempts=%d err=%v", req.Attempt, err)
+				}
+			} else {
+				get()
+			}
 			deadline := time.Now().Add(3 * time.Second)
 			for {
-				if _, down := client.cluster.excluded(client.cluster.nodes[0]); !down {
+				if version, down := client.cluster.excluded(client.cluster.nodes[0]); version > 0 && !down {
 					break
 				}
 				if time.Now().After(deadline) {
@@ -82,7 +102,7 @@ func TestClusterProbeRecovery(t *testing.T) {
 			if requests.Load() != 2 {
 				t.Fatalf("恢复节点应重新参与轮询，实际收到 %d 次业务请求", requests.Load())
 			}
-			if path != "" && probes.Load() != 3 {
+			if tc.path != "" && probes.Load() != 3 {
 				t.Fatalf("应在重定向、超时后由 204 响应恢复，实际探测 %d 次", probes.Load())
 			}
 		})
@@ -94,8 +114,7 @@ func TestClusterCloseCancelsProbe(t *testing.T) {
 	canceled := make(chan struct{}, 1)
 	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/health" {
-			w.WriteHeader(http.StatusBadGateway)
-			return
+			panic(http.ErrAbortHandler)
 		}
 		started <- struct{}{}
 		<-r.Context().Done()
@@ -162,7 +181,6 @@ func TestClusterRejectsInvalidConfig(t *testing.T) {
 		{},
 		{BaseURLs: []string{"http://a.test", "http://A.test:80/v1"}},
 		{BaseURLs: []string{"https://a.test:65536"}},
-		{BaseURLs: []string{"https://a.test"}, MaxAttempts: -1},
 		{BaseURLs: []string{"https://a.test"}, HealthPath: "//other.test"},
 		{BaseURLs: []string{"https://a.test"}, CheckInterval: -time.Second},
 	} {

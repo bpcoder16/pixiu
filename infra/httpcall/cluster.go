@@ -6,11 +6,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -22,10 +23,9 @@ import (
 type ClusterConfig struct {
 	// BaseURLs 为 HTTP(S) 基地址，可带路径前缀，每个主机和端口只配置一次。
 	BaseURLs []string
-	// MaxAttempts 限制所有 HTTP 方法每次请求尝试的不同节点数。
-	// 包括首次尝试，0 表示默认 2，实际不超过节点数。
-	// 无法保证业务幂等时设为 1，故障节点仍会被摘除。
-	MaxAttempts int
+	// DisableRetry 禁止该客户端在同一次请求中换节点重试。单节点自动禁用。
+	// 多节点仍会轮询、摘除故障节点并主动探测恢复。
+	DisableRetry bool
 	// CheckInterval 是已摘除节点的探测周期，默认 60 秒。
 	CheckInterval time.Duration
 	// CheckTimeout 是单次探测超时，默认 3 秒。
@@ -67,14 +67,12 @@ type cluster struct {
 }
 
 func newCluster(name string, cfg ClusterConfig) *cluster {
-	if len(cfg.BaseURLs) == 0 || cfg.MaxAttempts < 0 ||
-		cfg.CheckInterval < 0 || cfg.CheckTimeout < 0 {
+	if len(cfg.BaseURLs) == 0 || cfg.CheckInterval < 0 || cfg.CheckTimeout < 0 {
 		panic("httpcall: invalid cluster configuration")
 	}
-	if cfg.MaxAttempts == 0 {
-		cfg.MaxAttempts = 2
+	if len(cfg.BaseURLs) == 1 {
+		cfg.DisableRetry = true
 	}
-	cfg.MaxAttempts = min(cfg.MaxAttempts, len(cfg.BaseURLs))
 	if cfg.CheckInterval == 0 {
 		cfg.CheckInterval = time.Minute
 	}
@@ -137,8 +135,8 @@ func stopRedirect(*http.Request, []*http.Request) error {
 }
 
 func (c *cluster) start(r *resty.Client) {
-	// Resty 重试次数为 0 时跳过条件回调，至少设为 1 才能登记节点故障。
-	r.SetRetryCount(max(1, c.cfg.MaxAttempts-1))
+	// Resty 重试次数为 0 时跳过条件回调。即使禁用切换，也需要回调登记故障。
+	r.SetRetryCount(1)
 	r.RetryConditions = []resty.RetryConditionFunc{c.retry}
 	r.OnBeforeRequest(c.route)
 	client := r.GetClient()
@@ -156,13 +154,13 @@ func (c *cluster) start(r *resty.Client) {
 }
 
 // pick 最多扫描一圈，跳过已摘除节点和本次请求已尝试的节点。
-func (c *cluster) pick(attempted []*clusterNode) (*clusterNode, uint64) {
+func (c *cluster) pick(skip *clusterNode) (*clusterNode, uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for range c.nodes {
 		node := c.nodes[c.next]
 		c.next = (c.next + 1) % len(c.nodes)
-		if !node.down && !slices.Contains(attempted, node) {
+		if !node.down && node != skip {
 			return node, node.version
 		}
 	}
@@ -222,52 +220,64 @@ func (c *cluster) reportProbe(n *clusterNode, version uint64, healthy bool) {
 
 type routeKey struct{}
 
-// 每次执行单独记录访问历史，黑名单重置不影响本次请求的预算。
+// 每次执行最多切换一次。备用节点在真正进入第二次路由后才计入日志。
 type requestRoute struct {
 	version      uint64
-	attempted    []*clusterNode
-	retry        bool
+	previous     *clusterNode
+	current      *clusterNode
+	next         *clusterNode
 	stream       bool
 	responseRead bool
+	waiting      *atomic.Bool
 }
 
-func (c *cluster) route(_ *resty.Client, req *resty.Request) error {
+func (c *cluster) route(client *resty.Client, req *resty.Request) error {
 	if req.Attempt == 0 {
 		return nil
 	}
 	if err := req.Context().Err(); err != nil {
 		return err
 	}
-	target, err := url.Parse(req.URL)
-	if err != nil || target.IsAbs() || target.Host != "" || req.SRV != nil {
+	// 常用的单斜杠路径直接拼接，完整 URL 交给 Resty 解析。
+	if req.SRV != nil || strings.HasPrefix(req.URL, "//") {
 		return errors.New("httpcall: cluster requires a relative request URL")
+	}
+	if !strings.HasPrefix(req.URL, "/") {
+		target, err := url.Parse(req.URL)
+		if err != nil || target.IsAbs() || target.Host != "" {
+			return errors.New("httpcall: cluster requires a relative request URL")
+		}
 	}
 	var state *requestRoute
 	if req.Attempt == 1 {
-		state = &requestRoute{
-			attempted: make([]*clusterNode, 0, c.cfg.MaxAttempts),
-		}
+		state = &requestRoute{}
+		state.current, state.version = c.pick(nil)
 		req.SetContext(context.WithValue(req.Context(), routeKey{}, state))
 	} else {
 		state, _ = req.Context().Value(routeKey{}).(*requestRoute)
-		if state == nil || !state.retry || req.Attempt > c.cfg.MaxAttempts {
+		if state == nil || state.next == nil || req.Attempt != 2 {
 			return errors.New("httpcall: cluster retry not permitted")
 		}
+		state.previous, state.current, state.next = state.current, state.next, nil
 	}
 	// Resty 设置 Content-Length 时可能读完并清空 Body，须在此之前辨别流。
 	_, reader := req.Body.(io.Reader)
 	state.stream = reader && req.Body != http.NoBody
-	state.retry = false
 	state.responseRead = false
-	node, version := c.pick(state.attempted)
-	if node == nil {
-		return errors.New("httpcall: no other available cluster node")
-	}
-	state.version = version
-	state.attempted = append(state.attempted, node)
 	// 后续构造失败时，日志应使用本轮选址，不能回退到上次请求或 curl 的地址。
 	req.RawRequest = nil
-	req.URL = node.prefix + strings.TrimPrefix(req.URL, "/")
+	req.URL = state.current.prefix + strings.TrimPrefix(req.URL, "/")
+	if tr, ok := client.GetClient().Transport.(*http.Transport); ok && tr.MaxConnsPerHost > 0 {
+		// 拨号回调可能晚于本次尝试结束，每次使用独立标记，避免影响下一节点。
+		var waiting atomic.Bool
+		state.waiting = &waiting
+		req.SetContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+			GetConn:      func(string) { waiting.Store(true) },
+			DNSStart:     func(httptrace.DNSStartInfo) { waiting.Store(false) },
+			ConnectStart: func(string, string) { waiting.Store(false) },
+			GotConn:      func(httptrace.GotConnInfo) { waiting.Store(false) },
+		}))
+	}
 	return nil
 }
 
@@ -286,36 +296,51 @@ func (c *cluster) retry(resp *resty.Response, err error) bool {
 	}
 	req := resp.Request
 	state, _ := req.Context().Value(routeKey{}).(*requestRoute)
-	if state == nil || len(state.attempted) == 0 || !nodeFailure(resp, err, state.responseRead) {
+	if state == nil || (state.responseRead && err != nil) {
 		return false
 	}
-	// 故障始终登记，即使本次请求不能重放。
-	c.fail(req.Context(), state.attempted[len(state.attempted)-1], state.version)
-	// 网关状态仍触发摘除，但不能用下次响应覆盖业务回调返回的错误。
-	if (state.responseRead && err != nil) || req.Attempt >= c.cfg.MaxAttempts || state.stream ||
+	switch resp.StatusCode() {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		// 网关错误可能只影响一个接口，允许切换但保留节点。
+	default:
+		if !retryableTransportError(resp, err) {
+			return false
+		}
+		// 本地排队超时不能归因于节点。真实传输故障即使禁止重试也要登记。
+		poolTimeout := state.waiting != nil && state.waiting.Load() &&
+			resp.RawResponse == nil && errors.Is(err, context.DeadlineExceeded)
+		if !poolTimeout {
+			c.fail(req.Context(), state.current, state.version)
+		}
+	}
+	if c.cfg.DisableRetry || req.Attempt != 1 || state.stream ||
 		strings.HasPrefix(strings.ToLower(req.Header.Get("Content-Type")), "multipart/") {
+		return false
+	}
+	// 在决定重试时一次选定下一节点。没有候选时保留原始响应及其响应流。
+	state.next, state.version = c.pick(state.current)
+	if state.next == nil {
 		return false
 	}
 	// 普通响应即使读取失败也由 Resty 关闭，只有未解析的流式响应需要在切换前关闭。
 	if err == nil && !state.responseRead && resp.RawResponse != nil {
 		_ = resp.RawResponse.Body.Close()
 	}
-	state.retry = true
 	return true
 }
 
-func nodeFailure(resp *resty.Response, err error, responseRead bool) bool {
+func retryableTransportError(resp *resty.Response, err error) bool {
 	status := resp.StatusCode()
-	switch status {
-	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		return true
-	}
 	// Resty 完整读取后才设置 Size，内置解码先于业务响应回调执行。
-	if status >= 400 || err == nil || responseRead || resp.Size() > 0 || errors.Is(err, context.Canceled) {
+	if status >= 400 || err == nil || resp.Size() > 0 || errors.Is(err, context.Canceled) {
 		return false
 	}
 	if networkErr, ok := errors.AsType[net.Error](err); ok && networkErr.Timeout() {
 		return true
+	}
+	if dnsErr, ok := errors.AsType[*net.DNSError](err); ok && dnsErr.IsNotFound {
+		// 代理域名解析失败不能归因于下游节点。
+		return strings.EqualFold(dnsErr.Name, resp.Request.RawRequest.URL.Hostname())
 	}
 	if errors.Is(err, io.ErrUnexpectedEOF) || (status == 0 && errors.Is(err, io.EOF)) {
 		return true

@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/bpcoder16/pixiu/infra/httpcall"
 	"github.com/bpcoder16/pixiu/logit"
@@ -126,13 +125,10 @@ func TestTraceHeaderRetriesAndRequestIsolation(t *testing.T) {
 	client := httpcall.New("trace",
 		httpcall.OptPropagateLogID(true),
 		httpcall.OptLogRequests(false),
+		httpcall.OptCluster(httpcall.ClusterConfig{
+			BaseURLs: []string{"https://one.test", "https://two.test"},
+		}),
 		httpcall.OptResty(func(r *resty.Client) {
-			r.SetRetryCount(1)
-			r.SetRetryWaitTime(time.Millisecond)
-			r.SetRetryMaxWaitTime(time.Millisecond)
-			r.AddRetryCondition(func(resp *resty.Response, err error) bool {
-				return resp != nil && resp.StatusCode() == http.StatusServiceUnavailable
-			})
 			r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				id, _ := logit.LogIDFromContext(req.Context())
 				if got := req.Header.Get(httpcall.TraceHeader); got != id {
@@ -142,12 +138,13 @@ func TestTraceHeaderRetriesAndRequestIsolation(t *testing.T) {
 			}))
 		}),
 	)
+	t.Cleanup(func() { _ = client.Close() })
 	for i := range 8 {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
 			t.Parallel()
 			ctx := logit.WithContext(context.Background())
 			logit.AddMeta(ctx, logit.Str(logit.LogId, fmt.Sprintf("ctx-%d", i)))
-			resp, err := client.Request(ctx).Get("https://example.test/trace")
+			resp, err := client.Request(ctx).Get("/trace")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -165,25 +162,23 @@ func TestTraceHeaderUsesIDAtSendAndKeepsItOnRetry(t *testing.T) {
 	client := httpcall.New("trace",
 		httpcall.OptPropagateLogID(true),
 		httpcall.OptLogRequests(false),
+		httpcall.OptCluster(httpcall.ClusterConfig{
+			BaseURLs: []string{"https://one.test", "https://two.test"},
+		}),
 		httpcall.OptResty(func(r *resty.Client) {
-			r.SetRetryCount(1)
-			r.SetRetryWaitTime(time.Millisecond)
-			r.SetRetryMaxWaitTime(time.Millisecond)
-			r.AddRetryCondition(func(resp *resty.Response, err error) bool {
-				return resp != nil && resp.StatusCode() == http.StatusServiceUnavailable
-			})
-			r.AddRetryHook(func(*resty.Response, error) {
-				logit.AddMeta(ctx, logit.Str(logit.LogId, "later-id"))
-			})
 			r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				got = append(got, req.Header.Get(httpcall.TraceHeader))
+				if len(got) == 1 {
+					logit.AddMeta(ctx, logit.Str(logit.LogId, "later-id"))
+				}
 				return response(req, http.StatusServiceUnavailable), nil
 			}))
 		}),
 	)
+	defer client.Close()
 	req := client.Request(ctx).SetDebug(true).EnableGenerateCurlOnDebug()
 	req.Method = http.MethodGet
-	req.URL = "https://example.test/trace"
+	req.URL = "/trace"
 	if req.GenerateCurlCommand() == "" {
 		t.Fatal("未生成 curl 命令")
 	}

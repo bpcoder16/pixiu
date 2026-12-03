@@ -4,13 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/bpcoder16/pixiu/infra/httpcall"
@@ -67,19 +70,17 @@ func newClusterClient(t *testing.T, cfg httpcall.ClusterConfig) *httpcall.Client
 
 func TestClusterRequestRouting(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		statuses    []int
-		maxAttempts int
-		want        []string
+		name     string
+		statuses []int
+		want     []string
 	}{
-		{"正常轮询", []int{200, 200, 200}, 0, []string{"A", "B", "C", "A"}},
-		{"跳过摘除节点", []int{502, 200, 200}, 0, []string{"AB", "C", "B", "C"}},
-		{"第二次失败留待下次请求", []int{503, 504, 200}, 0, []string{"AB", "C", "C"}},
-		{"全部摘除立即重置", []int{502, 503, 504}, 0, []string{"AB", "CA", "BC", "AB"}},
-		{"单节点不重复", []int{503}, 0, []string{"A", "A"}},
-		{"业务响应保持轮询", []int{404, 429, 500}, 0, []string{"A", "B", "C", "A", "B", "C"}},
-		{"显式尝试四次", []int{502, 503, 504, 200}, 4, []string{"ABCD", "D"}},
-		{"节点数少于尝试上限", []int{502, 503, 504}, 4, []string{"ABC", "ABC"}},
+		{"正常轮询", []int{200, 200, 200}, []string{"A", "B", "C", "A"}},
+		{"网关错误后继续轮询", []int{502, 200, 200}, []string{"AB", "C", "AB", "C"}},
+		{"第二次失败留待下次请求", []int{503, 504, 200}, []string{"AB", "C", "AB"}},
+		{"网关错误保留全部节点", []int{502, 503, 504}, []string{"AB", "CA", "BC", "AB"}},
+		{"单节点不重复", []int{503}, []string{"A", "A"}},
+		{"业务响应保持轮询", []int{404, 429, 500}, []string{"A", "B", "C", "A", "B", "C"}},
+		{"四节点仍只切换一次", []int{502, 503, 504, 200}, []string{"AB", "CD"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var hits clusterHits
@@ -88,8 +89,7 @@ func TestClusterRequestRouting(t *testing.T) {
 				urls = append(urls, hits.node(t, string(rune('A'+i)), status))
 			}
 			client := newClusterClient(t, httpcall.ClusterConfig{
-				BaseURLs:    urls,
-				MaxAttempts: tc.maxAttempts,
+				BaseURLs: urls,
 			})
 			for i, want := range tc.want {
 				resp, err := client.Request(t.Context()).Get("/items?q=test")
@@ -107,75 +107,81 @@ func TestClusterRequestRouting(t *testing.T) {
 	}
 }
 
-func TestClusterRetrySkipsAllVisitedNodesAfterReset(t *testing.T) {
+func TestClusterSecondTransportFailureStops(t *testing.T) {
 	var hosts []string
 	client := httpcall.New("orders", httpcall.OptCluster(httpcall.ClusterConfig{
-		BaseURLs: []string{
-			"https://a.test",
-			"https://b.test",
-			"https://c.test",
-			"https://d.test",
-		},
-		MaxAttempts:   4,
-		CheckInterval: time.Hour,
+		BaseURLs: []string{"https://a.test", "https://b.test", "https://c.test"},
 	}), httpcall.OptResty(func(r *resty.Client) {
-		r.SetRetryWaitTime(time.Millisecond)
 		r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			hosts = append(hosts, req.URL.Host)
-			if req.URL.Path == "/ready" || (req.URL.Path == "/items" && req.URL.Host == "a.test") {
-				return response(req, http.StatusOK), nil
+			switch req.URL.Host {
+			case "a.test":
+				return nil, io.EOF
+			case "b.test":
+				return nil, io.ErrUnexpectedEOF
 			}
-			return response(req, http.StatusServiceUnavailable), nil
+			return response(req, http.StatusOK), nil
 		}))
 	}))
 	defer client.Close()
-
-	// 先摘除 A，再让下一次请求从 C 开始。C、D、B 依次失败后触发重置。
-	if resp, err := client.Request(t.Context()).SetBody(strings.NewReader("order-1")).Post("/seed"); err != nil || resp.StatusCode() != http.StatusServiceUnavailable {
-		t.Fatalf("应先摘除 A: resp=%v err=%v", resp, err)
+	req := client.Request(t.Context())
+	if _, err := req.Get("/items"); !errors.Is(err, io.ErrUnexpectedEOF) || req.Attempt != 2 {
+		t.Fatalf("第二次失败应直接返回最后的传输错误: attempts=%d err=%v", req.Attempt, err)
 	}
-	if resp, err := client.Request(t.Context()).Get("/ready"); err != nil || resp.StatusCode() != http.StatusOK {
-		t.Fatalf("应从 B 得到成功响应: resp=%v err=%v", resp, err)
+	for range 2 {
+		if _, err := client.Request(t.Context()).Get("/items"); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if got := strings.Join(hosts, ","); got != "a.test,b.test" {
-		t.Fatalf("前置请求顺序错误: %s", got)
-	}
-	hosts = nil
-
-	resp, err := client.Request(t.Context()).Get("/items")
-	if got := strings.Join(hosts, ","); err != nil || resp.StatusCode() != http.StatusOK || got != "c.test,d.test,b.test,a.test" {
-		t.Fatalf("重置后应跳过已访问节点: hosts=%s resp=%v err=%v", got, resp, err)
+	if got := strings.Join(hosts, ","); got != "a.test,b.test,c.test,c.test" {
+		t.Fatalf("两个传输故障节点都应摘除: %s", got)
 	}
 }
 
-func TestClusterPostRespectsMaxAttempts(t *testing.T) {
-	for _, tc := range []struct {
-		maxAttempts int
-		want        string
-		code        int
-	}{
-		{0, "AB", 200},
-		{1, "A", 503},
-		{2, "AB", 200},
-	} {
-		var hits clusterHits
-		client := newClusterClient(t, httpcall.ClusterConfig{
-			BaseURLs:    []string{hits.node(t, "A", 503), hits.node(t, "B", 200)},
-			MaxAttempts: tc.maxAttempts,
-		})
-		resp, err := client.Request(t.Context()).SetBody("order-1").Post("/items?q=test")
-		if err != nil || resp.StatusCode() != tc.code || hits.take() != tc.want {
-			t.Fatalf("POST 重试策略错误: MaxAttempts=%d resp=%v err=%v", tc.maxAttempts, resp, err)
-		}
-		// 即使当前写入不允许重试，故障节点也应从后续轮询中摘除。
-		for range 2 {
-			if _, err := client.Request(t.Context()).Get("/items?q=test"); err != nil {
-				t.Fatal(err)
+func TestClusterSwitchKeepsSelectedNode(t *testing.T) {
+	var client *httpcall.Client
+	client = httpcall.New("switch", httpcall.OptCluster(httpcall.ClusterConfig{
+		BaseURLs: []string{"https://a.test", "https://b.test"},
+	}), httpcall.OptResty(func(r *resty.Client) {
+		r.OnBeforeRequest(func(_ *resty.Client, req *resty.Request) error {
+			if req.Attempt == 2 {
+				// 在决定切换与第二次发送之间，模拟其他请求摘除 B。
+				for range 2 {
+					// 流式请求不重放，避免嵌套触发本回调。
+					_, err := client.Request(t.Context()).SetBody(strings.NewReader("item")).Post("/other")
+					if errors.Is(err, io.EOF) {
+						return nil
+					}
+				}
+				t.Fatal("未触发 B 的传输故障")
 			}
-		}
-		if got := hits.take(); got != "BB" {
-			t.Fatalf("后续请求访问了故障节点: %s", got)
-		}
+			return nil
+		})
+		r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Host == "a.test" {
+				return response(req, 503), nil
+			}
+			if req.URL.Path == "/other" {
+				return nil, io.EOF
+			}
+			return response(req, 200), nil
+		}))
+	}))
+	defer client.Close()
+	resp, err := client.Request(t.Context()).Get("/items")
+	if err != nil || resp.StatusCode() != 200 || resp.Request.Attempt != 2 {
+		t.Fatalf("应使用已选定的备用节点: resp=%v err=%v", resp, err)
+	}
+}
+
+func TestClusterPostSwitchesOnce(t *testing.T) {
+	var hits clusterHits
+	client := newClusterClient(t, httpcall.ClusterConfig{
+		BaseURLs: []string{hits.node(t, "A", 503), hits.node(t, "B", 504), hits.node(t, "C", 200)},
+	})
+	resp, err := client.Request(t.Context()).SetBody("order-1").Post("/items?q=test")
+	if got := hits.take(); err != nil || resp.StatusCode() != 504 || got != "AB" {
+		t.Fatalf("POST 应保留第二个节点的响应: hits=%s resp=%v err=%v", got, resp, err)
 	}
 }
 
@@ -191,20 +197,225 @@ func TestClusterConnectionFailure(t *testing.T) {
 	}
 }
 
-func TestClusterSingleAttemptStillExcludesFailedNode(t *testing.T) {
-	var hits clusterHits
-	client := newClusterClient(t, httpcall.ClusterConfig{
-		BaseURLs:    []string{hits.node(t, "A", 503), hits.node(t, "B", 200)},
-		MaxAttempts: 1,
-	})
-	for _, want := range []string{"A", "B", "B"} {
-		if _, err := client.Request(t.Context()).Get("/items?q=test"); err != nil {
+func TestClusterDNSNotFound(t *testing.T) {
+	var hosts []string
+	client := httpcall.New("dns", httpcall.OptCluster(httpcall.ClusterConfig{
+		BaseURLs: []string{"https://one.test", "https://two.test"},
+	}), httpcall.OptResty(func(r *resty.Client) {
+		r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			hosts = append(hosts, req.URL.Host)
+			if req.URL.Path == "/proxy" {
+				return nil, &net.DNSError{
+					Name:       "proxy.test",
+					Err:        "no such host",
+					IsNotFound: true,
+				}
+			}
+			if req.URL.Host == "one.test" {
+				return nil, &net.DNSError{
+					Name:       req.URL.Host,
+					Err:        "no such host",
+					IsNotFound: true,
+				}
+			}
+			return response(req, http.StatusOK), nil
+		}))
+	}))
+	defer client.Close()
+	for range 2 {
+		if _, err := client.Request(t.Context()).Get("/items"); err != nil {
 			t.Fatal(err)
 		}
-		if got := hits.take(); got != want {
-			t.Fatalf("单次尝试访问 %s，期望 %s", got, want)
+	}
+	if got := strings.Join(hosts, ","); got != "one.test,two.test,two.test" {
+		t.Fatalf("域名不存在时应换节点并摘除原节点: %s", got)
+	}
+	hosts = nil
+	if _, err := client.Request(t.Context()).Get("/proxy"); err == nil || len(hosts) != 1 {
+		t.Fatalf("代理域名不存在时不应切换节点: hosts=%v err=%v", hosts, err)
+	}
+}
+
+func TestClusterPoolWaitTimeout(t *testing.T) {
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			<-r.Context().Done()
+			return
+		}
+		_, _ = io.WriteString(w, "A")
+	}))
+	defer first.Close()
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "B")
+	}))
+	defer second.Close()
+	client := httpcall.New("pool", httpcall.OptCluster(httpcall.ClusterConfig{
+		BaseURLs: []string{first.URL, second.URL},
+	}), httpcall.OptResty(func(r *resty.Client) {
+		r.GetClient().Transport.(*http.Transport).MaxConnsPerHost = 1
+		r.SetTimeout(200 * time.Millisecond)
+
+	}))
+	defer client.Close()
+
+	// 共用连接池，暂不读取响应体，占住 A 唯一的 HTTP/1.1 连接。
+	holder := &http.Client{Transport: client.Resty().GetClient().Transport}
+	held, err := holder.Get(first.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(path, want string, attempts int) {
+		t.Helper()
+		resp, err := client.Request(t.Context()).Get(path)
+		if err != nil || resp.String() != want || resp.Request.Attempt != attempts {
+			t.Fatalf("%s 应在第 %d 次尝试收到 %s: resp=%v err=%v", path, attempts, want, resp, err)
 		}
 	}
+	func() {
+		defer held.Body.Close()
+		check("/queued", "B", 2)
+	}()
+	check("/available", "A", 1)
+	check("/next", "B", 1)
+	// 真正发出请求后等待响应超时，仍须摘除 A。
+	check("/slow", "B", 2)
+	check("/next", "B", 1)
+}
+
+func TestClusterSingleAttemptStillExcludesFailedNode(t *testing.T) {
+	var hosts []string
+	client := httpcall.New("orders", httpcall.OptCluster(httpcall.ClusterConfig{
+		BaseURLs: []string{"https://one.test", "https://two.test"},
+	}), httpcall.OptResty(func(r *resty.Client) {
+		r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			hosts = append(hosts, req.URL.Host)
+			if req.URL.Host == "one.test" {
+				return nil, io.EOF
+			}
+			return response(req, http.StatusServiceUnavailable), nil
+		}))
+	}))
+	defer client.Close()
+	req := client.Request(t.Context()).SetBody(strings.NewReader("item"))
+	if _, err := req.Post("/items"); !errors.Is(err, io.EOF) || req.Attempt != 1 {
+		t.Fatalf("流式写入时应保留首次传输错误: %v", err)
+	}
+	// A 已摘除，B 返回 503 时没有可切换的节点，应保留该响应。
+	for range 2 {
+		resp, err := client.Request(t.Context()).Get("/items")
+		if err != nil || resp.StatusCode() != 503 || resp.Request.Attempt != 1 {
+			t.Fatalf("应返回唯一可用节点的响应: resp=%v err=%v", resp, err)
+		}
+	}
+	if got := strings.Join(hosts, ","); got != "one.test,two.test,two.test" {
+		t.Fatalf("流式写入时仍应摘除断连节点: %s", got)
+	}
+}
+
+func TestClusterDisableRetryKeepsRoundRobin(t *testing.T) {
+	var hits clusterHits
+	client := newClusterClient(t, httpcall.ClusterConfig{
+		BaseURLs:     []string{hits.node(t, "A", 503), hits.node(t, "B", 502)},
+		DisableRetry: true,
+	})
+	resp, err := client.Request(t.Context()).SetBody("order-1").Post("/items?q=test")
+	if got := hits.take(); err != nil || resp.StatusCode() != 503 || got != "A" {
+		t.Fatalf("写入只能发送一次: hits=%s resp=%v err=%v", got, resp, err)
+	}
+	for _, want := range []string{"B", "A"} {
+		resp, err := client.Request(t.Context()).Get("/items?q=test")
+		if got := hits.take(); err != nil || resp.Request.Attempt != 1 || got != want {
+			t.Fatalf("禁用切换后仍应逐次轮询: hits=%s want=%s err=%v", got, want, err)
+		}
+	}
+}
+
+func TestOrdinaryRequestDoesNotRetry(t *testing.T) {
+	client := httpcall.New("ordinary", httpcall.OptResty(func(r *resty.Client) {
+		r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/disconnect" {
+				return nil, io.EOF
+			}
+			return response(req, http.StatusServiceUnavailable), nil
+		}))
+	}))
+	defer client.Close()
+	req := client.Request(t.Context())
+	if _, err := req.Get("https://one.test/disconnect"); !errors.Is(err, io.EOF) || req.Attempt != 1 {
+		t.Fatalf("普通模式断连应直接返回: attempt=%d err=%v", req.Attempt, err)
+	}
+	req = client.Request(t.Context())
+	if resp, err := req.Get("https://one.test/busy"); err != nil || resp.StatusCode() != 503 || req.Attempt != 1 {
+		t.Fatalf("普通模式应直接返回 503: attempt=%d err=%v", req.Attempt, err)
+	}
+}
+
+func TestRejectRestyRetryConfig(t *testing.T) {
+	for name, configure := range map[string]func(*resty.Client){
+		"次数":   func(r *resty.Client) { r.SetRetryCount(1) },
+		"等待":   func(r *resty.Client) { r.SetRetryWaitTime(time.Millisecond) },
+		"等待上限": func(r *resty.Client) { r.SetRetryMaxWaitTime(time.Second) },
+		"条件":   func(r *resty.Client) { r.AddRetryAfterErrorCondition() },
+		"钩子":   func(r *resty.Client) { r.AddRetryHook(func(*resty.Response, error) {}) },
+		"退避": func(r *resty.Client) {
+			r.SetRetryAfter(func(*resty.Client, *resty.Response) (time.Duration, error) {
+				return time.Second, nil
+			})
+		},
+		"重置读取器": func(r *resty.Client) { r.SetRetryResetReaders(true) },
+	} {
+		for _, mode := range []string{"普通", "集群"} {
+			t.Run(mode+"/"+name, func(t *testing.T) {
+				opts := []httpcall.Option{httpcall.OptResty(configure)}
+				if mode == "集群" {
+					opts = append(opts, httpcall.OptCluster(httpcall.ClusterConfig{
+						BaseURLs: []string{"https://one.test", "https://two.test"},
+					}))
+				}
+				defer func() {
+					if got := recover(); !strings.Contains(fmt.Sprint(got), "Resty retry") {
+						t.Fatalf("必须明确拒绝 Resty 重试配置: %v", got)
+					}
+				}()
+				client := httpcall.New("reject", opts...)
+				defer client.Close()
+			})
+		}
+	}
+}
+
+func TestRejectLateRestyRetryConfig(t *testing.T) {
+	for _, cluster := range []httpcall.Option{nil, httpcall.OptCluster(httpcall.ClusterConfig{
+		BaseURLs: []string{"https://one.test", "https://two.test"},
+	})} {
+		client := httpcall.New("late", cluster)
+		defer client.Close()
+		client.Resty().SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			t.Fatal("配置冲突时不能发出请求")
+			return nil, io.EOF
+		}))
+		client.Resty().SetRetryCount(3)
+		if _, err := client.Request(t.Context()).Get("/items"); err == nil || !strings.Contains(err.Error(), "Resty retry") {
+			t.Fatalf("发送前应拒绝冲突配置: %v", err)
+		}
+	}
+}
+
+func TestClusterSwitchesImmediately(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := httpcall.New("wait", httpcall.OptCluster(httpcall.ClusterConfig{
+			BaseURLs: []string{"https://one.test", "https://two.test"},
+		}))
+		defer client.Close()
+		client.Resty().SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return response(req, 504), nil
+		}))
+		start := time.Now()
+		resp, err := client.Request(t.Context()).Get("/items")
+		if err != nil || resp.Request.Attempt != 2 || time.Since(start) >= time.Microsecond {
+			t.Fatalf("应立即切换一次: resp=%v err=%v elapsed=%s", resp, err, time.Since(start))
+		}
+	})
 }
 
 func TestClusterCallerCancellationKeepsNode(t *testing.T) {
@@ -271,7 +482,6 @@ func TestClusterAttemptLogAndRetryBudget(t *testing.T) {
 			BaseURLs: []string{"https://one.test/api", "https://two.test/v2", "https://three.test"},
 		}),
 		httpcall.OptResty(func(r *resty.Client) {
-			r.SetRetryCount(5).SetRetryWaitTime(time.Millisecond)
 			r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				hosts = append(hosts, req.URL.Host)
 				if req.Header.Get(httpcall.TraceHeader) != "request-id" || req.URL.Query().Get("q") != "filter" {
@@ -332,7 +542,6 @@ func TestClusterEmptyPostCanRetry(t *testing.T) {
 			client := httpcall.New("empty", httpcall.OptCluster(httpcall.ClusterConfig{
 				BaseURLs: []string{"https://one.test", "https://two.test"},
 			}), httpcall.OptResty(func(r *resty.Client) {
-				r.SetRetryWaitTime(time.Millisecond)
 				r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 					hosts = append(hosts, req.URL.Host)
 					if req.URL.Host == "one.test" {
@@ -396,7 +605,6 @@ func TestClusterTruncatedResponseCanRetry(t *testing.T) {
 			client := httpcall.New("truncated", httpcall.OptCluster(httpcall.ClusterConfig{
 				BaseURLs: []string{"https://one.test", "https://two.test"},
 			}), httpcall.OptResty(func(r *resty.Client) {
-				r.SetRetryWaitTime(time.Millisecond)
 				r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 					hosts = append(hosts, req.URL.Host)
 					res := response(req, 200)
@@ -445,7 +653,6 @@ func TestClusterRetryClosesBodyOnce(t *testing.T) {
 			client := httpcall.New("orders", httpcall.OptCluster(httpcall.ClusterConfig{
 				BaseURLs: []string{"https://one.test", "https://two.test"},
 			}), httpcall.OptResty(func(r *resty.Client) {
-				r.SetRetryWaitTime(time.Millisecond)
 				r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 					res := response(req, 200)
 					res.Body = last
@@ -493,13 +700,12 @@ func TestClusterGatewayCallbackError(t *testing.T) {
 	if got := hits.take(); !errors.Is(err, want) || resp.StatusCode() != 503 || got != "A" {
 		t.Fatalf("应保留回调错误并停止重试: hits=%s resp=%v err=%v", got, resp, err)
 	}
-	for range 2 {
-		if _, err := client.Request(t.Context()).Get("/items?q=test"); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := client.Request(t.Context()).Get("/items?q=test"); err != nil {
+		t.Fatal(err)
 	}
-	if got := hits.take(); got != "BB" {
-		t.Fatalf("仍应摘除 503 节点: %s", got)
+	_, err = client.Request(t.Context()).Get("/items?q=test")
+	if got := hits.take(); !errors.Is(err, want) || got != "BA" {
+		t.Fatalf("回调错误不应摘除 503 节点: hits=%s err=%v", got, err)
 	}
 }
 
@@ -533,7 +739,6 @@ func TestClusterRetryPreparationURL(t *testing.T) {
 	client := httpcall.New("orders", httpcall.OptCluster(httpcall.ClusterConfig{
 		BaseURLs: []string{"https://one.test", "https://two.test/v2"},
 	}), httpcall.OptResty(func(r *resty.Client) {
-		r.SetRetryWaitTime(time.Millisecond)
 		r.OnBeforeRequest(func(_ *resty.Client, req *resty.Request) error {
 			if req.Attempt == 2 {
 				req.SetBody(make(chan int))
