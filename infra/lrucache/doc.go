@@ -33,7 +33,9 @@
 // Loader 回源期间若调用 Delete 或 DeleteAll，回源完成后仍可能重新写入该值。
 // GetOrSet 和 GetOrSetFunc 提供原子检查及写入，返回的 bool 表示检查时是否存在；
 // 返回值在解锁后读取，并发 Set 时可能与 bool 不对应同一时刻。
-// 两者均不触发 Loader。GetOrSetFunc 的函数在缓存锁内执行，应快速完成且不可重入缓存。
+// 两者均不触发 Loader。GetOrSetFunc 的回调在缓存锁内执行，须快速完成且不可调用同一缓存的方法。
+// 过期清理发生在回调之前。回调期间过期的条目仍占用容量，满载时插入新键可能淘汰仍有效的条目。
+// 数据库查询、HTTP 请求等慢速回源可使用锁外执行的 Loader，或由业务层自行协调。
 // Stats 的 Hits 和 Misses 统计 Get、GetOrSet、GetOrSetFunc 与 GetAndDelete 的查找。
 // Has 和 GetAndDelete 不触发 Loader；Keys、Items 仅访问未过期条目。
 // Range 和 RangeBackwards 暂不提供：底层 ttlcache v3.4.1 在 LRU 顺序变化时可能重复遍历且无法结束。

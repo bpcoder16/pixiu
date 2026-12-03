@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -811,6 +813,120 @@ func TestShutdownTimeoutThenWaitForCleanup(t *testing.T) {
 	}
 }
 
+func TestGoexitRestoresWorkers(t *testing.T) {
+	for _, workers := range []int{1, 3} {
+		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := testConfig()
+				cfg.MinWorkers, cfg.MaxWorkers, cfg.QueueSize = workers, workers, workers
+				p, err := New(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer p.Shutdown()
+				var calls atomic.Int32
+				for round := 1; round <= 2; round++ {
+					release := make(chan struct{})
+					for range workers {
+						if err := p.Submit(t.Context(), "exit", func(context.Context) error {
+							calls.Add(1)
+							<-release
+							runtime.Goexit()
+							return nil
+						}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					synctest.Wait()
+					close(release)
+					synctest.Wait()
+					want := uint64(round * workers)
+					if got := p.Stats(); got != (Stats{Workers: workers, Accepted: want, Failed: want}) || uint64(calls.Load()) != want {
+						t.Fatalf("异常退出应只结算一次并恢复消费者: %+v, calls=%d", got, calls.Load())
+					}
+				}
+				// 再次占满所有消费者，确认恢复的是实际消费能力。
+				release := make(chan struct{})
+				for range workers {
+					if err := p.Submit(t.Context(), "next", func(context.Context) error {
+						<-release
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				synctest.Wait()
+				got := p.Stats()
+				close(release)
+				if got.Running != workers || got.Pending != 0 || got.Workers != workers {
+					t.Fatalf("后续任务未全部开始: %+v", got)
+				}
+				if err := p.Shutdown(); err != nil {
+					t.Fatal(err)
+				}
+				if got := p.Stats(); got != (Stats{Accepted: uint64(3 * workers), Succeeded: uint64(workers), Failed: uint64(2 * workers)}) {
+					t.Fatalf("关闭后统计错误: %+v", got)
+				}
+			})
+		})
+	}
+}
+
+func TestGoexitDuringShutdown(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		pending bool
+		abort   bool
+		want    Stats
+	}{
+		{"最后一个任务", false, false, Stats{Accepted: 1, Failed: 1}},
+		{"继续排空", true, false, Stats{Accepted: 2, Failed: 1, Succeeded: 1}},
+		{"已中止", true, true, Stats{Accepted: 2, Failed: 1, Abandoned: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p, err := New(testConfig())
+				if err != nil {
+					t.Fatal(err)
+				}
+				release := make(chan struct{})
+				if err := p.Submit(t.Context(), "exit", func(context.Context) error {
+					<-release
+					runtime.Goexit()
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if tc.pending {
+					if err := p.Submit(t.Context(), "queued", func(context.Context) error { return nil }); err != nil {
+						t.Fatal(err)
+					}
+				}
+				p.beginDrain()
+				if tc.abort {
+					// 等待虚拟时钟推进到排空超时，再让运行中的回调退出。
+					<-p.ctx.Done()
+				}
+				close(release)
+				synctest.Wait()
+				select {
+				case <-p.done:
+				default:
+					t.Fatalf("最后一个消费者未完成收尾: %+v", p.Stats())
+				}
+				err = p.Shutdown()
+				if (tc.abort && !errors.Is(err, context.DeadlineExceeded)) || (!tc.abort && err != nil) || p.Wait() != err {
+					t.Fatalf("关闭结果错误: Shutdown=%v, Wait=%v", err, p.Wait())
+				}
+				if got := p.Stats(); got != tc.want {
+					t.Fatalf("Stats=%+v, want %+v", got, tc.want)
+				}
+			})
+		})
+	}
+}
+
 type brokenTaskError struct{}
 
 func (brokenTaskError) Error() string { panic("broken error text") }
@@ -828,7 +944,7 @@ func TestTaskErrorsAndPanicGoToStderr(t *testing.T) {
 		read.Close()
 	})
 	cfg := testConfig()
-	cfg.QueueSize = 5
+	cfg.QueueSize = 6
 	p, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -854,6 +970,12 @@ func TestTaskErrorsAndPanicGoToStderr(t *testing.T) {
 	if err := p.Submit(context.Background(), "panics", func(context.Context) error { panic("broken") }); err != nil {
 		t.Fatal(err)
 	}
+	if err := p.Submit(t.Context(), "exit", func(context.Context) error {
+		runtime.Goexit()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := p.Submit(context.Background(), "next", func(context.Context) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
@@ -873,7 +995,10 @@ func TestTaskErrorsAndPanicGoToStderr(t *testing.T) {
 			t.Fatalf("任务 %s 的重试或错误日志不符: %s", tc.name, output)
 		}
 	}
-	if stats := p.Stats(); attempts.Load() != 6 || stats.Failed != 4 || stats.Succeeded != 1 ||
+	if strings.Count(output, `task="exit"`) != 1 || !strings.Contains(output, `task="exit" attempt=1/2 status=final error="task exited without returning"`) {
+		t.Fatalf("Goexit 应只记录一次最终失败: %s", output)
+	}
+	if stats := p.Stats(); attempts.Load() != 6 || stats.Failed != 5 || stats.Succeeded != 1 ||
 		!strings.Contains(output, "task=\"panics\"") || !strings.Contains(output, "goroutine") {
 		t.Fatalf("attempts=%d Stats=%+v stderr=%q", attempts.Load(), stats, output)
 	}

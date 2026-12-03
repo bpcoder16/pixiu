@@ -290,8 +290,32 @@ func (p *Pool) abortOnDrainTimeout() {
 func (p *Pool) execute(item task) {
 	ctx := p.ctx
 	attempts := p.cfg.MaxRetries + 1
+	attempt := 1
 	succeeded := false
-	for attempt := 1; attempt <= attempts; attempt++ {
+	completed := false
+	// runtime.Goexit 不会被 invoke 的 recover 捕获，但仍会执行当前协程的 defer。
+	defer func() {
+		if !completed {
+			reportFailure(item.name, attempt, attempts, errors.New("task exited without returning"), nil, true)
+		}
+		p.mu.Lock()
+		p.stats.Running--
+		if succeeded {
+			p.stats.Succeeded++
+		} else {
+			p.stats.Failed++
+		}
+		if !completed {
+			if p.state == stateOpen || (p.state == stateDraining && p.stats.Pending > 0) {
+				// 接替当前 worker 的名额，避免排空时计数短暂归零、提前关闭 done。
+				go p.worker()
+			} else {
+				p.workerExitLocked()
+			}
+		}
+		p.mu.Unlock()
+	}()
+	for ; attempt <= attempts; attempt++ {
 		err, stack := invoke(item.ctx, item.fn)
 		if err == nil {
 			succeeded = true
@@ -308,19 +332,12 @@ func (p *Pool) execute(item task) {
 		case <-ctx.Done():
 		}
 		timer.Stop()
-		if err := ctx.Err(); err != nil {
+		if err = ctx.Err(); err != nil {
 			reportFailure(item.name, attempt, attempts, err, nil, true)
 			break
 		}
 	}
-	p.mu.Lock()
-	p.stats.Running--
-	if succeeded {
-		p.stats.Succeeded++
-	} else {
-		p.stats.Failed++
-	}
-	p.mu.Unlock()
+	completed = true
 }
 
 func invoke(ctx context.Context, fn func(context.Context) error) (err error, stack []byte) {
