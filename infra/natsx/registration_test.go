@@ -725,7 +725,16 @@ func TestRegisterJetStreamConsumersValidateWholeBatch(t *testing.T) {
 		durable       string
 		filterSubject string
 		filters       []string
+		wantErr       error
 	}{
+		{
+			name:          "conflicting-filters",
+			stream:        "TASKS",
+			durable:       "second",
+			filterSubject: "tasks.created",
+			filters:       []string{"tasks.updated"},
+			wantErr:       jetstream.ErrDuplicateFilterSubjects,
+		},
 		{
 			name:    "stream-whitespace",
 			stream:  " TASKS",
@@ -765,12 +774,19 @@ func TestRegisterJetStreamConsumersValidateWholeBatch(t *testing.T) {
 			handler := func(context.Context, jetstream.Msg) error { return nil }
 			invalid := DefaultJetStreamConsumer(test.stream, test.durable, handler, test.filters...)
 			invalid.Config.FilterSubject = test.filterSubject
-			err := c.RegisterJetStreamConsumers(ctx,
+			consumers := []JetStreamConsumer{
 				DefaultJetStreamConsumer("TASKS", "first", handler),
 				invalid,
-			)
+			}
+			if err := ValidateRegistrations(nil, consumers, nil); err == nil || test.wantErr != nil && !errors.Is(err, test.wantErr) {
+				t.Errorf("整批预检未返回预期错误: %v", err)
+			}
+			err := c.RegisterJetStreamConsumers(ctx, consumers...)
 			if err == nil {
 				t.Fatal("未拒绝非法 Consumer 参数")
+			}
+			if test.wantErr != nil && !errors.Is(err, test.wantErr) {
+				t.Errorf("注册错误为 %v，期望 %v", err, test.wantErr)
 			}
 			if _, err = c.JetStream().Consumer(ctx, "TASKS", "first"); !errors.Is(err, jetstream.ErrConsumerNotFound) {
 				t.Fatalf("后续声明非法时不应创建首个 Consumer: %v", err)

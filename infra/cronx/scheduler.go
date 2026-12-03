@@ -46,7 +46,9 @@ type Config struct {
 	// Location 为 nil 时加载 Asia/Shanghai，失败则返回构造错误；非 nil 时保留对象的完整规则。
 	Location   *time.Location
 	LoggerName string
-	Locker     gocron.Locker
+	// Locker 可选。Lock、Unlock 及其返回错误的 Error 方法不得 panic，
+	// 这些调用不在 Handler 的 panic 恢复范围内。
+	Locker gocron.Locker
 }
 
 // Scheduler 由 New 创建，使用后不可复制；一个实例只运行一次。

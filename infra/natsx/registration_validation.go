@@ -109,6 +109,9 @@ func validateJetStreamConsumers(specs []JetStreamConsumer) error {
 		if strings.ContainsAny(spec.Config.Durable, invalidResourceNameChars) {
 			return fmt.Errorf("natsx: consumer %q: %w", spec.Config.Durable, jetstream.ErrInvalidConsumerName)
 		}
+		if spec.Config.FilterSubject != "" && len(spec.Config.FilterSubjects) > 0 {
+			return fmt.Errorf("natsx: consumer %q: %w", spec.Config.Durable, jetstream.ErrDuplicateFilterSubjects)
+		}
 		if spec.Config.FilterSubject != "" && !validSubscriptionSubject(spec.Config.FilterSubject) {
 			return fmt.Errorf("natsx: consumer %q filterSubject: %w", spec.Config.Durable, jetstream.ErrInvalidSubject)
 		}
