@@ -243,18 +243,30 @@ func (c *cluster) route(_ *resty.Client, req *resty.Request) error {
 		return errors.New("httpcall: cluster requires a relative request URL")
 	}
 	var state *requestRoute
+	started := req.Time
 	if req.Attempt == 1 {
-		// 在业务前置回调之后绑定，允许首次发送前替换 context。
 		state = &requestRoute{
 			attempted: make([]*clusterNode, 0, c.cfg.MaxAttempts),
 		}
-		req.SetContext(context.WithValue(req.Context(), routeKey{}, state))
 	} else {
-		state, _ = req.Context().Value(routeKey{}).(*requestRoute)
+		// 上次实际发送的请求保留了本次调用的状态，即使业务回调替换了 context。
+		if req.RawRequest != nil {
+			prev := req.RawRequest.Context()
+			state, _ = prev.Value(routeKey{}).(*requestRoute)
+			started, _ = prev.Value(startKey{}).(time.Time)
+		}
 		if state == nil || !state.retry || req.Attempt > c.cfg.MaxAttempts {
 			return errors.New("httpcall: cluster retry not permitted")
 		}
 	}
+	ctx := req.Context()
+	if ctx.Value(startKey{}) != started {
+		ctx = context.WithValue(ctx, startKey{}, started)
+	}
+	if ctx.Value(routeKey{}) != state {
+		ctx = context.WithValue(ctx, routeKey{}, state)
+	}
+	req.SetContext(ctx)
 	// Resty 设置 Content-Length 时可能读完并清空 Body，须在此之前辨别流。
 	_, reader := req.Body.(io.Reader)
 	state.stream = reader && req.Body != http.NoBody
@@ -266,6 +278,8 @@ func (c *cluster) route(_ *resty.Client, req *resty.Request) error {
 	}
 	state.version = version
 	state.attempted = append(state.attempted, node)
+	// 后续构造失败时，日志应使用本轮选址，不能回退到上次请求或 curl 的地址。
+	req.RawRequest = nil
 	req.URL = node.prefix + strings.TrimPrefix(req.URL, "/")
 	return nil
 }
@@ -290,7 +304,8 @@ func (c *cluster) retry(resp *resty.Response, err error) bool {
 	}
 	// 故障始终登记，即使本次请求不能重放。
 	c.fail(req.Context(), state.attempted[len(state.attempted)-1], state.version)
-	if req.Attempt >= c.cfg.MaxAttempts || state.stream ||
+	// 网关状态仍触发摘除，但不能用下次响应覆盖业务回调返回的错误。
+	if (state.responseRead && err != nil) || req.Attempt >= c.cfg.MaxAttempts || state.stream ||
 		strings.HasPrefix(strings.ToLower(req.Header.Get("Content-Type")), "multipart/") {
 		return false
 	}

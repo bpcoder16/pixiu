@@ -331,3 +331,36 @@ func TestBeforeRequestDurationIncludesCallbacks(t *testing.T) {
 		})
 	}
 }
+
+func TestClusterRetryAfterContextReplacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		buf := captureLogs(t)
+		ctx := logit.WithStart(t.Context())
+		client := httpcall.New("orders", httpcall.OptCluster(httpcall.ClusterConfig{
+			BaseURLs: []string{"https://one.test", "https://two.test"},
+		}), httpcall.OptResty(func(r *resty.Client) {
+			r.SetRetryWaitTime(20 * time.Millisecond).SetRetryMaxWaitTime(20 * time.Millisecond)
+			r.OnBeforeRequest(func(_ *resty.Client, req *resty.Request) error {
+				time.Sleep(5 * time.Millisecond)
+				req.SetContext(ctx)
+				return nil
+			})
+			r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Host == "one.test" {
+					return response(req, 503), nil
+				}
+				return response(req, 200), nil
+			}))
+		}))
+		defer client.Close()
+		resp, err := client.Request(ctx).Get("/items")
+		if err != nil || resp.StatusCode() != 200 {
+			t.Fatalf("替换 context 后应切换节点: resp=%v err=%v", resp, err)
+		}
+		logit.InfoDuration(ctx, "done")
+		logs := records(t, buf)
+		if logs[len(logs)-1]["HttpCall_orders_1_duration_ms"] != float64(30) {
+			t.Fatalf("耗时应覆盖两次回调与退避: %v", logs)
+		}
+	})
+}

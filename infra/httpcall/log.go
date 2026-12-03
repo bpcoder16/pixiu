@@ -38,7 +38,12 @@ func (c *Client) onBeforeRequest(_ *resty.Client, req *resty.Request) error {
 	if req.Attempt != 1 {
 		return nil
 	}
-	ctx := context.WithValue(req.Context(), startKey{}, time.Now())
+	started := time.Now()
+	if c.cluster != nil {
+		// 暂存到 Resty 发送前会重写的时间字段，防止业务前置回调替换 context。
+		req.Time = started
+	}
+	ctx := context.WithValue(req.Context(), startKey{}, started)
 	if c.cluster != nil && ctx.Value(routeKey{}) != nil {
 		// 业务前置回调可能在选址前失败，此时不能记录父请求的节点。
 		ctx = context.WithValue(ctx, routeKey{}, nil)

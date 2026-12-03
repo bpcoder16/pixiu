@@ -2,6 +2,7 @@ package httpcall_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -415,5 +416,85 @@ func TestClusterTruncatedResponseCanRetry(t *testing.T) {
 				t.Fatalf("读取中断应摘除节点: %s", got)
 			}
 		})
+	}
+}
+
+func TestClusterGatewayCallbackError(t *testing.T) {
+	var hits clusterHits
+	want := errors.New("业务拒绝响应")
+	client := httpcall.New("orders", httpcall.OptCluster(httpcall.ClusterConfig{
+		BaseURLs: []string{hits.node(t, "A", 503), hits.node(t, "B", 200)},
+	}), httpcall.OptResty(func(r *resty.Client) {
+		r.OnAfterResponse(func(_ *resty.Client, resp *resty.Response) error {
+			if resp.StatusCode() == 503 {
+				return want
+			}
+			return nil
+		})
+	}))
+	defer client.Close()
+	resp, err := client.Request(t.Context()).Get("/items?q=test")
+	if got := hits.take(); !errors.Is(err, want) || resp.StatusCode() != 503 || got != "A" {
+		t.Fatalf("应保留回调错误并停止重试: hits=%s resp=%v err=%v", got, resp, err)
+	}
+	for range 2 {
+		if _, err := client.Request(t.Context()).Get("/items?q=test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := hits.take(); got != "BB" {
+		t.Fatalf("仍应摘除 503 节点: %s", got)
+	}
+}
+
+func TestClusterEmptyJSONResponseKeepsNode(t *testing.T) {
+	var hosts []string
+	client := httpcall.New("decode", httpcall.OptCluster(httpcall.ClusterConfig{
+		BaseURLs: []string{"https://one.test", "https://two.test"},
+	}), httpcall.OptResty(func(r *resty.Client) {
+		r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			hosts = append(hosts, req.URL.Host)
+			res := response(req, 200)
+			res.Header.Set("Content-Type", "application/json")
+			res.Body = http.NoBody
+			return res, nil
+		}))
+	}))
+	defer client.Close()
+	for range 3 {
+		_, err := client.Request(t.Context()).SetResult(&struct{}{}).Get("/items")
+		if _, ok := errors.AsType[*json.SyntaxError](err); !ok {
+			t.Fatalf("空响应应返回标准 JSON 语法错误: %v", err)
+		}
+	}
+	if got := strings.Join(hosts, ","); got != "one.test,two.test,one.test" {
+		t.Fatalf("空响应解码失败不应重试或摘除节点: %s", got)
+	}
+}
+
+func TestClusterRetryPreparationURL(t *testing.T) {
+	buf := captureLogs(t)
+	client := httpcall.New("orders", httpcall.OptCluster(httpcall.ClusterConfig{
+		BaseURLs: []string{"https://one.test", "https://two.test/v2"},
+	}), httpcall.OptResty(func(r *resty.Client) {
+		r.SetRetryWaitTime(time.Millisecond)
+		r.OnBeforeRequest(func(_ *resty.Client, req *resty.Request) error {
+			if req.Attempt == 2 {
+				req.SetBody(make(chan int))
+			}
+			return nil
+		})
+		r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return response(req, 503), nil
+		}))
+	}))
+	defer client.Close()
+	if _, err := client.Request(t.Context()).Post("/items?q=test"); err == nil {
+		t.Fatal("第二次构造请求体应失败")
+	}
+	logs := records(t, buf)
+	d := downstreamDetails(t, logs[len(logs)-1])
+	if d["url"] != "https://two.test/v2/items" || d["attempt"] != float64(2) {
+		t.Fatalf("构造失败应记录本轮选址并省略查询参数: %v", d)
 	}
 }
