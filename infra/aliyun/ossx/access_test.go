@@ -107,6 +107,7 @@ func TestHeadAndPresign(t *testing.T) {
 		}
 		switch {
 		case strings.HasSuffix(r.URL.Path, "missing.json"):
+			w.Header().Set("x-oss-request-id", "missing-id")
 			w.WriteHeader(404)
 		case strings.HasSuffix(r.URL.Path, "denied.json"):
 			w.WriteHeader(403)
@@ -152,19 +153,66 @@ func TestHeadAndPresign(t *testing.T) {
 	}
 }
 
-func TestHeadNoSuchBucket(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("x-oss-err", base64.StdEncoding.EncodeToString([]byte(`<Error><Code>NoSuchBucket</Code><RequestId>review-request</RequestId></Error>`)))
-		w.WriteHeader(404)
+func TestHeadObjectTransportFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		// 模拟网关未返回任何 HTTP 响应就断开连接。
+		panic(http.ErrAbortHandler)
 	}))
 	defer server.Close()
 	c := newTestClient(t, testConfig(server.URL))
-	_, err := c.HeadObject(context.Background(), "config.json")
-	serviceErr, ok := errors.AsType[*oss.ServiceError](err)
-	if !ok || serviceErr.Code != "NoSuchBucket" {
-		t.Fatal("fixture did not reproduce NoSuchBucket")
+	_, err := c.HeadObject(t.Context(), "config.json")
+	if err == nil || errors.Is(err, ErrObjectNotFound) {
+		t.Fatalf("网络错误不能视为对象缺失: %v", err)
 	}
-	if errors.Is(err, ErrObjectNotFound) {
-		t.Error("NoSuchBucket was incorrectly mapped to ErrObjectNotFound")
+}
+
+func TestHeadObjectErrorMapping(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    int
+		code      string
+		requestID string
+		missing   bool
+	}{
+		{"gateway", 404, "BadErrorResponse", "", false},
+		{"empty HEAD", 404, "BadErrorResponse", "oss-id", true},
+		{"missing key", 404, "NoSuchKey", "", true},
+		{"missing bucket", 404, "NoSuchBucket", "oss-id", false},
+		{"denied", 403, "AccessDenied", "oss-id", false},
+		{"server error", 500, "BadErrorResponse", "oss-id", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if tc.requestID != "" {
+					w.Header().Set("x-oss-request-id", tc.requestID)
+				}
+				if tc.code != "BadErrorResponse" {
+					body := fmt.Sprintf("<Error><Code>%s</Code><RequestId>%s</RequestId></Error>", tc.code, tc.requestID)
+					w.Header().Set("x-oss-err", base64.StdEncoding.EncodeToString([]byte(body)))
+				}
+				w.WriteHeader(tc.status)
+			}))
+			defer server.Close()
+			buf := captureLogs(t)
+			c := newTestClient(t, testConfig(server.URL), OptLogRequests(true))
+			_, err := c.HeadObject(t.Context(), "config.json")
+			serviceErr, ok := errors.AsType[*oss.ServiceError](err)
+			if !ok || serviceErr.Code != tc.code || serviceErr.StatusCode != tc.status || errors.Is(err, ErrObjectNotFound) != tc.missing {
+				t.Fatalf("HEAD 错误分类或 SDK 错误链异常: %v, missing=%t", err, errors.Is(err, ErrObjectNotFound))
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("HEAD 请求次数 = %d", calls.Load())
+			}
+			var record map[string]any
+			if err := json.Unmarshal(buf.Bytes(), &record); err != nil {
+				t.Fatal(err)
+			}
+			details := record[logit.DownstreamDetailsKey].(map[string]any)
+			if details["status"] != float64(tc.status) || details["request_id"] != tc.requestID || details["error_code"] != tc.code {
+				t.Fatalf("HEAD 结果日志缺少响应信息: %v", details)
+			}
+		})
 	}
 }

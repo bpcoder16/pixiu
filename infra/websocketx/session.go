@@ -236,7 +236,8 @@ func (s *Session) invoke(deadline time.Time, code int, fn func(context.Context) 
 			}
 		}()
 		if fn != nil {
-			return fn(ctx)
+			// errors.Is 可能执行业务错误的 Is 或 Unwrap，分类也要受回调的 recover 保护。
+			return callbackError(fn(ctx))
 		}
 		return nil
 	}()
@@ -281,7 +282,7 @@ func (s *Session) dispatchLoop() {
 			e.observe(ctx, Event{
 				Kind:         EventOpened,
 				ConnectionID: s.id,
-				Err:          callbackError(err),
+				Err:          err,
 			})
 			return
 		}
@@ -336,7 +337,7 @@ func (s *Session) dispatchLoop() {
 		})
 		if err != nil {
 			e.recordDrainFailure(drainFailureCallback)
-			if errors.Is(err, ErrPanic) {
+			if err == ErrPanic {
 				s.terminate(websocket.CloseInternalServerErr, "handler panic")
 			}
 		}
@@ -346,7 +347,7 @@ func (s *Session) dispatchLoop() {
 			Type:         item.message.Type,
 			Bytes:        int64(len(item.message.Data)),
 			Duration:     time.Since(item.accepted),
-			Err:          callbackError(err),
+			Err:          err,
 		})
 		s.releaseReceive(int64(len(item.message.Data)))
 	}
@@ -404,7 +405,7 @@ func (s *Session) revalidateLoop() {
 			Kind:         EventRevalidated,
 			ConnectionID: s.id,
 			Duration:     time.Since(started),
-			Err:          callbackError(err),
+			Err:          err,
 		})
 	}
 }

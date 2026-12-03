@@ -86,6 +86,12 @@
 // 后续 SetDefault 或命名注册不会更新已保存的空操作实例；包级 Info(ctx, ...) 等方法每次选择当前 Logger。
 // WithContext 前置约束及 panic 专用接口语义不受默认 Logger 是否配置影响。
 // 测试可先用 Default 保存旧值,再用 SetDefault 替换并在结束时恢复。
+// panic 专用 Logger 独立配置脱敏字段，不继承默认 Logger 的设置。例如：
+//
+//	logit.SetPanicLogger(logit.Stderr(), "password", "token")
+//	defer logit.RecoverAndReport(ctx)
+//
+// 字段按名称精确匹配，不扫描 panic 文本或堆栈中的子串。
 // panic 处理见 ReportPanic/RecoverAndReport；processStart 保存包初始化时的时间点，
 // 输出时按当前 time.Local 格式化。应用必须在并发使用日志前完成默认时区设置。
 package logit

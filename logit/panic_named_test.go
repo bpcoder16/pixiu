@@ -139,6 +139,35 @@ func TestSetPanicLoggerFixedConfiguration(t *testing.T) {
 	}
 }
 
+func TestPanicLoggerFilterKeys(t *testing.T) {
+	previous := panicLoggerPtr.Load()
+	t.Cleanup(func() { panicLoggerPtr.Store(previous) })
+	w := &fatalSyncWriter{key: NewWriterKey()}
+	SetPanicLogger(w, "credential", "token")
+	ctx := WithContext(t.Context())
+	AddMeta(ctx, Str("credential", "meta-secret"))
+	AddField(ctx, Str("credential", "ctx-secret"), Str("where", "worker"))
+	AddField(ctx, Defer("token", func() Field {
+		t.Fatal("脱敏字段不应求值")
+		return Field{}
+	}))
+
+	if err := ReportPanic(ctx, "reported", Str("credential", "call-secret")); err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer RecoverAndReport(ctx)
+		panic("recovered")
+	}()
+	out := w.buf.String()
+	if strings.Contains(out, "secret") || strings.Count(out, "credential=[***]") != 5 || strings.Count(out, "token=[***]") != 2 {
+		t.Fatalf("两次输出均须脱敏所有同名字段: %q", out)
+	}
+	if w.syncCount != 2 || strings.Count(out, "where=[worker]") != 2 || strings.Count(out, "stack=[\ngoroutine") != 2 {
+		t.Fatalf("脱敏后仍须保留普通字段、多行堆栈及同步写入: sync=%d, out=%q", w.syncCount, out)
+	}
+}
+
 func TestSetPanicLoggerRejectsInvalidWriter(t *testing.T) {
 	var typedNil *fatalSyncWriter
 	for _, w := range []Writer{nil, typedNil, &fatalSyncWriter{}} {

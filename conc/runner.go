@@ -57,7 +57,7 @@ func (s *runState) start(index int) bool {
 
 func (s *runState) finish(index int, result Result) {
 	if s.deadline.IsZero() {
-		// 普通模式等待全部 worker 退出，每个任务只写自己的槽位。
+		// 未设置整体超时时等待全部任务结束，每个任务只写自己的槽位。
 		s.tasks[index].result = result
 		return
 	}
@@ -87,7 +87,7 @@ func (s *runState) snapshot() []Result {
 		}
 		results[index] = task.result
 	}
-	// 超时后尚未返回的任务不会修改快照，也不应让其值留在后台 worker 中。
+	// 超时后尚未返回的任务不会修改快照，也不应让其值留在后台任务中。
 	s.closed = true
 	s.tasks = nil
 	return results
@@ -114,74 +114,73 @@ func runTask(ctx context.Context, job taskJob, cancelOnError context.CancelFunc,
 
 func runTasks(ctx context.Context, items []namedTask, limit int, deadline time.Time, cancelOnError context.CancelFunc) []Result {
 	state := &runState{tasks: make([]taskState, len(items)), deadline: deadline}
-	jobs := make(chan taskJob)
-	workers := len(items)
-	if limit > 0 && limit < workers {
-		workers = limit
-	}
-	var wg sync.WaitGroup
-	var done chan struct{}
-	if deadline.IsZero() {
-		wg.Add(workers)
+	if limit > 0 && limit < len(items) {
+		runLimitedTasks(ctx, items, limit, cancelOnError, state)
 	} else {
-		// 超时返回后 worker 仍可能结束；完成信号不能让它阻塞。
-		done = make(chan struct{}, len(items))
+		runDirectTasks(ctx, items, cancelOnError, state)
 	}
-	for range workers {
+	return state.snapshot()
+}
+
+func runLimitedTasks(ctx context.Context, items []namedTask, limit int, cancelOnError context.CancelFunc, state *runState) {
+	jobs := make(chan taskJob)
+	var wg sync.WaitGroup
+	wg.Add(limit)
+	for range limit {
 		go func() {
-			if deadline.IsZero() {
-				defer wg.Done()
-			}
+			defer wg.Done()
 			for job := range jobs {
 				runTask(ctx, job, cancelOnError, state)
-				if done != nil {
-					done <- struct{}{}
-				}
 			}
 		}()
 	}
-
-	var deadlineCh <-chan time.Time
-	if !deadline.IsZero() {
-		timer := time.NewTimer(time.Until(deadline))
-		defer timer.Stop()
-		deadlineCh = timer.C
-	}
-
-	expired := false
-	dispatched := 0
 	for index, item := range items {
-		if !deadline.IsZero() && !time.Now().Before(deadline) {
-			expired = true
-			break
-		}
-		select {
-		case jobs <- taskJob{index: index, item: item}:
-			dispatched++
-		case <-deadlineCh:
-			expired = true
-		}
-		if expired {
-			break
-		}
+		jobs <- taskJob{index: index, item: item}
 	}
 	close(jobs)
-	if deadline.IsZero() {
-		wg.Wait()
-		return state.snapshot()
+	wg.Wait()
+}
+
+func runDirectTasks(ctx context.Context, items []namedTask, cancelOnError context.CancelFunc, state *runState) {
+	var wg sync.WaitGroup
+	var done chan struct{}
+	if state.deadline.IsZero() {
+		wg.Add(len(items))
+	} else {
+		// 超时后不再接收通知，缓冲区须允许所有在途任务自行退出。
+		done = make(chan struct{}, len(items))
 	}
-	for completed := 0; completed < dispatched && !expired; {
-		if !time.Now().Before(deadline) {
-			break
+	// 同一次调用共享调度参数，每个 goroutine 只需接收自己的任务。
+	run := func(job taskJob) {
+		if done == nil {
+			defer wg.Done()
 		}
+		runTask(ctx, job, cancelOnError, state)
+		if done != nil {
+			done <- struct{}{}
+		}
+	}
+	for index, item := range items {
+		if done != nil && !time.Now().Before(state.deadline) {
+			return
+		}
+		go run(taskJob{index: index, item: item})
+	}
+	if done == nil {
+		wg.Wait()
+		return
+	}
+
+	// 父 context 或失败取消只通知任务，不能提前结束整体等待。
+	timer := time.NewTimer(time.Until(state.deadline))
+	defer timer.Stop()
+	for range items {
 		select {
 		case <-done:
-			completed++
-		case <-deadlineCh:
-			expired = true
+		case <-timer.C:
+			return
 		}
 	}
-	return state.snapshot()
 }
 
 func collectResults(items []namedTask, results []Result) (Report, error) {

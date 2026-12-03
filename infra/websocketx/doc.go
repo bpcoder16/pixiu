@@ -152,6 +152,7 @@
 // 清理须使用回调 ctx 并配合 OnCloseTimeout/Cancel，实际返回前 Done 不关闭；停收期间清理失败计入 DrainError。
 // 所有回调都不能同步 Wait 自身或所属 Endpoint；Observe 应快速、并发安全，不能代替持久化业务审计。
 // 组件日志/观察仅含元信息，回调错误和 panic 值不会原样进入组件日志。
+// OnOpen、OnMessage 和 Revalidate 返回的错误在分类时触发 panic，也按回调 panic 处理。
 // 关闭观察区分正常停机、传输断开、读取超时及协议错误；1006 仅作本地异常断开状态，不发送到网络。
 // 回调自身超时保留 context.DeadlineExceeded，先发生的主动取消保留 context.Canceled。
 // 1000 正常关闭后按时返回 nil 的回调仍算成功；Endpoint.Cancel、关闭故障及实际队列丢弃仍按失败处理。

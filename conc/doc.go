@@ -31,7 +31,9 @@
 //	}
 //
 // RunNamed 默认等待全部任务结束，返回整组耗时、每项任务的结果和带任务名的聚合错误。
-// 设置 WithTimeout 后，到时返回结果快照，不等待仍在执行的任务；快照前已完成的结果会保留。
+// 默认每项任务直接启动一个 goroutine。仅当 WithLimit 的限额小于任务数时，才使用固定数量的 worker。
+// 设置 WithTimeout 后，逐项检查时限并直接启动任务，到期停止派发，不等待仍在执行的任务。
+// 快照前已完成的结果会保留。汇总全部任务的结果仍需时间，返回耗时可能超过设置的时限。
 // 已开始且不响应 context 取消的任务可能在返回后继续运行。
 // 未完成任务以 Result.TimedOut=true、Result.Err=context.DeadlineExceeded 标记，
 // Result.Started 区分是否已经启动；其 Result.Duration 为零。

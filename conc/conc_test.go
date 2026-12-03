@@ -121,6 +121,70 @@ func TestRunNamedSeparatesTotalAndTaskDuration(t *testing.T) {
 	}
 }
 
+func TestRunNamedDirectScheduling(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []Option
+	}{
+		{"默认", nil},
+		{"限额等于任务数", []Option{WithLimit(3)}},
+		{"限额大于任务数", []Option{WithLimit(4)}},
+		{"整体超时", []Option{WithTimeout(5 * time.Second)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started := make(chan struct{}, 3)
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			tasks := make(map[string]Task)
+			for _, name := range []string{"a", "b", "c"} {
+				tasks[name] = func(context.Context) (any, error) {
+					started <- struct{}{}
+					<-release
+					return name, nil
+				}
+			}
+
+			done := make(chan struct{})
+			var report Report
+			var err error
+			go func() {
+				report, err = RunNamed(t.Context(), tasks, tc.opts...)
+				close(done)
+			}()
+			// 全部任务进入屏障后再放行，避免依赖任务顺序或调度速度。
+			timer := time.NewTimer(3 * time.Second)
+			defer timer.Stop()
+			for range tasks {
+				select {
+				case <-started:
+				case <-timer.C:
+					t.Fatal("任务未能全部并发启动")
+				}
+			}
+			select {
+			case <-done:
+				t.Fatal("任务尚未结束就返回了报告")
+			default:
+			}
+			unblock()
+			select {
+			case <-done:
+			case <-timer.C:
+				t.Fatal("任务完成后仍未返回报告")
+			}
+			if err != nil || len(report.Results) != len(tasks) {
+				t.Fatalf("RunNamed = %+v, %v", report, err)
+			}
+			for name := range tasks {
+				if r := report.Results[name]; !r.Started || r.TimedOut || r.Err != nil || r.Value != name {
+					t.Fatalf("任务 %q 结果错误: %+v", name, r)
+				}
+			}
+		})
+	}
+}
+
 func TestRunNamedLimitsActiveTasks(t *testing.T) {
 	started := make(chan string, 3)
 	release := make(chan struct{})
@@ -451,6 +515,28 @@ func TestRunNamedTimeoutKeepsUnstartedNames(t *testing.T) {
 	result := report.Results["pending"]
 	if called.Load() || len(report.Results) != 1 || !result.TimedOut || result.Started || !errors.Is(result.Err, context.DeadlineExceeded) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("未启动任务报告=%+v, 错误=%v, 调用=%v", report, err, called.Load())
+	}
+}
+
+func TestRunTasksExpiredDeadlineSkipsWorkerAllocation(t *testing.T) {
+	// 直接传入已过期的截止时间，避免用机器负载敏感的短时限判断是否预建了全部协程。
+	items := make([]namedTask, 512)
+	deadline := time.Now().Add(-time.Second)
+	var results []Result
+	allocs := testing.AllocsPerRun(3, func() {
+		results = runTasks(context.Background(), items, 0, deadline, nil)
+	})
+	// 允许状态和快照等批量分配，逐项创建协程则至少每项分配一次。
+	if allocs >= float64(len(items)) {
+		t.Fatalf("截止后仍有逐项调度开销，%d 个任务分配 %.0f 次", len(items), allocs)
+	}
+	if len(results) != len(items) {
+		t.Fatalf("结果数量 = %d，期望 %d", len(results), len(items))
+	}
+	for _, result := range results {
+		if result.Started || !result.TimedOut || !errors.Is(result.Err, context.DeadlineExceeded) {
+			t.Fatalf("已过期任务状态错误: %+v", result)
+		}
 	}
 }
 

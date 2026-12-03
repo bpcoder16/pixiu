@@ -40,13 +40,15 @@ func PanicLogger() Logger {
 // SetPanicLogger 从 Writer 构造 panic 专用 Logger(推荐使用独立 panic 文件，
 // 需要轮转时由外部创建文件并通过 NewWriter 适配)。只路由 Fatal，固定文本编码、无 caller，
 // 写入并尽力 Sync 后继续运行；无效 Writer 在此处 panic。
-func SetPanicLogger(w Writer) {
+// filterKeys 按 OptFilterKeys 的规则脱敏，独立于默认和命名 Logger。
+func SetPanicLogger(w Writer, filterKeys ...string) {
 	if isNilInterface(w) {
 		panic("logit: nil panic writer")
 	}
 	l := MustNew(
 		OptDispatch(Target{Levels: []Level{FatalLevel}, Writer: w}),
 		OptEncoder(panicTextEncoder{}),
+		OptFilterKeys(filterKeys...),
 		OptCaller(false),
 		OptNoExit(),
 	)

@@ -127,8 +127,9 @@ func (c *Client) HeadObject(ctx context.Context, key string) (result ObjectInfo,
 	if err != nil {
 		if serviceErr, ok := errors.AsType[*oss.ServiceError](err); ok {
 			status = serviceErr.StatusCode
-			// HEAD 无错误体时 SDK 使用 BadErrorResponse；显式桶错误不能视为对象缺失。
-			if serviceErr.Code == "NoSuchKey" || (status == http.StatusNotFound && serviceErr.Code == "BadErrorResponse") {
+			// HEAD 无错误体时 SDK 使用 BadErrorResponse。缺少 OSS 请求标识的 404 也可能来自网关。
+			if serviceErr.Code == "NoSuchKey" ||
+				(status == http.StatusNotFound && serviceErr.Code == "BadErrorResponse" && serviceErr.RequestID != "") {
 				err = errors.Join(ErrObjectNotFound, err)
 			}
 		}

@@ -188,6 +188,126 @@ func TestCallbackPanicIsolatedAndLogsRedacted(t *testing.T) {
 	}
 }
 
+type callbackProbeError struct {
+	panicAt string
+	checks  int
+}
+
+func (*callbackProbeError) Error() string { return "PRIVATE_CALLBACK" }
+
+func (e *callbackProbeError) Is(target error) bool {
+	if e.panicAt == "Is" {
+		panic("Is")
+	}
+	if target == ErrPanic {
+		e.checks++
+	}
+	return false
+}
+
+func (e *callbackProbeError) Unwrap() error {
+	if e.panicAt == "Unwrap" {
+		panic("Unwrap")
+	}
+	return nil
+}
+
+func TestCallbackErrorClassificationIsolated(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind EventKind
+		code int
+	}{
+		{"OnOpen", EventOpened, websocket.CloseInternalServerErr},
+		{"OnMessage", EventHandled, websocket.CloseInternalServerErr},
+		{"Revalidate", EventRevalidated, websocket.ClosePolicyViolation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			observed := make(chan Event, 1)
+			closed := make(chan Event, 1)
+			cfg := Config{
+				Observe: func(_ context.Context, event Event) {
+					switch event.Kind {
+					case tc.kind:
+						observed <- event
+					case EventClosed:
+						closed <- event
+					}
+				},
+			}
+			switch tc.kind {
+			case EventOpened:
+				cfg.OnOpen = func(context.Context, *Session) error {
+					return &callbackProbeError{panicAt: "Is"}
+				}
+			case EventHandled:
+				cfg.OnMessage = func(context.Context, *Session, Message) error {
+					return &callbackProbeError{panicAt: "Unwrap"}
+				}
+			case EventRevalidated:
+				cfg.RevalidateInterval = 5 * time.Millisecond
+				cfg.Revalidate = func(context.Context, *Session) error {
+					return &callbackProbeError{panicAt: "Is"}
+				}
+			}
+			e, server := newTestEndpoint(t, cfg)
+			c := dialTest(t, server)
+			if tc.kind == EventHandled {
+				if err := c.WriteMessage(websocket.TextMessage, []byte("request")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if event := await(t, observed); event.Err != ErrPanic {
+				t.Fatalf("分类 panic 的观察结果错误: %+v", event)
+			}
+			if event := await(t, closed); event.Code != tc.code || e.Budget().Usage() != (Usage{}) {
+				t.Fatalf("关闭码或预算释放错误: %+v, %+v", event, e.Budget().Usage())
+			}
+		})
+	}
+}
+
+func TestMessageErrorClassifiedOnce(t *testing.T) {
+	probe := &callbackProbeError{}
+	handled := make(chan Event, 1)
+	_, server := newTestEndpoint(t, Config{
+		OnMessage: func(_ context.Context, _ *Session, m Message) error {
+			switch string(m.Data) {
+			case "fail":
+				return probe
+			case "panic":
+				return &callbackProbeError{panicAt: "Unwrap"}
+			}
+			return nil
+		},
+		Observe: func(_ context.Context, event Event) {
+			if event.Kind == EventHandled {
+				handled <- event
+			}
+		},
+	})
+	c := dialTest(t, server)
+	if err := c.WriteMessage(websocket.TextMessage, []byte("fail")); err != nil {
+		t.Fatal(err)
+	}
+	if event := await(t, handled); event.Err != ErrCallback || probe.checks != 1 {
+		t.Fatalf("业务错误分类错误: %+v, checks=%d", event, probe.checks)
+	}
+	other := dialTest(t, server)
+	if err := other.WriteMessage(websocket.TextMessage, []byte("panic")); err != nil {
+		t.Fatal(err)
+	}
+	if event := await(t, handled); event.Err != ErrPanic {
+		t.Fatalf("另一连接的分类 panic 未被捕获: %+v", event)
+	}
+	if err := c.WriteMessage(websocket.TextMessage, []byte("next")); err != nil {
+		t.Fatal(err)
+	}
+	if event := await(t, handled); event.Err != nil {
+		t.Fatalf("普通错误后应继续处理消息: %+v", event)
+	}
+}
+
 func TestWrappedCallbackErrorsAreRedacted(t *testing.T) {
 	for _, cause := range []error{context.Canceled, context.DeadlineExceeded, ErrPanic} {
 		t.Run(cause.Error(), func(t *testing.T) {

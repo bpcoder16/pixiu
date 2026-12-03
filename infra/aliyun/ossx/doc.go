@@ -11,6 +11,7 @@
 // Key 由 SDK 校验；PutFile 的路径由 os.Open 校验，错误链保留 SDK 参数错误和文件错误。
 // PutObject 的 Body 非 nil 及签名有效期 1 秒至 7 天仍由本包检查。
 // HeadObject 返回大小、MIME 和 ETag，对象缺失用 errors.Is(err, ErrObjectNotFound) 识别；桶错误原样保留。
+// 仅映射 NoSuchKey 或带 OSS RequestID 的 404 BadErrorResponse，来源不明的裸 404 保留 SDK 错误。
 // DeleteObject 按 Key 删除单个对象，对象已不存在时也返回成功。开启版本控制时，OSS 创建删除标记。
 // PresignGetObject 本地签发 GET URL，有效期还受所用临时凭据的剩余期限限制。
 // STS 临时凭据由独立的 stsx.AssumeRole 签发。上传策略、文件校验、Key 生成、记录保存和响应格式由上层负责。
