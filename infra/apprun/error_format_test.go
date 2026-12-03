@@ -1,6 +1,7 @@
 package apprun
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,7 +9,51 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/bpcoder16/pixiu/logit"
 )
+
+type panickingCallbackError struct{ message string }
+
+func (e *panickingCallbackError) Error() string { panic(e.message) }
+
+func TestShutdownLogHandlesPanickingError(t *testing.T) {
+	var output bytes.Buffer
+	logger, err := logit.New(logit.OptWriter(logit.NewWriter(&output)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := logit.Default()
+	logit.SetDefault(logger)
+	t.Cleanup(func() { logit.SetDefault(previous) })
+
+	var manager Manager
+	waitErr := &panickingCallbackError{message: "等待错误无法格式化"}
+	stopErr := errors.New("停收失败")
+	canceled := false
+	register(t, &manager, Service{
+		Name:   "worker",
+		Run:    func() error { return nil },
+		Stop:   func() error { return stopErr },
+		Wait:   func(context.Context) error { return waitErr },
+		Cancel: func() { canceled = true },
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = manager.Run(ctx)
+	var original *panickingCallbackError
+	if !errors.As(err, &original) || original != waitErr || !errors.Is(err, stopErr) {
+		t.Fatal("停机结果未保留原始等待和停收错误")
+	}
+	if !canceled || errors.Is(err, ErrShutdownTimeout) {
+		t.Fatalf("停机收尾异常: canceled=%t, err=%v", canceled, err)
+	}
+	for _, want := range []string{"AppServiceStopped", stopErr.Error(), "panic in Error()"} {
+		if !strings.Contains(output.String(), want) {
+			t.Errorf("停机日志缺少 %q: %s", want, &output)
+		}
+	}
+}
 
 func TestErrorFormattingDoesNotBlockShutdown(t *testing.T) {
 	for _, operation := range []string{"stop", "wait", "run"} {

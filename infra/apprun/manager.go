@@ -211,7 +211,11 @@ func (m *Manager) run(ctx context.Context, onStop func()) error {
 			if drainCtx.Err() != nil {
 				return
 			}
-			logit.Info(ctx, "AppServiceStopped", logit.Str("service", state.service.Name), logit.Dur("duration", time.Since(started)), logit.Err(errors.Join(stopErr, waitErr, state.err)))
+			logit.Info(ctx, "AppServiceStopped",
+				logit.Str("service", state.service.Name),
+				logit.Dur("duration", time.Since(started)),
+				shutdownErrorField(stopErr, waitErr, state.err),
+			)
 			// 只发布期限内完成的结果，避免日志超时后的迟到结果掩盖真正的超时。
 			if !time.Now().Before(deadline) {
 				return
@@ -296,6 +300,30 @@ func (m *Manager) run(ctx context.Context, onStop func()) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// 逐项生成日志文本，一个错误的 Error 方法 panic 时仍能记录其余错误。
+// 返回给调用方的错误链由 run 单独汇总，保留各阶段的原始错误。
+func shutdownErrorField(errs ...error) logit.Field {
+	var messages []string
+	for _, err := range errs {
+		if err != nil {
+			messages = append(messages, shutdownErrorText(err))
+		}
+	}
+	if len(messages) == 0 {
+		return logit.Err(nil)
+	}
+	return logit.Str("err", strings.Join(messages, "\n"))
+}
+
+func shutdownErrorText(err error) (message string) {
+	defer func() {
+		if recover() != nil {
+			message = "<panic in Error()>"
+		}
+	}()
+	return err.Error()
 }
 
 func call(name, operation string, fn func() error) (err error) {
