@@ -34,9 +34,18 @@ func (l restyStderrLogger) write(level, format string, args ...any) {
 }
 
 func (c *Client) onBeforeRequest(_ *resty.Client, req *resty.Request) error {
-	c.markStart(req)
+	// 首次发送覆盖父请求的计时和路由，重试沿用，curl 预处理不计入。
+	if req.Attempt != 1 {
+		return nil
+	}
+	ctx := context.WithValue(req.Context(), startKey{}, time.Now())
+	if c.cluster != nil && ctx.Value(routeKey{}) != nil {
+		// 业务前置回调可能在选址前失败，此时不能记录父请求的节点。
+		ctx = context.WithValue(ctx, routeKey{}, nil)
+	}
+	req.SetContext(ctx)
 	// 只在首次发送时补充，跳过 curl 预处理并让重试沿用请求头；不修改共享客户端。
-	if c.propagateLogID && req.Attempt == 1 && !hasTraceHeader(req.Header) && !hasTraceHeader(c.resty.Header) {
+	if c.propagateLogID && !hasTraceHeader(req.Header) && !hasTraceHeader(c.resty.Header) {
 		if id, ok := logit.LogIDFromContext(req.Context()); ok {
 			req.SetHeader(TraceHeader, id)
 		}
@@ -53,30 +62,7 @@ func hasTraceHeader(header http.Header) bool {
 	return false
 }
 
-func (c *Client) onSuccess(_ *resty.Client, resp *resty.Response) {
-	c.logSuccess(resp)
-}
-
-func (c *Client) onError(req *resty.Request, err error) {
-	c.logError(req, err)
-}
-
-func (c *Client) onInvalid(req *resty.Request, err error) {
-	c.logError(req, err)
-}
-
-func (c *Client) onPanic(req *resty.Request, err error) {
-	c.logError(req, err)
-}
-
-// 每个 Request 只执行一次：首次尝试覆盖继承的起点，重试沿用，curl 预处理不计时。
-func (*Client) markStart(req *resty.Request) {
-	if req.Attempt == 1 {
-		req.SetContext(context.WithValue(req.Context(), startKey{}, time.Now()))
-	}
-}
-
-func (c *Client) logSuccess(resp *resty.Response) {
+func (c *Client) logSuccess(_ *resty.Client, resp *resty.Response) {
 	duration := c.recordDuration(resp.Request)
 	if !c.logRequests {
 		return
@@ -135,6 +121,15 @@ func (c *Client) log(req *resty.Request, level logit.Level, resp *resty.Response
 		"url":     requestURL(req, c.logDetails),
 		"status":  status,
 		"err":     resultError(err, c.logDetails),
+	}
+	if c.cluster != nil && req.Attempt > 0 {
+		if state, ok := ctx.Value(routeKey{}).(*requestRoute); ok && len(state.attempted) > 0 {
+			nodes := make([]string, 0, len(state.attempted))
+			for _, node := range state.attempted {
+				nodes = append(nodes, node.base.Host)
+			}
+			details["attempted_nodes"] = nodes
+		}
 	}
 	if c.logDetails {
 		appendHTTPDetails(details, req, resp)

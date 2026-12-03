@@ -16,6 +16,59 @@ import (
 	"github.com/go-resty/resty/v2"
 )
 
+func TestClusterLogIgnoresInheritedRoute(t *testing.T) {
+	buf := captureLogs(t)
+	client := httpcall.New("orders", httpcall.OptCluster(httpcall.ClusterConfig{
+		BaseURLs: []string{"https://orders.test"},
+	}), httpcall.OptResty(func(r *resty.Client) {
+		r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return response(req, http.StatusOK), nil
+		}))
+	}))
+	defer client.Close()
+	parent := client.Request(t.Context())
+	if _, err := parent.Get("/parent"); err != nil {
+		t.Fatal(err)
+	}
+	// 分别覆盖路由校验失败和 Resty 在前置回调之前拒绝请求。
+	if _, err := client.Request(parent.Context()).Get("https://other.test/child"); err == nil {
+		t.Fatal("集群不应接受绝对路径")
+	}
+	if _, err := client.Request(parent.Context()).SetFileReader("file", "x", http.NoBody).Get("/child"); err == nil {
+		t.Fatal("不应接受 multipart GET")
+	}
+	logs := records(t, buf)
+	if len(logs) != 3 {
+		t.Fatalf("期望每次请求各记录一条日志: %v", logs)
+	}
+	for _, record := range logs[1:] {
+		if nodes, _ := downstreamDetails(t, record)["attempted_nodes"].([]any); len(nodes) != 0 {
+			t.Fatalf("未选址的请求继承了父请求节点: %v", nodes)
+		}
+	}
+}
+
+func TestClusterRouteAfterContextReplacement(t *testing.T) {
+	client := httpcall.New("orders", httpcall.OptCluster(httpcall.ClusterConfig{
+		BaseURLs: []string{"https://orders.test"},
+	}), httpcall.OptResty(func(r *resty.Client) {
+		r.OnBeforeRequest(func(_ *resty.Client, req *resty.Request) error {
+			req.SetContext(t.Context())
+			return nil
+		})
+		r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Host != "orders.test" {
+				t.Fatalf("选址错误: %v", req.URL)
+			}
+			return response(req, http.StatusOK), nil
+		}))
+	}))
+	defer client.Close()
+	if _, err := client.Request(t.Context()).Get("/items"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRequestContextDoesNotRetainCompletedRequest(t *testing.T) {
 	client := httpcall.New("inventory",
 		httpcall.OptLogRequests(false),

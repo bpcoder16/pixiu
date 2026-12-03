@@ -2,6 +2,7 @@ package httpcall
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/go-resty/resty/v2"
@@ -18,6 +19,8 @@ type Client struct {
 	logRequests    bool
 	logDetails     bool
 	propagateLogID bool
+	cluster        *cluster
+	closeOnce      sync.Once
 }
 
 // Option 配置下游客户端，创建后不应在运行期并发修改配置。
@@ -49,7 +52,7 @@ func OptPropagateLogID(enabled bool) Option {
 	return func(c *Client) { c.propagateLogID = enabled }
 }
 
-// New 创建下游客户端。默认每次 HTTP 尝试最长 60 秒，不自动重试。
+// New 创建下游客户端。默认每次 HTTP 尝试最长 60 秒，普通模式默认不重试。
 func New(name string, opts ...Option) *Client {
 	c := &Client{
 		name:           name,
@@ -59,16 +62,33 @@ func New(name string, opts ...Option) *Client {
 	}
 	// 先启动计时，覆盖 OptResty 注册的前置回调及其错误或 panic 路径。
 	c.resty.OnBeforeRequest(c.onBeforeRequest)
+	// 先于业务响应回调标记读取完成，避免将回调错误误判为传输故障。
+	c.resty.OnAfterResponse(c.onResponseRead)
 	for _, opt := range opts {
 		if opt != nil {
 			opt(c)
 		}
 	}
-	c.resty.OnSuccess(c.onSuccess)
-	c.resty.OnError(c.onError)
-	c.resty.OnInvalid(c.onInvalid)
-	c.resty.OnPanic(c.onPanic)
+	if c.cluster != nil {
+		c.cluster.start(c.resty)
+	}
+	c.resty.OnSuccess(c.logSuccess)
+	c.resty.OnError(c.logError)
+	c.resty.OnInvalid(c.logError)
+	c.resty.OnPanic(c.logError)
 	return c
+}
+
+// Close 在业务请求排空后停止健康探测并释放空闲连接，可以重复调用。
+func (c *Client) Close() error {
+	c.closeOnce.Do(func() {
+		if c.cluster != nil && c.cluster.cancel != nil {
+			c.cluster.cancel()
+			c.cluster.monitor.Wait()
+		}
+		c.resty.GetClient().CloseIdleConnections()
+	})
+	return nil
 }
 
 // Resty 返回底层客户端；自定义事件回调应通过 OptResty 在 New 内注册。

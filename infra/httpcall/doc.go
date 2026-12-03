@@ -1,7 +1,9 @@
 // Package httpcall 提供可复用的 HTTP 下游客户端，统一记录调用日志与耗时。
 // 它位于基础功能层，依赖 logit 和 Resty v2。
 //
-// 应用启动时通过 option 完成 Resty 配置，后续请求复用该实例和连接池；
+// # 独立客户端与普通重试
+//
+// 应用启动时通过 option 完成 Resty 配置，后续请求复用该实例和连接池。
 // 以下初始化示例需导入 net/http、time、github.com/go-resty/resty/v2 和
 // github.com/bpcoder16/pixiu/infra/httpcall：
 //
@@ -55,11 +57,127 @@
 //	    return nil
 //	}
 //
+// # 通过 Named 调用多节点集群
+//
+// 启动时用 NewNamed 为每个下游登记一个客户端。业务每次调用 Named("orders")
+// 都借用同一个客户端，共享连接池、轮询位置和节点健康状态。每次发送都用
+// Request(ctx) 创建新请求，业务函数无需关闭客户端。
+//
+// 以下完整示例假设三个等价的订单服务节点都提供 GET /orders/{id} 和 GET /health。
+// 将 BaseURLs 换成实际地址。查询成功时，服务返回 application/json 格式的订单。
+//
+//	package main
+//
+//	import (
+//		"context"
+//		"errors"
+//		"fmt"
+//		"log"
+//		"time"
+//
+//		"github.com/bpcoder16/pixiu/infra/httpcall"
+//		"github.com/bpcoder16/pixiu/lifecycle"
+//		"github.com/go-resty/resty/v2"
+//	)
+//
+//	func main() {
+//		if err := run(); err != nil {
+//			log.Fatal(err)
+//		}
+//	}
+//
+//	func run() (err error) {
+//		var stack lifecycle.Stack
+//		if err := stack.Register(httpcall.CloseAll); err != nil {
+//			return err
+//		}
+//		defer func() {
+//			err = errors.Join(err, stack.Close())
+//		}()
+//
+//		_, err = httpcall.NewNamed("orders",
+//			httpcall.OptCluster(httpcall.ClusterConfig{
+//				BaseURLs: []string{
+//					"http://127.0.0.1:8081",
+//					"http://127.0.0.1:8082",
+//					"http://127.0.0.1:8083",
+//				},
+//				MaxAttempts:   2,
+//				CheckInterval: time.Minute,
+//				CheckTimeout:  3 * time.Second,
+//				HealthPath:    "/health",
+//			}),
+//			httpcall.OptResty(func(r *resty.Client) {
+//				r.SetTimeout(time.Second) // 单次尝试的超时
+//			}),
+//		)
+//		if err != nil {
+//			return err
+//		}
+//
+//		order, err := getOrder(context.Background(), "123")
+//		if err != nil {
+//			return err
+//		}
+//		fmt.Println(order.ID, order.Status)
+//		return nil
+//	}
+//
+//	type Order struct {
+//		ID     string `json:"id"`
+//		Status string `json:"status"`
+//	}
+//
+//	func getOrder(ctx context.Context, id string) (Order, error) {
+//		// 总超时包含所有尝试和重试等待。服务端调用时传入当前请求的 context。
+//		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+//		defer cancel()
+//
+//		var order Order
+//		resp, err := httpcall.Named("orders").
+//			Request(ctx).
+//			SetPathParam("id", id).
+//			SetResult(&order).
+//			Get("/orders/{id}")
+//		if err != nil {
+//			return Order{}, err
+//		}
+//		if !resp.IsSuccess() {
+//			return Order{}, fmt.Errorf("orders: HTTP %d", resp.StatusCode())
+//		}
+//		return order, nil
+//	}
+//
+// 假设三个节点初始都可用且没有并发请求。第一次查询若依次收到 8081 的 503 和
+// 8082 的 504，本次调用返回最后一次响应，getOrder 返回 HTTP 504 错误。
+// 两个节点均被摘除，下一次查询从 8083 开始。探测成功的节点重新参与轮询。
+//
+// # 客户端所有权与关闭
+//
+// 启动时串行调用 NewNamed 或 NewDefault，名称不能为空或全为空白。
+// 只有 NewDefault 设置默认实例，Default() 与 Named(name) 借用同一实例。
+// 未登记或 CloseAll 开始后查询会 panic。构造失败可重试，关闭后不能重新登记。
+// 宿主只需登记一次 CloseAll。常驻服务应先停收并排空业务请求，再关闭资源栈。
+// New 创建的独立客户端不受 CloseAll 管理，由创建者调用 Close。
+//
+// # 多节点轮询与故障恢复
+//
+// 集群请求使用相对路径。连接故障、传输超时、响应体读取意外中断和 HTTP 502、503、504 会摘除节点。
+// 单节点不启动后台探测。多节点集群默认每 60 秒探测已摘除节点，默认 TCP，设置 HealthPath 时只接受 HTTP GET 2xx。
+// 最后一个节点被摘除时立即清空黑名单，每次请求仍会跳过已尝试的节点。
+// 所有 HTTP 方法都遵循 MaxAttempts，默认最多尝试 2 个节点，实际不超过节点总数。
+// 无法保证业务幂等时将 MaxAttempts 设为 1，故障节点仍会被摘除。
+// 空请求体允许切换节点。流式请求体和 multipart 只发送一次。
+// 集群接管 Resty 重试次数和条件，禁用重定向。请勿在单次请求上追加重试条件。
+// 多次尝试的总耗时由请求 context 限制。
+//
+// # 请求与日志
+//
 // Request(ctx) 返回 Resty 请求，也可直接调用 Get、Put、Patch、Delete 等方法。
 // 仅复用 Client；每次调用必须创建新 Request，每个 Request 只执行一次，
 // 不得重复或并发执行，也不应改写 Attempt；同次执行内的自动重试由 Resty 管理。
 // HTTP 4xx/5xx 遵循 Resty 语义，不自动返回 Go error，业务应检查响应状态。
-// 不配置 SetRetryCount 时默认不自动重试。OptResty 中可用 SetRetryCount、SetRetryWaitTime、
+// 普通模式默认不自动重试。OptResty 中可用 SetRetryCount、SetRetryWaitTime、
 // SetRetryMaxWaitTime 和 AddRetryCondition 配置重试次数、退避和条件。
 // OptResty 中的 SetTimeout(0) 可关闭客户端级上限，此时应通过请求 context 设置截止时间。
 // 超时参数遵循 Resty 自身语义。OptResty 可在 New 时配置认证、重试和传输器等底层参数；
@@ -72,20 +190,21 @@
 // 请求或客户端显式设置的同名 Header 优先，含空值，键名忽略大小写；
 // 不生成 ID 或改写调用方的日志作用域，重试沿用请求 Header。
 // 请求 context 可设置更短的截止时间，但不能放宽单次尝试的上限。
-// 开启 Resty 重试后,整次调用可能超过单次尝试上限;需要总截止时间时为请求 context 设置超时。
+// 开启重试后，整次调用可能超过单次尝试上限。需要总截止时间时为请求 context 设置超时。
 // 每次调用通过 logit 记录统一的 downstream_type、downstream_duration_ms、
 // downstream_id 和 downstream_details；details 固定包含 method、attempt、url、status、err，
 // 缺值时字符串为 ""、数字为 0；attempt 为实际尝试次数。
 // 默认摘要 URL 仅含协议、主机和路径；无法解析或为不透明 URI 时留空。err 仅给出错误类别。
 // 显式开启详情时保留完整初始 URL 和错误原文。
-// URL 优先取已构造的 RawRequest.URL，否则取 req.URL；不兼容同次调用的重试 URL 变更。
+// URL 优先取已构造的 RawRequest.URL，否则取 req.URL。集群结果记录最后一次尝试的地址，
+// attempted_nodes 按顺序记录节点，节点状态变更单独记录日志。
 // OptLogRequests 默认开启；设为 false 时不输出上述 HttpCall 结果日志，
 // OptLogDetails 此时也不输出详细内容，Resty 自身的 stderr 诊断仍会保留。
 // ctx 已调用 logit.WithStart 时，每次 Execute 以 HttpCall_<name> 为前缀自动编号记录下游耗时，
 // 即使关闭结果日志也不受影响，供业务调用 logit.InfoDuration 汇总；未调用 WithStart 时跳过。
 // 首次尝试写入独立起点，包含业务前置回调和重试等待，继承 context 的新请求独立计时。
 // 创建请求和预生成 curl 不启动计时；执行前被拒绝的无效请求或 SRV 解析错误记零耗时。
-// context 仅保存时间值，不引用 Request，也不维护完成后重置的状态。
+// 计时信息不引用 Request，集群模式另在请求 context 中记录本次节点选择。
 // OptLogDetails 默认关闭；开启后还会记录双方 Header、可读取的 Body、最终 URL、
 // 响应状态文本、HTTP 协议和 Content-Length。不会读取业务接管的响应流；缺值用
 // 空对象、空字符串或 0，未知的 Content-Length 保留 -1。详细内容不脱敏或截断，
