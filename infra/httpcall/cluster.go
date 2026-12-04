@@ -35,13 +35,17 @@ type ClusterConfig struct {
 }
 
 // OptCluster 启用请求级轮询。集群接管 Resty 重试和重定向，使用相对路径发送请求。
-// 配置无效或重复配置会在 New 时 panic。应用退出时需调用 Client.Close。
+// 配置无效或重复时返回错误。应用退出时需调用 Client.Close。
 func OptCluster(cfg ClusterConfig) Option {
 	return func(c *Client) {
-		if c.cluster != nil {
-			panic("httpcall: duplicate cluster")
+		if c.configErr != nil {
+			return
 		}
-		c.cluster = newCluster(c.name, cfg)
+		if c.cluster != nil {
+			c.configErr = errors.New("httpcall: duplicate cluster")
+			return
+		}
+		c.cluster, c.configErr = newCluster(c.name, cfg)
 	}
 }
 
@@ -66,9 +70,9 @@ type cluster struct {
 	excludedCount int
 }
 
-func newCluster(name string, cfg ClusterConfig) *cluster {
+func newCluster(name string, cfg ClusterConfig) (*cluster, error) {
 	if len(cfg.BaseURLs) == 0 || cfg.CheckInterval < 0 || cfg.CheckTimeout < 0 {
-		panic("httpcall: invalid cluster configuration")
+		return nil, errors.New("httpcall: invalid cluster configuration")
 	}
 	if len(cfg.BaseURLs) == 1 {
 		cfg.DisableRetry = true
@@ -82,7 +86,7 @@ func newCluster(name string, cfg ClusterConfig) *cluster {
 	if path := cfg.HealthPath; path != "" {
 		if _, err := url.ParseRequestURI(path); err != nil || !strings.HasPrefix(path, "/") ||
 			strings.HasPrefix(path, "//") || strings.Contains(path, "#") {
-			panic("httpcall: invalid cluster health path")
+			return nil, errors.New("httpcall: invalid cluster health path")
 		}
 	}
 	c := &cluster{
@@ -91,22 +95,25 @@ func newCluster(name string, cfg ClusterConfig) *cluster {
 	}
 	seen := make(map[string]bool, len(cfg.BaseURLs))
 	for _, address := range cfg.BaseURLs {
-		node := parseClusterNode(address)
+		base, port, err := parseBaseURL(address)
+		if err != nil {
+			return nil, err
+		}
+		node := newClusterNode(base, port)
 		if seen[node.address] {
-			panic("httpcall: duplicate cluster node")
+			return nil, errors.New("httpcall: duplicate cluster node")
 		}
 		seen[node.address] = true
 		c.nodes = append(c.nodes, node)
 	}
-	return c
+	return c, nil
 }
 
-// 地址规范化用于去重和 TCP 探测，业务请求保留原始主机和路径前缀。
-func parseClusterNode(address string) *clusterNode {
+func parseBaseURL(address string) (*url.URL, string, error) {
 	base, err := url.Parse(address)
 	if err != nil || (base.Scheme != "http" && base.Scheme != "https") ||
 		base.Hostname() == "" || base.User != nil || strings.ContainsAny(address, "?#") || strings.HasSuffix(base.Host, ":") {
-		panic("httpcall: invalid cluster base URL")
+		return nil, "", errors.New("httpcall: invalid baseURL")
 	}
 	port := base.Port()
 	if port == "" {
@@ -117,15 +124,20 @@ func parseClusterNode(address string) *clusterNode {
 	}
 	number, err := strconv.ParseUint(port, 10, 16)
 	if err != nil || number == 0 {
-		panic("httpcall: invalid cluster port")
+		return nil, "", errors.New("httpcall: invalid baseURL port")
 	}
+	return base, strconv.FormatUint(number, 10), nil
+}
+
+// 地址规范化用于去重和 TCP 探测，业务请求保留原始主机和路径前缀。
+func newClusterNode(base *url.URL, port string) *clusterNode {
 	host := strings.ToLower(base.Hostname())
 	if ip := net.ParseIP(host); ip != nil {
 		host = ip.String()
 	}
 	return &clusterNode{
 		base:    base,
-		address: net.JoinHostPort(host, strconv.FormatUint(number, 10)),
+		address: net.JoinHostPort(host, port),
 		prefix:  strings.TrimRight(base.String(), "/") + "/",
 	}
 }

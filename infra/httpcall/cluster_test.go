@@ -59,7 +59,7 @@ func (h *clusterHits) take() string {
 func newClusterClient(t *testing.T, cfg httpcall.ClusterConfig) *httpcall.Client {
 	t.Helper()
 	cfg.CheckInterval = time.Hour
-	client := httpcall.New("orders", httpcall.OptLogRequests(false), httpcall.OptCluster(cfg))
+	client := newTestClient(t, "orders", httpcall.OptLogRequests(false), httpcall.OptCluster(cfg))
 	t.Cleanup(func() {
 		if err := client.Close(); err != nil {
 			t.Error(err)
@@ -109,7 +109,7 @@ func TestClusterRequestRouting(t *testing.T) {
 
 func TestClusterSecondTransportFailureStops(t *testing.T) {
 	var hosts []string
-	client := httpcall.New("orders", httpcall.OptCluster(httpcall.ClusterConfig{
+	client := newTestClient(t, "orders", httpcall.OptCluster(httpcall.ClusterConfig{
 		BaseURLs: []string{"https://a.test", "https://b.test", "https://c.test"},
 	}), httpcall.OptResty(func(r *resty.Client) {
 		r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -140,7 +140,7 @@ func TestClusterSecondTransportFailureStops(t *testing.T) {
 
 func TestClusterSwitchKeepsSelectedNode(t *testing.T) {
 	var client *httpcall.Client
-	client = httpcall.New("switch", httpcall.OptCluster(httpcall.ClusterConfig{
+	client = newTestClient(t, "switch", httpcall.OptCluster(httpcall.ClusterConfig{
 		BaseURLs: []string{"https://a.test", "https://b.test"},
 	}), httpcall.OptResty(func(r *resty.Client) {
 		r.OnBeforeRequest(func(_ *resty.Client, req *resty.Request) error {
@@ -199,7 +199,7 @@ func TestClusterConnectionFailure(t *testing.T) {
 
 func TestClusterDNSNotFound(t *testing.T) {
 	var hosts []string
-	client := httpcall.New("dns", httpcall.OptCluster(httpcall.ClusterConfig{
+	client := newTestClient(t, "dns", httpcall.OptCluster(httpcall.ClusterConfig{
 		BaseURLs: []string{"https://one.test", "https://two.test"},
 	}), httpcall.OptResty(func(r *resty.Client) {
 		r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -249,7 +249,7 @@ func TestClusterPoolWaitTimeout(t *testing.T) {
 		_, _ = io.WriteString(w, "B")
 	}))
 	defer second.Close()
-	client := httpcall.New("pool", httpcall.OptCluster(httpcall.ClusterConfig{
+	client := newTestClient(t, "pool", httpcall.OptCluster(httpcall.ClusterConfig{
 		BaseURLs: []string{first.URL, second.URL},
 	}), httpcall.OptResty(func(r *resty.Client) {
 		r.GetClient().Transport.(*http.Transport).MaxConnsPerHost = 1
@@ -284,7 +284,7 @@ func TestClusterPoolWaitTimeout(t *testing.T) {
 
 func TestClusterSingleAttemptStillExcludesFailedNode(t *testing.T) {
 	var hosts []string
-	client := httpcall.New("orders", httpcall.OptCluster(httpcall.ClusterConfig{
+	client := newTestClient(t, "orders", httpcall.OptCluster(httpcall.ClusterConfig{
 		BaseURLs: []string{"https://one.test", "https://two.test"},
 	}), httpcall.OptResty(func(r *resty.Client) {
 		r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -331,7 +331,7 @@ func TestClusterDisableRetryKeepsRoundRobin(t *testing.T) {
 }
 
 func TestOrdinaryRequestDoesNotRetry(t *testing.T) {
-	client := httpcall.New("ordinary", httpcall.OptResty(func(r *resty.Client) {
+	client := newTestClient(t, "ordinary", httpcall.OptResty(func(r *resty.Client) {
 		r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			if req.URL.Path == "/disconnect" {
 				return nil, io.EOF
@@ -372,13 +372,10 @@ func TestRejectRestyRetryConfig(t *testing.T) {
 						BaseURLs: []string{"https://one.test", "https://two.test"},
 					}))
 				}
-				defer func() {
-					if got := recover(); !strings.Contains(fmt.Sprint(got), "Resty retry") {
-						t.Fatalf("必须明确拒绝 Resty 重试配置: %v", got)
-					}
-				}()
-				client := httpcall.New("reject", opts...)
-				defer client.Close()
+				client, err := httpcall.New("reject", opts...)
+				if client != nil || err == nil || !strings.Contains(err.Error(), "Resty retry") {
+					t.Fatalf("必须明确拒绝 Resty 重试配置: client=%v err=%v", client, err)
+				}
 			})
 		}
 	}
@@ -397,7 +394,7 @@ func TestRejectLateRestyRetryConfig(t *testing.T) {
 			"追加条件": func(r *resty.Client) { r.AddRetryAfterErrorCondition() },
 		} {
 			t.Run(mode+"/"+name, func(t *testing.T) {
-				client := httpcall.New("late", opt)
+				client := newTestClient(t, "late", opt)
 				defer client.Close()
 				configure(client.Resty())
 				defer func() {
@@ -413,7 +410,7 @@ func TestRejectLateRestyRetryConfig(t *testing.T) {
 
 func TestClusterSwitchesImmediately(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		client := httpcall.New("wait", httpcall.OptCluster(httpcall.ClusterConfig{
+		client := newTestClient(t, "wait", httpcall.OptCluster(httpcall.ClusterConfig{
 			BaseURLs: []string{"https://one.test", "https://two.test"},
 		}))
 		defer client.Close()
@@ -486,7 +483,7 @@ func TestClusterAttemptLogAndRetryBudget(t *testing.T) {
 	ctx := logit.WithStart(logit.WithContext(t.Context()))
 	logit.AddMeta(ctx, logit.Str(logit.LogId, "request-id"))
 	var hosts []string
-	client := httpcall.New("orders",
+	client := newTestClient(t, "orders",
 		httpcall.OptPropagateLogID(true),
 		httpcall.OptCluster(httpcall.ClusterConfig{
 			BaseURLs: []string{"https://one.test/api", "https://two.test/v2", "https://three.test"},
@@ -549,7 +546,7 @@ func TestClusterEmptyPostCanRetry(t *testing.T) {
 	for name, body := range map[string]any{"空请求体": nil, "显式空请求体": http.NoBody} {
 		t.Run(name, func(t *testing.T) {
 			var hosts []string
-			client := httpcall.New("empty", httpcall.OptCluster(httpcall.ClusterConfig{
+			client := newTestClient(t, "empty", httpcall.OptCluster(httpcall.ClusterConfig{
 				BaseURLs: []string{"https://one.test", "https://two.test"},
 			}), httpcall.OptResty(func(r *resty.Client) {
 				r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -585,7 +582,7 @@ func TestClusterMultipartIsNotReplayed(t *testing.T) {
 func TestClusterResponseErrorDoesNotExcludeHealthyNode(t *testing.T) {
 	var hosts []string
 	var callbackErr error
-	client := httpcall.New("decode", httpcall.OptCluster(httpcall.ClusterConfig{
+	client := newTestClient(t, "decode", httpcall.OptCluster(httpcall.ClusterConfig{
 		BaseURLs: []string{"https://one.test", "https://two.test"},
 	}), httpcall.OptResty(func(r *resty.Client) {
 		r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -612,7 +609,7 @@ func TestClusterTruncatedResponseCanRetry(t *testing.T) {
 	for name, partial := range map[string]string{"未读到数据": "", "读取部分数据": "partial"} {
 		t.Run(name, func(t *testing.T) {
 			var hosts []string
-			client := httpcall.New("truncated", httpcall.OptCluster(httpcall.ClusterConfig{
+			client := newTestClient(t, "truncated", httpcall.OptCluster(httpcall.ClusterConfig{
 				BaseURLs: []string{"https://one.test", "https://two.test"},
 			}), httpcall.OptResty(func(r *resty.Client) {
 				r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -660,7 +657,7 @@ func TestClusterRetryClosesBodyOnce(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			first := &countedBody{Reader: strings.NewReader("busy")}
 			last := &countedBody{Reader: strings.NewReader("ok")}
-			client := httpcall.New("orders", httpcall.OptCluster(httpcall.ClusterConfig{
+			client := newTestClient(t, "orders", httpcall.OptCluster(httpcall.ClusterConfig{
 				BaseURLs: []string{"https://one.test", "https://two.test"},
 			}), httpcall.OptResty(func(r *resty.Client) {
 				r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -695,7 +692,7 @@ func TestClusterRetryClosesBodyOnce(t *testing.T) {
 func TestClusterGatewayCallbackError(t *testing.T) {
 	var hits clusterHits
 	want := errors.New("业务拒绝响应")
-	client := httpcall.New("orders", httpcall.OptCluster(httpcall.ClusterConfig{
+	client := newTestClient(t, "orders", httpcall.OptCluster(httpcall.ClusterConfig{
 		BaseURLs: []string{hits.node(t, "A", 503), hits.node(t, "B", 200)},
 	}), httpcall.OptResty(func(r *resty.Client) {
 		r.OnAfterResponse(func(_ *resty.Client, resp *resty.Response) error {
@@ -721,7 +718,7 @@ func TestClusterGatewayCallbackError(t *testing.T) {
 
 func TestClusterEmptyJSONResponseKeepsNode(t *testing.T) {
 	var hosts []string
-	client := httpcall.New("decode", httpcall.OptCluster(httpcall.ClusterConfig{
+	client := newTestClient(t, "decode", httpcall.OptCluster(httpcall.ClusterConfig{
 		BaseURLs: []string{"https://one.test", "https://two.test"},
 	}), httpcall.OptResty(func(r *resty.Client) {
 		r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -746,7 +743,7 @@ func TestClusterEmptyJSONResponseKeepsNode(t *testing.T) {
 
 func TestClusterRetryPreparationURL(t *testing.T) {
 	buf := captureLogs(t)
-	client := httpcall.New("orders", httpcall.OptCluster(httpcall.ClusterConfig{
+	client := newTestClient(t, "orders", httpcall.OptCluster(httpcall.ClusterConfig{
 		BaseURLs: []string{"https://one.test", "https://two.test/v2"},
 	}), httpcall.OptResty(func(r *resty.Client) {
 		r.OnBeforeRequest(func(_ *resty.Client, req *resty.Request) error {

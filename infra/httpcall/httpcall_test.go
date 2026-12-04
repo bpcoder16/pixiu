@@ -32,6 +32,15 @@ func response(req *http.Request, status int) *http.Response {
 	}
 }
 
+func newTestClient(t *testing.T, name string, opts ...httpcall.Option) *httpcall.Client {
+	t.Helper()
+	client, err := httpcall.New(name, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
 func twoNodeCluster() httpcall.Option {
 	return httpcall.OptCluster(httpcall.ClusterConfig{
 		BaseURLs: []string{"https://example.test", "https://backup.test"},
@@ -96,8 +105,7 @@ func downstreamDetails(t *testing.T, record map[string]any) map[string]any {
 
 func TestRequestMethodsAndUnifiedLog(t *testing.T) {
 	buf := captureLogs(t)
-	client := httpcall.New("inventory")
-	client.Resty().SetBaseURL("https://user:password@example.test")
+	client := newTestClient(t, "inventory", httpcall.OptBaseURL("https://example.test/"))
 	var methods []string
 	client.Resty().SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		methods = append(methods, req.Method)
@@ -120,7 +128,10 @@ func TestRequestMethodsAndUnifiedLog(t *testing.T) {
 		method string
 		call   func() error
 	}{
-		{"GET", func() error { _, err := client.Request(ctx).Get("/items?token=private-query"); return err }},
+		{"GET", func() error {
+			_, err := client.Request(ctx).Get("https://user:password@example.test/items?token=private-query")
+			return err
+		}},
 		{"POST", func() error {
 			_, err := client.Request(ctx).SetBody(`{"secret":"private-body"}`).Post("/items")
 			return err
@@ -192,8 +203,8 @@ func TestRequestDurationWithMutedResultLogs(t *testing.T) {
 			return response(req, http.StatusOK), nil
 		}))
 	})
-	client := httpcall.New("inventory", configure)
-	payments := httpcall.New("payments", configure)
+	client := newTestClient(t, "inventory", configure)
+	payments := newTestClient(t, "payments", configure)
 	ctx := logit.WithStart(context.Background())
 	for _, client := range []*httpcall.Client{client, payments} {
 		if _, err := client.Request(logit.WithLoggerName(ctx, t.Name())).Get("https://example.test/items"); err != nil {
@@ -224,7 +235,7 @@ func TestRequestDurationWithMutedResultLogs(t *testing.T) {
 
 func TestOptLogRequestsKeepsDurationAndRestyDiagnostics(t *testing.T) {
 	buf := captureLogs(t)
-	client := httpcall.New("inventory",
+	client := newTestClient(t, "inventory",
 		twoNodeCluster(),
 		httpcall.OptLogRequests(false),
 		httpcall.OptLogDetails(true),
@@ -282,7 +293,7 @@ func TestLogDetailsCapturesRequestAndResponse(t *testing.T) {
 	buf := captureLogs(t)
 	requestBody := `{"secret":"request"}`
 	responseBody := `{"secret":"response"}`
-	client := httpcall.New("inventory",
+	client := newTestClient(t, "inventory",
 		httpcall.OptLogDetails(true),
 		httpcall.OptResty(func(r *resty.Client) {
 			r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -342,7 +353,7 @@ func TestLogDetailsCapturesRequestAndResponse(t *testing.T) {
 func TestLogDetailsMissingResponseAndStreamingBody(t *testing.T) {
 	t.Run("invalid request", func(t *testing.T) {
 		buf := captureLogs(t)
-		client := httpcall.New("inventory", httpcall.OptLogDetails(true))
+		client := newTestClient(t, "inventory", httpcall.OptLogDetails(true))
 		if _, err := client.Request(context.Background()).
 			SetFileReader("file", "x.txt", strings.NewReader("x")).
 			Get("https://example.test/upload"); err == nil {
@@ -361,7 +372,7 @@ func TestLogDetailsMissingResponseAndStreamingBody(t *testing.T) {
 
 	t.Run("transport error", func(t *testing.T) {
 		buf := captureLogs(t)
-		client := httpcall.New("inventory",
+		client := newTestClient(t, "inventory",
 			httpcall.OptLogDetails(true),
 			httpcall.OptResty(func(r *resty.Client) {
 				r.SetTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
@@ -386,7 +397,7 @@ func TestLogDetailsMissingResponseAndStreamingBody(t *testing.T) {
 
 	t.Run("streaming response", func(t *testing.T) {
 		buf := captureLogs(t)
-		client := httpcall.New("inventory",
+		client := newTestClient(t, "inventory",
 			httpcall.OptLogDetails(true),
 			httpcall.OptResty(func(r *resty.Client) {
 				r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -422,7 +433,7 @@ func TestRetryPreparationFailureLogsLastURLAndCurrentDetails(t *testing.T) {
 			buf := captureLogs(t)
 			failure := errors.New("prepare retry failed")
 			const target = "https://example.test/items?trace=1"
-			client := httpcall.New("inventory",
+			client := newTestClient(t, "inventory",
 				twoNodeCluster(),
 				httpcall.OptLogDetails(true),
 				httpcall.OptResty(func(r *resty.Client) {
@@ -486,7 +497,7 @@ func TestRetryPreparationFailureLogsLastURLAndCurrentDetails(t *testing.T) {
 
 func TestLogDetailsFinalURLAfterRedirect(t *testing.T) {
 	buf := captureLogs(t)
-	client := httpcall.New("inventory",
+	client := newTestClient(t, "inventory",
 		httpcall.OptLogDetails(true),
 		httpcall.OptResty(func(r *resty.Client) {
 			r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -525,7 +536,7 @@ func TestRequestUsesContextLoggerName(t *testing.T) {
 		logit.OptWriter(logit.NewWriter(&namedBuf)),
 		logit.OptCaller(true),
 	))
-	client := httpcall.New("inventory", httpcall.OptResty(func(r *resty.Client) {
+	client := newTestClient(t, "inventory", httpcall.OptResty(func(r *resty.Client) {
 		r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			if req.URL.Path == "/failure" {
 				return nil, errors.New("dial failed")
@@ -588,7 +599,7 @@ type testContextKey struct{}
 
 func TestHTTPStatusAndTransportError(t *testing.T) {
 	buf := captureLogs(t)
-	client := httpcall.New("payments")
+	client := newTestClient(t, "payments")
 	var calls int
 	client.Resty().SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		calls++
@@ -620,7 +631,7 @@ func TestHTTPStatusAndTransportError(t *testing.T) {
 func TestClusterDurationIncludesBothAttemptsAndLogsOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		buf := captureLogs(t)
-		client := httpcall.New("inventory", twoNodeCluster())
+		client := newTestClient(t, "inventory", twoNodeCluster())
 		defer client.Close()
 		var hosts []string
 		client.Resty().SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -646,7 +657,7 @@ func TestClusterDurationIncludesBothAttemptsAndLogsOnce(t *testing.T) {
 
 func TestInvalidRequestAndPanicAreLogged(t *testing.T) {
 	buf := captureLogs(t)
-	client := httpcall.New("uploads")
+	client := newTestClient(t, "uploads")
 	if _, err := client.Request(context.Background()).SetFileReader("file", "x.txt", strings.NewReader("x")).Get("https://example.test/upload"); err == nil {
 		t.Fatal("multipart GET 应为无效请求")
 	}
@@ -682,7 +693,7 @@ func TestInvalidRequestAndPanicAreLogged(t *testing.T) {
 
 func TestOptRestySuccessHookPanicLogsOnce(t *testing.T) {
 	buf := captureLogs(t)
-	client := httpcall.New("inventory", httpcall.OptResty(func(r *resty.Client) {
+	client := newTestClient(t, "inventory", httpcall.OptResty(func(r *resty.Client) {
 		r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			return response(req, http.StatusOK), nil
 		}))
@@ -722,7 +733,7 @@ func TestOptRestySuccessHookPanicLogsOnce(t *testing.T) {
 
 func TestRequestContextControlsTimeoutWithinClientMax(t *testing.T) {
 	_ = captureLogs(t)
-	client := httpcall.New("inventory")
+	client := newTestClient(t, "inventory")
 	if got := client.Resty().GetClient().Timeout; got != time.Minute {
 		t.Fatalf("默认下游最大超时 = %s, 期望 1m", got)
 	}
@@ -758,7 +769,7 @@ func TestRestyOptionTimeout(t *testing.T) {
 		{"disabled", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			client := httpcall.New("inventory", httpcall.OptResty(func(r *resty.Client) {
+			client := newTestClient(t, "inventory", httpcall.OptResty(func(r *resty.Client) {
 				r.SetTimeout(tc.set)
 			}))
 			if got := client.Resty().GetClient().Timeout; got != tc.set {
@@ -772,9 +783,8 @@ func TestRestyOptionConfiguresDuringNew(t *testing.T) {
 	_ = captureLogs(t)
 	configured := false
 	var requestURL string
-	client := httpcall.New("inventory", httpcall.OptResty(func(r *resty.Client) {
+	client := newTestClient(t, "inventory", httpcall.OptBaseURL("https://example.test/"), httpcall.OptResty(func(r *resty.Client) {
 		configured = true
-		r.SetBaseURL("https://example.test")
 		r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			requestURL = req.URL.String()
 			return response(req, http.StatusOK), nil
@@ -791,19 +801,133 @@ func TestRestyOptionConfiguresDuringNew(t *testing.T) {
 	}
 }
 
-func TestRestyOptionRejectsNil(t *testing.T) {
+func TestRejectRestyBaseURL(t *testing.T) {
+	base := httpcall.OptBaseURL("https://one.test")
+	direct := httpcall.OptResty(func(r *resty.Client) { r.SetBaseURL("https://other.test") })
+	for name, opts := range map[string][]httpcall.Option{
+		"自定义 Option": {func(c *httpcall.Client) { c.Resty().SetBaseURL("https://other.test") }},
+		"直接设置":       {direct},
+		"覆盖配置":       {base, direct},
+		"先于配置":       {direct, base},
+		"重复写入同一地址":   {base, httpcall.OptResty(func(r *resty.Client) { r.SetBaseURL("https://one.test") })},
+		"集群":         {twoNodeCluster(), direct},
+		"仅改 BaseURL": {httpcall.OptResty(func(r *resty.Client) { r.BaseURL = "https://one.test" })},
+		"仅改 HostURL": {httpcall.OptResty(func(r *resty.Client) { r.HostURL = "https://one.test" })},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, err := httpcall.New("inventory", opts...)
+			if err == nil || client != nil || !strings.Contains(err.Error(), "OptBaseURL") {
+				t.Fatalf("应提示使用 OptBaseURL: client=%v err=%v", client, err)
+			}
+		})
+	}
+}
+
+func TestRejectLateRestyBaseURL(t *testing.T) {
+	for name, opt := range map[string]httpcall.Option{
+		"普通": nil, "指定地址": httpcall.OptBaseURL("https://one.test/api/"), "集群": twoNodeCluster(),
+	} {
+		for field, change := range map[string]func(*resty.Client){
+			"SetBaseURL": func(r *resty.Client) { r.SetBaseURL("https://other.test") },
+			"BaseURL":    func(r *resty.Client) { r.BaseURL = "https://other.test" },
+			"HostURL":    func(r *resty.Client) { r.HostURL = "https://other.test" },
+		} {
+			t.Run(name+"/"+field, func(t *testing.T) {
+				client := newTestClient(t, "inventory", opt, httpcall.OptLogRequests(false))
+				defer client.Close()
+				client.Resty().SetTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+					t.Fatal("基地址变更后不应进入传输层")
+					return nil, nil
+				}))
+				change(client.Resty())
+				req := client.Request(t.Context())
+				if _, err := req.Get("/items"); err == nil || !strings.Contains(err.Error(), "OptBaseURL") {
+					t.Fatalf("修改基地址后应在发送前返回错误: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestRejectBaseURLAfterRequestCreation(t *testing.T) {
+	client := newTestClient(t, "inventory", httpcall.OptLogRequests(false))
+	defer client.Close()
+	client.Resty().SetTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("基地址变更后不应进入传输层")
+		return nil, nil
+	}))
+	req := client.Request(t.Context())
+	client.Resty().HostURL = "https://other.test"
+	for _, r := range []*resty.Request{req, client.Resty().R()} {
+		if _, err := r.Get("/items"); err == nil || !strings.Contains(err.Error(), "OptBaseURL") {
+			t.Fatalf("发送前应拒绝被修改的 HostURL: %v", err)
+		}
+	}
+}
+
+func TestRejectBaseURLBeforeSend(t *testing.T) {
+	client := newTestClient(t, "inventory", httpcall.OptLogRequests(false), httpcall.OptResty(func(r *resty.Client) {
+		r.SetTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
+			t.Fatal("基地址被修改后不应发送请求")
+			return nil, nil
+		}))
+		r.OnBeforeRequest(func(r *resty.Client, _ *resty.Request) error {
+			r.SetBaseURL("https://other.test")
+			return nil
+		})
+	}))
+	defer client.Close()
+	if _, err := client.Request(t.Context()).Get("/items"); err == nil || !strings.Contains(err.Error(), "OptBaseURL") {
+		t.Fatalf("前置回调修改地址后应返回错误: %v", err)
+	}
+}
+
+func TestCombinedOptionKeepsFirstError(t *testing.T) {
+	direct := httpcall.OptResty(func(r *resty.Client) { r.SetBaseURL("https://other.test") })
+	clearURL := httpcall.OptResty(func(r *resty.Client) { r.SetBaseURL("") })
+	hostOnly := httpcall.OptResty(func(r *resty.Client) { r.HostURL = "https://other.test" })
+	for _, tc := range []struct {
+		name        string
+		first, next httpcall.Option
+		want        string
+	}{
+		{"直接设置地址后清空", direct, clearURL, "OptBaseURL"},
+		{"直接设置地址后传入空回调", direct, httpcall.OptResty(nil), "OptBaseURL"},
+		{"直接设置 HostURL 后清空", hostOnly, clearURL, "OptBaseURL"},
+		{"基地址错误后配置合法集群", httpcall.OptBaseURL("/relative"), twoNodeCluster(), "invalid baseURL"},
+		{"集群错误后配置非法基地址", httpcall.OptCluster(httpcall.ClusterConfig{}), httpcall.OptBaseURL("/relative"), "invalid cluster"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			combined := func(c *httpcall.Client) {
+				tc.first(c)
+				tc.next(c)
+				httpcall.OptResty(func(*resty.Client) { t.Error("配置失败后不应再执行回调") })(c)
+			}
+			client, err := httpcall.New("inventory", combined)
+			if client != nil {
+				defer client.Close()
+			}
+			if client != nil || err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("应返回首个配置错误 %q，实际为 %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestRestyOptionPreservesPanic(t *testing.T) {
+	failure := errors.New("configure failed")
 	defer func() {
-		if recover() == nil {
-			t.Error("nil Resty 配置回调应在构造 option 时失败")
+		if got := recover(); got != failure {
+			t.Fatalf("应保留配置回调的 panic: %v", got)
 		}
 	}()
-	_ = httpcall.OptResty(nil)
+	_, _ = httpcall.New("inventory", httpcall.OptResty(func(*resty.Client) { panic(failure) }))
 }
 
 func TestRestyWarningsAndErrorsGoToStderr(t *testing.T) {
 	logs := captureLogs(t)
 	stderr := captureStderr(t, func() {
-		client := httpcall.New("inventory", twoNodeCluster(), httpcall.OptResty(func(r *resty.Client) {
+		client := newTestClient(t, "inventory", twoNodeCluster(), httpcall.OptResty(func(r *resty.Client) {
 			r.SetTransport(roundTripFunc(func(*http.Request) (*http.Response, error) {
 				return nil, &url.Error{Op: "Get", URL: "https://user:password@example.test/items?token=private", Err: errors.New("dial failed\nnext line")}
 			}))
@@ -835,7 +959,7 @@ func TestRestyWarningsAndErrorsGoToStderr(t *testing.T) {
 func TestRestyInternalWarningAndDebugOutput(t *testing.T) {
 	_ = captureLogs(t)
 	stderr := captureStderr(t, func() {
-		client := httpcall.New("payments", httpcall.OptResty(func(r *resty.Client) {
+		client := newTestClient(t, "payments", httpcall.OptResty(func(r *resty.Client) {
 			r.SetBasicAuth("user", "password").SetDebug(true)
 			r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				return response(req, http.StatusOK), nil
@@ -859,7 +983,7 @@ func TestRestyInternalWarningAndDebugOutput(t *testing.T) {
 
 func TestClientMaxTimeoutStopsRequestBeforeLongerContext(t *testing.T) {
 	_ = captureLogs(t)
-	client := httpcall.New("inventory", httpcall.OptResty(func(r *resty.Client) {
+	client := newTestClient(t, "inventory", httpcall.OptResty(func(r *resty.Client) {
 		r.SetTimeout(30 * time.Millisecond)
 	}))
 	client.Resty().SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -880,7 +1004,7 @@ func TestClientMaxTimeoutStopsRequestBeforeLongerContext(t *testing.T) {
 func TestRequestDeadlineCoversBothNodes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		_ = captureLogs(t)
-		client := httpcall.New("inventory", twoNodeCluster())
+		client := newTestClient(t, "inventory", twoNodeCluster())
 		defer client.Close()
 		var hosts []string
 		client.Resty().SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -920,7 +1044,7 @@ func TestDefaultSummaryOmitsSignedURL(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			buf := captureLogs(t)
-			client := httpcall.New("download", httpcall.OptResty(func(r *resty.Client) {
+			client := newTestClient(t, "download", httpcall.OptResty(func(r *resty.Client) {
 				r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 					if tc.failure != nil {
 						return nil, tc.failure

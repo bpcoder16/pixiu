@@ -9,7 +9,7 @@ import (
 
 var namedClients = named.New[*Client]("httpcall")
 
-// NewNamed 在启动阶段按名称登记客户端。名称不能为空或重复，选项行为与 New 相同。
+// NewNamed 在启动阶段按名称登记客户端。名称不能为空或重复。配置错误会返回 error，调用方回调的 panic 原样传播。
 // 调用方须串行完成所有登记，再启动业务请求。
 func NewNamed(name string, opts ...Option) (*Client, error) {
 	return namedClients.Create(name, func() (*Client, error) {
@@ -17,7 +17,7 @@ func NewNamed(name string, opts ...Option) (*Client, error) {
 	})
 }
 
-// NewDefault 同时登记命名客户端和默认引用。登记失败不会占用默认位置。
+// NewDefault 同时登记命名客户端和默认引用。配置错误与 NewNamed 相同，登记失败不会占用默认位置。
 func NewDefault(name string, opts ...Option) (*Client, error) {
 	return namedClients.CreateDefault(name, func() (*Client, error) {
 		return newManagedClient(name, opts)
@@ -28,7 +28,7 @@ func newManagedClient(name string, opts []Option) (*Client, error) {
 	if strings.TrimSpace(name) == "" {
 		return nil, errors.New("httpcall: empty name")
 	}
-	return New(name, opts...), nil
+	return New(name, opts...)
 }
 
 // Named 借用已登记的客户端。名称不存在或 CloseAll 开始后调用会 panic。

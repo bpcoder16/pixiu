@@ -9,9 +9,12 @@ import (
 )
 
 func TestSingleNodeSkipsMonitor(t *testing.T) {
-	client := New("single", OptCluster(ClusterConfig{
+	client, err := New("single", OptCluster(ClusterConfig{
 		BaseURLs: []string{"https://one.test/api"},
 	}))
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer client.Close()
 	if !client.cluster.cfg.DisableRetry {
 		t.Fatal("单节点应自动禁用换节点重试")
@@ -64,13 +67,16 @@ func TestClusterProbeRecovery(t *testing.T) {
 				}
 			}))
 			defer second.Close()
-			client := New("recovery", OptCluster(ClusterConfig{
+			client, err := New("recovery", OptCluster(ClusterConfig{
 				BaseURLs:      []string{first.URL + "/v1", second.URL},
 				CheckInterval: 20 * time.Millisecond,
 				CheckTimeout:  100 * time.Millisecond,
 				HealthPath:    tc.path,
 				DisableRetry:  tc.disableRetry,
 			}))
+			if err != nil {
+				t.Fatal(err)
+			}
 			defer client.Close()
 			get := func() {
 				t.Helper()
@@ -123,12 +129,15 @@ func TestClusterCloseCancelsProbe(t *testing.T) {
 	defer first.Close()
 	second := httptest.NewServer(http.NotFoundHandler())
 	defer second.Close()
-	client := New("close", OptCluster(ClusterConfig{
+	client, err := New("close", OptCluster(ClusterConfig{
 		BaseURLs:      []string{first.URL, second.URL},
 		HealthPath:    "/health",
 		CheckInterval: 10 * time.Millisecond,
 		CheckTimeout:  10 * time.Second,
 	}))
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer client.Close()
 	if _, err := client.Request(t.Context()).Get("/items"); err != nil {
 		t.Fatal(err)
@@ -156,9 +165,12 @@ func TestClusterCloseCancelsProbe(t *testing.T) {
 }
 
 func TestClusterStaleResultsAfterReset(t *testing.T) {
-	c := newCluster("version", ClusterConfig{
+	c, err := newCluster("version", ClusterConfig{
 		BaseURLs: []string{"http://a.test", "http://b.test"},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	a, b := c.nodes[0], c.nodes[1]
 	c.fail(t.Context(), a, 0)
 	oldProbe, _ := c.excluded(a)
@@ -184,14 +196,8 @@ func TestClusterRejectsInvalidConfig(t *testing.T) {
 		{BaseURLs: []string{"https://a.test"}, HealthPath: "//other.test"},
 		{BaseURLs: []string{"https://a.test"}, CheckInterval: -time.Second},
 	} {
-		func() {
-			defer func() {
-				if recover() == nil {
-					t.Errorf("无效配置被接受: %+v", cfg)
-				}
-			}()
-			client := New("invalid", OptCluster(cfg))
-			_ = client.Close()
-		}()
+		if client, err := New("invalid", OptCluster(cfg)); err == nil || client != nil {
+			t.Errorf("无效配置应返回错误: %+v, client=%v err=%v", cfg, client, err)
+		}
 	}
 }

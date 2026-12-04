@@ -18,7 +18,7 @@ import (
 
 func TestClusterLogIgnoresInheritedRoute(t *testing.T) {
 	buf := captureLogs(t)
-	client := httpcall.New("orders", httpcall.OptCluster(httpcall.ClusterConfig{
+	client := newTestClient(t, "orders", httpcall.OptCluster(httpcall.ClusterConfig{
 		BaseURLs: []string{"https://orders.test"},
 	}), httpcall.OptResty(func(r *resty.Client) {
 		r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -50,7 +50,7 @@ func TestClusterLogIgnoresInheritedRoute(t *testing.T) {
 
 func TestClusterRouteWithDerivedContext(t *testing.T) {
 	type orderKey struct{}
-	client := httpcall.New("orders", httpcall.OptCluster(httpcall.ClusterConfig{
+	client := newTestClient(t, "orders", httpcall.OptCluster(httpcall.ClusterConfig{
 		BaseURLs: []string{"https://orders.test"},
 	}), httpcall.OptResty(func(r *resty.Client) {
 		r.OnBeforeRequest(func(_ *resty.Client, req *resty.Request) error {
@@ -71,7 +71,7 @@ func TestClusterRouteWithDerivedContext(t *testing.T) {
 }
 
 func TestRequestContextDoesNotRetainCompletedRequest(t *testing.T) {
-	client := httpcall.New("inventory",
+	client := newTestClient(t, "inventory",
 		httpcall.OptLogRequests(false),
 		httpcall.OptResty(func(r *resty.Client) {
 			r.SetTimeout(0)
@@ -113,7 +113,7 @@ func TestRequestDurationIsolatedAcrossRequests(t *testing.T) {
 					})
 					baseURL = ""
 				}
-				client := httpcall.New("inventory",
+				client := newTestClient(t, "inventory",
 					cluster,
 					httpcall.OptLogRequests(outcome != "muted"),
 					httpcall.OptResty(func(r *resty.Client) {
@@ -199,7 +199,7 @@ func TestRequestDurationExcludesCurlPreparation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		buf := captureLogs(t)
 		attempts := 0
-		client := httpcall.New("inventory", httpcall.OptCluster(httpcall.ClusterConfig{
+		client := newTestClient(t, "inventory", httpcall.OptCluster(httpcall.ClusterConfig{
 			BaseURLs: []string{"https://one.test", "https://two.test"},
 		}), httpcall.OptResty(func(r *resty.Client) {
 			r.OnBeforeRequest(func(*resty.Client, *resty.Request) error {
@@ -241,13 +241,13 @@ func TestRequestDurationExcludesCurlPreparation(t *testing.T) {
 func TestRequestDurationIsolatedFromInheritedContext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		buf := captureLogs(t)
-		child := httpcall.New("child", httpcall.OptResty(func(r *resty.Client) {
+		child := newTestClient(t, "child", httpcall.OptResty(func(r *resty.Client) {
 			r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				time.Sleep(5 * time.Millisecond)
 				return response(req, http.StatusOK), nil
 			}))
 		}))
-		parent := httpcall.New("parent", httpcall.OptResty(func(r *resty.Client) {
+		parent := newTestClient(t, "parent", httpcall.OptResty(func(r *resty.Client) {
 			r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				time.Sleep(30 * time.Millisecond)
 				var wg sync.WaitGroup
@@ -295,7 +295,7 @@ func TestBeforeRequestDurationIncludesCallbacks(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				buf := captureLogs(t)
 				failure := errors.New("prepare failed")
-				client := httpcall.New("inventory", httpcall.OptResty(func(r *resty.Client) {
+				client := newTestClient(t, "inventory", httpcall.OptResty(func(r *resty.Client) {
 					r.OnBeforeRequest(func(*resty.Client, *resty.Request) error {
 						time.Sleep(20 * time.Millisecond)
 						switch outcome {
@@ -346,7 +346,7 @@ func TestClusterRetryWithDerivedContext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		buf := captureLogs(t)
 		ctx := logit.WithStart(t.Context())
-		client := httpcall.New("orders", httpcall.OptCluster(httpcall.ClusterConfig{
+		client := newTestClient(t, "orders", httpcall.OptCluster(httpcall.ClusterConfig{
 			BaseURLs: []string{"https://one.test", "https://two.test"},
 		}), httpcall.OptResty(func(r *resty.Client) {
 			r.OnBeforeRequest(func(_ *resty.Client, req *resty.Request) error {

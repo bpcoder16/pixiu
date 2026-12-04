@@ -163,7 +163,10 @@ func checkHealth() error {
 	defer cancel()
 	ctx = logit.WithStart(logit.WithContextLogID(ctx))
 
-	client := httpcall.New("health")
+	client, err := httpcall.New("health")
+	if err != nil {
+		return err
+	}
 	defer client.Close()
 	resp, err := client.Request(ctx).Get(server.URL)
 	if err != nil {

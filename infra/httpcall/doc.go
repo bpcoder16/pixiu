@@ -7,7 +7,8 @@
 // 以下初始化示例需导入 net/http、time、github.com/go-resty/resty/v2 和
 // github.com/bpcoder16/pixiu/infra/httpcall：
 //
-//	client := httpcall.New("inventory",
+//	client, err := httpcall.New("inventory",
+//	    httpcall.OptBaseURL("https://inventory.example.com"),
 //	    httpcall.OptLogDetails(true), // 按需记录请求和响应的详细信息
 //	    httpcall.OptPropagateLogID(true), // 按需向下游传递已有 logId
 //	    httpcall.OptResty(func(r *resty.Client) {
@@ -20,16 +21,24 @@
 //	        r.SetTransport(transport)
 //
 //	        r.SetTimeout(90 * time.Second)
-//	        r.SetBaseURL("https://inventory.example.com")
 //	    }),
 //	)
+//	if err != nil {
+//	    return err
+//	}
+//	defer client.Close()
 //
+// 普通客户端只能通过 OptBaseURL 设置基地址。它与 OptCluster 互斥，
+// 两者均只接受可带路径前缀的 HTTP(S) 基地址。未设置基地址时请传入完整 URL。
+// 在 OptResty 中直接设置 Resty 的 BaseURL 或 HostURL 会导致构造失败。
+// 构造后不得修改这两个字段。通过 OptResty 注册的前置回调执行后，
+// 客户端在拼接 URL 前检查基地址，发现改动时返回错误，不发送请求。
 // 省略 SetTimeout 时，每次 HTTP 尝试最长 60 秒。
 // 连接池示例数值应按下游负载调整，所有上限按该客户端的 Transport 分别计算。
 // 空闲连接上限不限制使用中的连接；达到每目标总连接上限时，新请求等待可用连接，
 // 等待受请求 context 和客户端超时约束。空闲超时按每条连接单独计时。
 // 普通模式只发起一次调用。所有模式均禁止配置 Resty 重试次数、等待、条件、
-// 回调和读取器重置。通过 OptResty 配置时，New、NewNamed 和 NewDefault 会 panic。
+// 回调和读取器重置。通过 OptResty 配置时，New、NewNamed 和 NewDefault 均返回错误。
 // 构造后通过 Resty() 改动这些参数，Client.Request(ctx) 检测到冲突时会 panic。
 // 直接调用 Resty().R() 会绕过检查。不得在创建请求后修改重试参数或直接替换内部重试条件。
 // Go 标准库 Transport 仍可能按其自身规则安全重发请求。
@@ -150,6 +159,7 @@
 // # 客户端所有权与关闭
 //
 // 启动时串行调用 NewNamed 或 NewDefault，名称不能为空或全为空白。
+// 基地址或集群配置错误时，New、NewNamed 和 NewDefault 均返回错误。
 // 只有 NewDefault 设置默认实例，Default() 与 Named(name) 借用同一实例。
 // 未登记或 CloseAll 开始后查询会 panic。构造失败可重试，关闭后不能重新登记。
 // 宿主只需登记一次 CloseAll。常驻服务应先停收并排空业务请求，再关闭资源栈。
@@ -166,10 +176,13 @@
 // 单节点自动禁用切换。多节点设置 DisableRetry 后，所有请求只尝试一次，仍轮询、摘除和探测节点。
 // 同一客户端的所有 HTTP 方法共用这项配置。无法保证幂等的写入可使用独立客户端。
 //
-//	writer := httpcall.New("orders-write", httpcall.OptCluster(httpcall.ClusterConfig{
+//	writer, err := httpcall.New("orders-write", httpcall.OptCluster(httpcall.ClusterConfig{
 //		BaseURLs:     urls,
 //		DisableRetry: true,
 //	}))
+//	if err != nil {
+//		return err
+//	}
 //	defer writer.Close()
 //	resp, err := writer.Request(ctx).SetBody(order).Post("/orders")
 //
@@ -193,8 +206,10 @@
 // SetError，将最终 resp.Body() 解码到新声明的零值对象，并检查解码错误。
 // OptResty 中的 SetTimeout(0) 可关闭客户端级上限，此时应通过请求 context 设置截止时间。
 // 超时参数遵循 Resty 自身语义。OptResty 可在 New 时配置认证和传输器等底层参数；
-// nil 回调会 panic。自定义 Resty 事件回调也应在 OptResty 中注册；New 后通过
-// Resty() 追加回调，若回调 panic，可能使同一次调用产生两条结果日志。
+// 使用 OptResty(nil) 时，New、NewNamed 和 NewDefault 均返回错误。配置回调的 panic 原样传播。
+// 自定义 Resty 事件回调必须通过 OptResty 注册，构造后不得通过 Resty() 追加回调。
+// 后追加的前置回调会在基地址检查之后执行，此时改写地址可能绕过检查。
+// 后追加的结果回调若 panic，可能使同一次调用产生两条结果日志。
 // OnBeforeRequest 回调如需设置 context，每次都必须从当前 req.Context() 派生。
 // 直接换回原始 context 或使用 context.Background() 可能丢失取消信号、计时起点和集群路由状态。
 // 公共认证和请求头可在 OptResty 中通过 SetAuthToken、SetHeader 设置；

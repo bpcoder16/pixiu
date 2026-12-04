@@ -91,7 +91,7 @@ func TestTraceHeaderPropagation(t *testing.T) {
 				ctx = logit.WithContext(ctx)
 				logit.AddMeta(ctx, logit.Str(logit.LogId, tt.logID))
 			}
-			client := httpcall.New("trace", append(tt.options, httpcall.OptLogRequests(false))...)
+			client := newTestClient(t, "trace", append(tt.options, httpcall.OptLogRequests(false))...)
 			if tt.commonHeader != nil {
 				client.Resty().Header = tt.commonHeader.Clone()
 			}
@@ -122,7 +122,7 @@ func TestTraceHeaderPropagation(t *testing.T) {
 }
 
 func TestTraceHeaderRetriesAndRequestIsolation(t *testing.T) {
-	client := httpcall.New("trace",
+	client := newTestClient(t, "trace",
 		httpcall.OptPropagateLogID(true),
 		httpcall.OptLogRequests(false),
 		httpcall.OptCluster(httpcall.ClusterConfig{
@@ -159,7 +159,7 @@ func TestTraceHeaderUsesIDAtSendAndKeepsItOnRetry(t *testing.T) {
 	ctx := logit.WithContext(context.Background())
 	logit.AddMeta(ctx, logit.Str(logit.LogId, "preview-id"))
 	var got []string
-	client := httpcall.New("trace",
+	client := newTestClient(t, "trace",
 		httpcall.OptPropagateLogID(true),
 		httpcall.OptLogRequests(false),
 		httpcall.OptCluster(httpcall.ClusterConfig{
