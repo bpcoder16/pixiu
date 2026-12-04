@@ -29,7 +29,9 @@
 //	defer client.Close()
 //
 // 普通客户端只能通过 OptBaseURL 设置基地址。它与 OptCluster 互斥，
-// 两者均只接受可带路径前缀的 HTTP(S) 基地址。未设置基地址时请传入完整 URL。
+// 两者均只接受可带路径前缀的 HTTP(S) 基地址。配置任一选项后，请求只能使用相对路径，
+// 不允许完整 URL、以 // 开头的地址或 SRV 选址。两者均未配置时，请传入完整的 HTTP(S) URL。
+// 使用 OptRequireConfiguredTarget 时，未配置 OptBaseURL 或 OptCluster 会导致构造失败。
 // 在 OptResty 中直接设置 Resty 的 BaseURL 或 HostURL 会导致构造失败。
 // 构造后不得修改这两个字段。通过 OptResty 注册的前置回调执行后，
 // 客户端在拼接 URL 前检查基地址，发现改动时返回错误，不发送请求。
@@ -39,8 +41,7 @@
 // 等待受请求 context 和客户端超时约束。空闲超时按每条连接单独计时。
 // 普通模式只发起一次调用。所有模式均禁止配置 Resty 重试次数、等待、条件、
 // 回调和读取器重置。通过 OptResty 配置时，New、NewNamed 和 NewDefault 均返回错误。
-// 构造后通过 Resty() 改动这些参数，Client.Request(ctx) 检测到冲突时会 panic。
-// 直接调用 Resty().R() 会绕过检查。不得在创建请求后修改重试参数或直接替换内部重试条件。
+// 重试配置仅在构造时校验。不得替换内部重试条件或向单次请求追加重试条件。
 // Go 标准库 Transport 仍可能按其自身规则安全重发请求。
 //
 // 在请求处理函数中按接口设置截止时间。下面的函数需要导入 context、fmt、time 和
@@ -207,7 +208,8 @@
 // OptResty 中的 SetTimeout(0) 可关闭客户端级上限，此时应通过请求 context 设置截止时间。
 // 超时参数遵循 Resty 自身语义。OptResty 可在 New 时配置认证和传输器等底层参数；
 // 使用 OptResty(nil) 时，New、NewNamed 和 NewDefault 均返回错误。配置回调的 panic 原样传播。
-// 自定义 Resty 事件回调必须通过 OptResty 注册，构造后不得通过 Resty() 追加回调。
+// Client.Resty() 已废弃，暂时保留。业务请求请通过 Client.Request(ctx) 创建。
+// 请在构造时通过专用选项和 OptResty 完成配置，构造后不得修改底层客户端或追加事件回调。
 // 后追加的前置回调会在基地址检查之后执行，此时改写地址可能绕过检查。
 // 后追加的结果回调若 panic，可能使同一次调用产生两条结果日志。
 // OnBeforeRequest 回调如需设置 context，每次都必须从当前 req.Context() 派生。

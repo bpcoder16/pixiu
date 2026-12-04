@@ -129,7 +129,7 @@ func TestRequestMethodsAndUnifiedLog(t *testing.T) {
 		call   func() error
 	}{
 		{"GET", func() error {
-			_, err := client.Request(ctx).Get("https://user:password@example.test/items?token=private-query")
+			_, err := client.Request(ctx).Get("/items?token=private-query")
 			return err
 		}},
 		{"POST", func() error {
@@ -798,6 +798,77 @@ func TestRestyOptionConfiguresDuringNew(t *testing.T) {
 	}
 	if requestURL != "https://example.test/items" {
 		t.Fatalf("请求 URL = %q, want https://example.test/items", requestURL)
+	}
+}
+
+func TestRequireConfiguredTarget(t *testing.T) {
+	requireTarget := httpcall.OptRequireConfiguredTarget()
+	if client, err := httpcall.New("orders", requireTarget); err == nil || client != nil {
+		t.Fatal("缺少必需的下游地址时应构造失败")
+	}
+	newTestClient(t, "orders", requireTarget, httpcall.OptBaseURL("https://example.test")).Close()
+	newTestClient(t, "orders", twoNodeCluster(), requireTarget).Close()
+}
+
+func TestRequestTargetModes(t *testing.T) {
+	const base = "https://example.test/api"
+	for name, opt := range map[string]httpcall.Option{
+		"未配置": nil,
+		"基地址": httpcall.OptBaseURL(base),
+		"集群":  httpcall.OptCluster(httpcall.ClusterConfig{BaseURLs: []string{base}}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := newTestClient(t, "orders", opt, httpcall.OptLogRequests(false))
+			defer client.Close()
+			var sent string
+			client.Resty().SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				sent = req.URL.String()
+				return response(req, http.StatusOK), nil
+			}))
+			for _, target := range []string{"/items", "items", base + "/items", "//other.test/items", "ftp://other.test/items"} {
+				sent = ""
+				_, err := client.Request(t.Context()).Get(target)
+				valid := opt == nil && target == base+"/items" || opt != nil && (target == "items" || target == "/items")
+				if valid {
+					if err != nil || sent != base+"/items" {
+						t.Errorf("%q 发送地址 %q，错误 %v", target, sent, err)
+					}
+				} else if err == nil || sent != "" {
+					t.Errorf("%q 应在发送前拒绝，发送地址 %q，错误 %v", target, sent, err)
+				}
+			}
+		})
+	}
+}
+
+func TestConfiguredTargetAfterRequestCallbacks(t *testing.T) {
+	for _, opt := range []httpcall.Option{httpcall.OptBaseURL("https://example.test/api"), twoNodeCluster()} {
+		client := newTestClient(t, "orders", opt, httpcall.OptResty(func(r *resty.Client) {
+			r.OnBeforeRequest(func(_ *resty.Client, req *resty.Request) error {
+				switch req.URL {
+				case "/srv":
+					req.SetSRV(&resty.SRVRecord{})
+				case "/rewrite":
+					req.URL = "https://other.test/items"
+				}
+				return nil
+			})
+			r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Host != "example.test" || !strings.HasSuffix(req.URL.Path, "/https://other.test/items") {
+					t.Errorf("请求目标错误: %s", req.URL)
+				}
+				return response(req, http.StatusOK), nil
+			}))
+		}))
+		t.Cleanup(func() { _ = client.Close() })
+		for _, path := range []string{"/srv", "/rewrite"} {
+			if _, err := client.Request(t.Context()).Get(path); err == nil {
+				t.Errorf("未拒绝回调改写的请求目标 %q", path)
+			}
+		}
+		if _, err := client.Request(t.Context()).SetRawPathParam("path", "https://other.test/items").Get("{path}"); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

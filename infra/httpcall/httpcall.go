@@ -3,6 +3,8 @@ package httpcall
 import (
 	"context"
 	"errors"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -12,24 +14,30 @@ import (
 // TraceHeader 是与 HTTP 服务入口约定一致的链路 ID 请求头。
 const TraceHeader = "PIXIU-Log-Id"
 
-// Client 是可复用的 HTTP 下游客户端。运行期可以并发发请求，Resty 配置应在启动期完成。
+// Client 是可并发复用的 HTTP 下游客户端。Resty 配置应在启动期完成，每次调用都要通过 Request 创建新请求。
 type Client struct {
-	name           string
-	durationPrefix string
-	resty          *resty.Client
-	baseURL        string
-	logRequests    bool
-	logDetails     bool
-	propagateLogID bool
-	cluster        *cluster
-	configErr      error // 组合 Option 只保留首次配置错误。
-	closeOnce      sync.Once
+	name           string        // 下游实例名，用于标识调用日志。
+	durationPrefix string        // 请求耗时汇总的字段前缀，格式为 HttpCall_<实例名>。
+	resty          *resty.Client // 同一实例的请求共享底层客户端和连接池。
+	baseURL        string        // 普通模式的基地址，构造完成后用于检查 Resty 地址是否被改写。
+	requireTarget  bool          // 为 true 时，构造客户端必须指定基地址或集群。
+	logRequests    bool          // 控制调用结果日志，关闭后仍统计耗时。
+	logDetails     bool          // 在结果日志中包含完整 URL、请求和响应头及可读取的正文。
+	propagateLogID bool          // 仅在请求和客户端均未指定链路头时透传上下文中的 LogID。
+	cluster        *cluster      // 集群模式的选址、故障切换和健康探测状态，普通模式为 nil。
+	configErr      error         // 组合 Option 只保留首次配置错误。
+	closeOnce      sync.Once     // 确保重复 Close 时只执行一次资源清理。
 }
 
 // Option 配置下游客户端，创建后不应在运行期并发修改配置。
 type Option func(*Client)
 
-// OptBaseURL 设置普通客户端的 HTTP(S) 基地址，可包含路径前缀，不能与 OptCluster 同用。
+// OptRequireConfiguredTarget 要求构造时提供 OptBaseURL 或 OptCluster，适用于绑定下游的凭证。
+func OptRequireConfiguredTarget() Option {
+	return func(c *Client) { c.requireTarget = true }
+}
+
+// OptBaseURL 设置普通客户端的 HTTP(S) 基地址，可包含路径前缀。请求仅接受相对路径，不能与 OptCluster 同用。
 func OptBaseURL(address string) Option {
 	return func(c *Client) {
 		if c.configErr != nil {
@@ -80,21 +88,42 @@ func OptPropagateLogID(enabled bool) Option {
 }
 
 var (
-	errRestyRetry   = errors.New("httpcall: custom Resty retry configuration is not supported")
-	errRestyBaseURL = errors.New("httpcall: configure the base URL only through OptBaseURL")
+	errRelativeTarget = errors.New("httpcall: baseURL or cluster requires a relative request URL")
+	errRestyRetry     = errors.New("httpcall: custom Resty retry configuration is not supported")
+	errRestyBaseURL   = errors.New("httpcall: configure the base URL only through OptBaseURL")
 )
 
 // Resty v2 在 BaseURL 为空时还会读取 HostURL。
-func (c *Client) checkBaseURL(r *resty.Client, _ *resty.Request) error {
+func (c *Client) checkTarget(r *resty.Client, req *resty.Request) error {
 	if r.BaseURL != c.baseURL || r.HostURL != c.baseURL {
 		return errRestyBaseURL
+	}
+	if c.baseURL == "" && c.cluster == nil {
+		target, err := url.Parse(req.URL)
+		if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Hostname() == "" {
+			return errors.New("httpcall: expected an absolute HTTP or HTTPS URL")
+		}
+		return nil
+	}
+	if req.SRV != nil || strings.HasPrefix(req.URL, "//") {
+		return errRelativeTarget
+	}
+	// 常用的单斜杠路径无需解析。其余路径在 Resty 展开参数前固定起点。
+	if !strings.HasPrefix(req.URL, "/") {
+		target, err := url.Parse(req.URL)
+		if err != nil || target.IsAbs() || target.Host != "" {
+			return errRelativeTarget
+		}
+		if c.baseURL != "" && req.URL != "" {
+			req.URL = "/" + req.URL
+		}
 	}
 	return nil
 }
 
-// 普通模式不重试，集群模式由内部设置一次切换和一个判定条件。
-func validRetryConfig(r *resty.Client, switches int) bool {
-	return r.RetryCount == switches && len(r.RetryConditions) == switches &&
+// 构造时禁止自定义重试，集群在校验通过后再安装节点切换策略。
+func validRetryConfig(r *resty.Client) bool {
+	return r.RetryCount == 0 && len(r.RetryConditions) == 0 &&
 		r.RetryWaitTime == 0 && r.RetryMaxWaitTime == 0 &&
 		len(r.RetryHooks) == 0 && r.RetryAfter == nil && !r.RetryResetReaders
 }
@@ -128,8 +157,11 @@ func New(name string, opts ...Option) (*Client, error) {
 			}
 		}
 	}
-	if !validRetryConfig(c.resty, 0) {
+	if !validRetryConfig(c.resty) {
 		return nil, errRestyRetry
+	}
+	if c.requireTarget && c.baseURL == "" && c.cluster == nil {
+		return nil, errors.New("httpcall: baseURL or cluster is required")
 	}
 	if c.baseURL != "" {
 		if c.cluster != nil {
@@ -138,8 +170,8 @@ func New(name string, opts ...Option) (*Client, error) {
 		c.resty.SetBaseURL(c.baseURL)
 		c.baseURL = c.resty.BaseURL // 保存 Resty 移除末尾斜杠后的值。
 	}
-	// 在业务前置回调之后、Resty 拼接 URL 之前统一检查基地址。
-	c.resty.OnBeforeRequest(c.checkBaseURL)
+	// 在业务前置回调之后、Resty 拼接 URL 之前统一检查基地址和请求目标。
+	c.resty.OnBeforeRequest(c.checkTarget)
 	if c.cluster != nil {
 		c.cluster.start(c.resty)
 	}
@@ -162,21 +194,15 @@ func (c *Client) Close() error {
 	return nil
 }
 
-// Resty 返回底层客户端。自定义事件回调必须通过 OptResty 注册。
-// 构造后不得修改基地址或追加回调。后追加的回调可能绕过基地址检查或导致重复日志。
+// Resty 返回底层客户端。
+//
+// Deprecated: 请在构造时通过专用选项或 OptResty 配置客户端，通过 Request 创建请求。
+// 构造完成后不得修改底层客户端的配置或追加回调。
 func (c *Client) Resty() *resty.Client { return c.resty }
 
 // Request 创建带调用方 context 的 Resty 请求。业务使用返回值的 Get/Post/Put 等方法。
 // 每次调用必须创建新 Request；同一个 Request 不得重复或并发执行，集群模式最多换一次节点。
-// 检测到自定义 Resty 重试配置时会 panic。基地址被修改时，发送请求会返回错误。
+// 基地址被修改时，发送请求会返回错误。
 func (c *Client) Request(ctx context.Context) *resty.Request {
-	// Resty 在执行前置回调前已读取重试配置，必须在创建请求时检查。
-	switches := 0
-	if c.cluster != nil {
-		switches = 1
-	}
-	if !validRetryConfig(c.resty, switches) {
-		panic(errRestyRetry)
-	}
 	return c.resty.R().SetContext(ctx)
 }

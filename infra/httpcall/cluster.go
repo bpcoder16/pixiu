@@ -250,16 +250,6 @@ func (c *cluster) route(client *resty.Client, req *resty.Request) error {
 	if err := req.Context().Err(); err != nil {
 		return err
 	}
-	// 常用的单斜杠路径直接拼接，完整 URL 交给 Resty 解析。
-	if req.SRV != nil || strings.HasPrefix(req.URL, "//") {
-		return errors.New("httpcall: cluster requires a relative request URL")
-	}
-	if !strings.HasPrefix(req.URL, "/") {
-		target, err := url.Parse(req.URL)
-		if err != nil || target.IsAbs() || target.Host != "" {
-			return errors.New("httpcall: cluster requires a relative request URL")
-		}
-	}
 	var state *requestRoute
 	if req.Attempt == 1 {
 		state = &requestRoute{}

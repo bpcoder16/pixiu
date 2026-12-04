@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -381,30 +380,18 @@ func TestRejectRestyRetryConfig(t *testing.T) {
 	}
 }
 
-func TestRejectLateRestyRetryConfig(t *testing.T) {
-	for mode, opt := range map[string]httpcall.Option{
-		"普通": nil,
-		"集群": httpcall.OptCluster(httpcall.ClusterConfig{
-			BaseURLs: []string{"https://one.test", "https://two.test"},
-		}),
-	} {
-		for name, configure := range map[string]func(*resty.Client){
-			"次数":   func(r *resty.Client) { r.SetRetryCount(3) },
-			"负次数":  func(r *resty.Client) { r.SetRetryCount(-1) },
-			"追加条件": func(r *resty.Client) { r.AddRetryAfterErrorCondition() },
-		} {
-			t.Run(mode+"/"+name, func(t *testing.T) {
-				client := newTestClient(t, "late", opt)
-				defer client.Close()
-				configure(client.Resty())
-				defer func() {
-					if got := recover(); !strings.Contains(fmt.Sprint(got), "Resty retry") {
-						t.Fatalf("创建请求时应明确拒绝 Resty 重试配置: %v", got)
-					}
-				}()
-				client.Request(t.Context())
-			})
-		}
+func TestRequestSkipsRetryConfigCheck(t *testing.T) {
+	for mode, opt := range map[string]httpcall.Option{"普通": nil, "集群": twoNodeCluster()} {
+		t.Run(mode, func(t *testing.T) {
+			client := newTestClient(t, "orders", opt)
+			defer client.Close()
+			// 仅模拟旧调用方改写配置，验证创建请求不再触发 panic，不发送请求。
+			client.Resty().SetRetryCount(3)
+			ctx := t.Context()
+			if req := client.Request(ctx); req.Context() != ctx {
+				t.Fatal("请求未保留调用方上下文")
+			}
+		})
 	}
 }
 
