@@ -1,4 +1,4 @@
-// Package gormx 为 Repository 提供统一的主、从库会话依赖 Sessions 和通用查询辅助方法。
+// Package gormx 为 Repository 提供主从会话依赖 Sessions、单库会话依赖 SingleDBSessions 和通用查询辅助方法。
 //
 // 应用传入已有的会话获取函数；以下示例需导入标准库 context、
 // github.com/bpcoder16/pixiu/infra/gormx 和 gorm.io/gorm：
@@ -10,11 +10,17 @@
 //	    return count, err
 //	}
 //
-// Sessions 通常在组装 Repository 时创建并长期共用，构造不调用获取函数或连接数据库。
+// ClickHouse 或 SQLite 客户端读写共用一个入口，可用 client.DB 构造单库会话依赖。
+//
+//	sessions := gormx.NewSingleDBSessions(client.DB)
+//	var count int64
+//	err := sessions.DB(ctx).Table("events").Count(&count).Error
+//
+// 两种会话依赖通常在组装 Repository 时创建并长期共用，构造不调用获取函数或连接数据库。
 // 获取函数必须非 nil、并发安全，每次返回绑定当前 Context、没有历史查询条件的可用会话。
-// NewSessions 对 nil 获取函数 panic，MasterDB/SlaveDB 对 nil Context panic；零值 Sessions 不可用。
+// 两种构造函数对 nil 获取函数 panic，取会话时传入 nil Context 也会 panic。两种类型的零值均不可用。
 // 每次操作都会调用对应获取函数，不缓存请求 Context 或 GORM 查询会话。
-// 单库可给两个参数传入相同函数；从库选择及回退由具体客户端负责。
+// 主从模式下，从库选择及回退由具体客户端负责。
 // 写入和对一致性敏感的读取使用 MasterDB，可接受复制延迟的读取使用 SlaveDB。
 // 默认逻辑库由业务项目决定；本包不提供全局默认值、连接池生命周期、CRUD 或隐式事务传播。
 //

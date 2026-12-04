@@ -41,3 +41,26 @@ func (s *Sessions) SlaveDB(ctx context.Context) *gorm.DB {
 	}
 	return s.slaveDB(ctx)
 }
+
+// SingleDBSessions 保存读写共用的单库会话获取函数，不管理连接池。
+// 必须通过 NewSingleDBSessions 构造。
+type SingleDBSessions struct {
+	db func(context.Context) *gorm.DB
+}
+
+// NewSingleDBSessions 只保存依赖，不访问数据库。db 为 nil 时 panic。
+// db 须并发安全，每次返回绑定当前 Context、没有历史查询条件的可用会话。
+func NewSingleDBSessions(db func(context.Context) *gorm.DB) *SingleDBSessions {
+	if db == nil {
+		panic("gormx: session provider is required")
+	}
+	return &SingleDBSessions{db: db}
+}
+
+// DB 获取本次操作的会话。ctx 为 nil 时 panic。
+func (s *SingleDBSessions) DB(ctx context.Context) *gorm.DB {
+	if ctx == nil {
+		panic("gormx: nil context")
+	}
+	return s.db(ctx)
+}

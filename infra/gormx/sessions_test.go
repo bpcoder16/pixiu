@@ -24,6 +24,7 @@ func TestSessionsKeepRoutesAndRequestsIndependent(t *testing.T) {
 		}
 	}
 	sessions := gormx.NewSessions(provider(master), provider(slave))
+	single := gormx.NewSingleDBSessions(provider(newTestDB(t, "single")))
 	ready = true
 	for _, tc := range []struct {
 		name string
@@ -31,6 +32,7 @@ func TestSessionsKeepRoutesAndRequestsIndependent(t *testing.T) {
 	}{
 		{"master", sessions.MasterDB},
 		{"slave", sessions.SlaveDB},
+		{"single", single.DB},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -63,6 +65,8 @@ func TestSessionsRejectMissingDependenciesAndContext(t *testing.T) {
 		name string
 		run  func()
 	}{
+		{"nil single", func() { gormx.NewSingleDBSessions(nil) }},
+		{"nil single context", func() { gormx.NewSingleDBSessions(provider).DB(nil) }},
 		{"nil master", func() { gormx.NewSessions(nil, provider) }},
 		{"nil slave", func() { gormx.NewSessions(provider, nil) }},
 		{"nil master context", func() { gormx.NewSessions(provider, provider).MasterDB(nil) }},

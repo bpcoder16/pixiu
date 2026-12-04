@@ -103,7 +103,7 @@ func main() {
 | [`infra/mysqlx`](infra/mysqlx/doc.go) · [`infra/postgresqlx`](infra/postgresqlx/doc.go) | 管理连接池，通过 `MasterDB(ctx)` 和 `SlaveDB(ctx)` 显式选择主从会话 |
 | [`infra/clickhousex`](infra/clickhousex/doc.go) | 通过 `DB(ctx)` 统一读写，多个等价节点共享一个连接池，支持分批写入 |
 | [`infra/sqlitex`](infra/sqlitex/doc.go) | 打开 SQLite 文件或内存数据库，需要启用 cgo 并准备 C 编译器 |
-| [`infra/gormx`](infra/gormx/doc.go) | 向数据访问层注入主从会话，或在 LIKE 查询中按原文匹配关键词 |
+| [`infra/gormx`](infra/gormx/doc.go) | 向数据访问层注入主从或单库会话，或在 LIKE 查询中按原文匹配关键词 |
 | [`infra/schemamigrate`](infra/schemamigrate/doc.go) | 迁移显式登记的 GORM 模型，按记录数校准 SQL 种子数据 |
 | [`infra/redisx`](infra/redisx/doc.go) · [`infra/lrucache`](infra/lrucache/doc.go) | 连接单机 Redis，或使用有容量上限和 TTL 的进程内 LRU 缓存 |
 
