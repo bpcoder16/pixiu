@@ -1182,3 +1182,82 @@ func TestDefaultSummaryOmitsSignedURL(t *testing.T) {
 		})
 	}
 }
+
+func TestConfiguredHost(t *testing.T) {
+	for name, target := range map[string]httpcall.Option{
+		"baseURL": httpcall.OptBaseURL("https://example.test"),
+		"cluster": twoNodeCluster(),
+	} {
+		for _, tc := range []struct {
+			name, clientHost string
+			requestHost      *string
+			allowed          bool
+		}{
+			{"request", "", new("example.test:8080"), false},
+			{"client", "other.test", nil, false},
+			{"same", "", new("EXAMPLE.TEST"), true},
+			{"request wins", "other.test", new("example.test"), true},
+			{"empty fallback", "other.test", new(""), false},
+		} {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				var hooks, sent int
+				client := newTestClient(t, "host", target, httpcall.OptLogRequests(false), httpcall.OptResty(func(r *resty.Client) {
+					if tc.clientHost != "" {
+						r.SetHeader("Host", tc.clientHost)
+					}
+					r.SetPreRequestHook(func(_ *resty.Client, _ *http.Request) error {
+						hooks++
+						return nil
+					})
+					r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						sent++
+						return response(req, http.StatusOK), nil
+					}))
+				}))
+				defer client.Close()
+				req := client.Request(t.Context())
+				if tc.requestHost != nil {
+					req.SetHeader("Host", *tc.requestHost)
+				}
+				_, err := req.Get("/items")
+				if tc.allowed {
+					if err != nil || hooks != 1 || sent != 1 {
+						t.Fatalf("matching host: hooks=%d sent=%d err=%v", hooks, sent, err)
+					}
+				} else if err == nil || !strings.Contains(err.Error(), "overriding the request host") || hooks != 0 || sent != 0 || req.Attempt != 1 {
+					t.Fatalf("host override: attempts=%d hooks=%d sent=%d err=%v", req.Attempt, hooks, sent, err)
+				}
+			})
+		}
+	}
+}
+
+func TestAbsoluteURLCustomHost(t *testing.T) {
+	var host string
+	client := newTestClient(t, "absolute", httpcall.OptResty(func(r *resty.Client) {
+		r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			host = req.Host
+			return response(req, http.StatusOK), nil
+		}))
+	}))
+	defer client.Close()
+	_, err := client.Request(t.Context()).SetHeader("Host", "virtual.test").Get("https://example.test/items")
+	if err != nil || host != "virtual.test" {
+		t.Fatalf("host=%q err=%v", host, err)
+	}
+}
+
+func TestClusterRetryChecksHostAgainstNewNode(t *testing.T) {
+	var sent []string
+	client := newTestClient(t, "retry-host", twoNodeCluster(), httpcall.OptResty(func(r *resty.Client) {
+		r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			sent = append(sent, req.URL.Host)
+			return response(req, http.StatusServiceUnavailable), nil
+		}))
+	}))
+	defer client.Close()
+	_, err := client.Request(t.Context()).SetHeader("Host", "example.test").Get("/items")
+	if err == nil || !strings.Contains(err.Error(), "overriding the request host") || len(sent) != 1 || sent[0] != "example.test" {
+		t.Fatalf("retry must reject the previous node's Host: sent=%v err=%v", sent, err)
+	}
+}

@@ -147,7 +147,7 @@ func (c *cluster) start(r *resty.Client) {
 	r.SetRetryCount(1)
 	r.RetryConditions = []resty.RetryConditionFunc{c.retry}
 	r.OnBeforeRequest(c.route)
-	// 唯一节点被摘除时总会立即重置，没有需要定期探测的节点。
+	// 单节点不参与摘除和恢复。
 	if len(c.nodes) == 1 {
 		return
 	}
@@ -181,6 +181,9 @@ func (c *cluster) excluded(n *clusterNode) (uint64, bool) {
 
 // 清空黑名单时使所有在途结果失效，避免旧请求再次摘除刚恢复的节点。
 func (c *cluster) fail(ctx context.Context, n *clusterNode, version uint64) {
+	if len(c.nodes) == 1 {
+		return
+	}
 	c.mu.Lock()
 	if n.version != version || n.down {
 		c.mu.Unlock()
@@ -262,6 +265,9 @@ func (c *cluster) route(client *resty.Client, req *resty.Request) error {
 	state.responseRead = false
 	// 后续构造失败时，日志应使用本轮选址，不能回退到上次请求或 curl 的地址。
 	req.RawRequest = nil
+	if err := checkHost(client, req, state.current.base.Host); err != nil {
+		return err
+	}
 	req.URL = state.current.prefix + strings.TrimPrefix(req.URL, "/")
 	if tr, ok := client.GetClient().Transport.(*http.Transport); ok && tr.MaxConnsPerHost > 0 {
 		// 拨号回调可能晚于本次尝试结束，每次使用独立标记，避免影响下一节点。
@@ -297,7 +303,10 @@ func (c *cluster) retry(resp *resty.Response, err error) bool {
 	}
 	switch resp.StatusCode() {
 	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		// 网关错误可能只影响一个接口，允许切换但保留节点。
+		// 网关状态码不摘除节点。若响应处理失败，保留本次响应和原始错误。
+		if err != nil {
+			return false
+		}
 	default:
 		if !retryableTransportError(resp, err) {
 			return false
@@ -318,9 +327,9 @@ func (c *cluster) retry(resp *resty.Response, err error) bool {
 	if state.next == nil {
 		return false
 	}
-	// 普通响应即使读取失败也由 Resty 关闭，只有未解析的流式响应需要在切换前关闭。
-	if err == nil && !state.responseRead && resp.RawResponse != nil {
-		_ = resp.RawResponse.Body.Close()
+	// 普通响应由 Resty 关闭，仅在确定换节点时关闭被丢弃的流式响应。
+	if err == nil && !state.responseRead && resp.RawBody() != nil {
+		_ = resp.RawBody().Close()
 	}
 	return true
 }

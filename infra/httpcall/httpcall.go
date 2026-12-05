@@ -21,6 +21,7 @@ type Client struct {
 	durationPrefix string        // 请求耗时汇总的字段前缀，格式为 HttpCall_<实例名>。
 	resty          *resty.Client // 同一实例的请求共享底层客户端和连接池。
 	baseURL        string        // 普通模式的基地址，构造完成后用于检查 Resty 地址是否被改写。
+	baseHost       string        // 普通模式下基地址的主机和端口，供发送前核对。
 	requireTarget  bool          // 为 true 时，构造客户端必须指定基地址或集群。
 	logRequests    bool          // 控制调用结果日志，关闭后仍统计耗时。
 	logDetails     bool          // 在结果日志中包含完整 URL、请求和响应头及可读取的正文。
@@ -45,11 +46,13 @@ func OptBaseURL(address string) Option {
 		if c.configErr != nil {
 			return
 		}
-		if _, _, err := parseBaseURL(address); err != nil {
+		base, _, err := parseBaseURL(address)
+		if err != nil {
 			c.configErr = err
 			return
 		}
 		c.baseURL = address
+		c.baseHost = base.Host
 	}
 }
 
@@ -119,6 +122,21 @@ func (c *Client) checkTarget(r *resty.Client, req *resty.Request) error {
 		if c.baseURL != "" && req.URL != "" {
 			req.URL = "/" + req.URL
 		}
+	}
+	if c.baseURL != "" {
+		return checkHost(r, req, c.baseHost)
+	}
+	return nil
+}
+
+// Resty 此时尚未合并请求头，校验时优先取请求级的非空 Host。
+func checkHost(client *resty.Client, req *resty.Request, host string) error {
+	value := req.Header.Get("Host")
+	if value == "" {
+		value = client.Header.Get("Host")
+	}
+	if value != "" && !strings.EqualFold(value, host) {
+		return errors.New("httpcall: overriding the request host is not allowed")
 	}
 	return nil
 }

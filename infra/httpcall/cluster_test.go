@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -636,9 +637,11 @@ func TestClusterRetryClosesBodyOnce(t *testing.T) {
 		name   string
 		stream bool
 		broken bool
+		limit  bool
 	}{
 		{name: "普通响应"},
 		{name: "读取中断", broken: true},
+		{name: "限长读取中断", broken: true, limit: true},
 		{name: "流式响应", stream: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -662,15 +665,79 @@ func TestClusterRetryClosesBodyOnce(t *testing.T) {
 				}))
 			}))
 			defer client.Close()
-			resp, err := client.Request(t.Context()).SetDoNotParseResponse(tc.stream).Get("/items")
+			req := client.Request(t.Context()).SetDoNotParseResponse(tc.stream)
+			if tc.limit {
+				req.SetDebug(true).SetResponseBodyLimit(2)
+			}
+			resp, err := req.Get("/items")
 			if err != nil || resp.StatusCode() != 200 {
 				t.Fatalf("应切换到第二个节点: resp=%v err=%v", resp, err)
 			}
 			if tc.stream {
+				if last.closes != 0 {
+					t.Fatal("最终流式响应应由调用方关闭")
+				}
 				_ = resp.RawBody().Close()
 			}
 			if first.closes != 1 || last.closes != 1 {
 				t.Fatalf("响应体应各关闭一次: first=%d last=%d", first.closes, last.closes)
+			}
+		})
+	}
+}
+
+func TestClusterGatewayProcessingError(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		status         int
+		stream, output bool
+		want           error
+	}{
+		{"流式响应日志失败", 502, true, false, io.ErrUnexpectedEOF},
+		{"普通响应日志失败", 503, false, false, errors.New("响应日志失败")},
+		{"输出文件创建失败", 503, false, true, nil},
+		{"响应超限", 504, false, false, resty.ErrResponseBodyTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &countedBody{Reader: strings.NewReader("busy")}
+			var attempts int
+			client := newTestClient(t, "orders", twoNodeCluster(), httpcall.OptResty(func(r *resty.Client) {
+				r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					attempts++
+					res := response(req, tc.status)
+					res.Body = body
+					return res, nil
+				}))
+				if !tc.output && tc.want != resty.ErrResponseBodyTooLarge {
+					r.SetDebug(true).OnResponseLog(func(*resty.ResponseLog) error { return tc.want })
+				}
+			}))
+			defer client.Close()
+			req := client.Request(t.Context()).SetDoNotParseResponse(tc.stream)
+			if tc.output {
+				req.SetOutput(t.TempDir()) // 目录不能作为输出文件打开。
+			} else if tc.want == resty.ErrResponseBodyTooLarge {
+				req.SetResponseBodyLimit(2)
+			}
+			resp, err := req.Get("/items")
+			if attempts != 1 || resp == nil || resp.StatusCode() != tc.status {
+				t.Fatalf("应保留首次响应: attempts=%d resp=%v err=%v", attempts, resp, err)
+			}
+			if tc.output {
+				if _, ok := errors.AsType[*fs.PathError](err); !ok {
+					t.Fatalf("应返回文件创建错误: %v", err)
+				}
+			} else if !errors.Is(err, tc.want) {
+				t.Fatalf("应保留原始错误: %v", err)
+			}
+			if tc.stream || tc.output {
+				if body.closes != 0 {
+					t.Fatal("不应提前关闭返回给调用方的响应体")
+				}
+				_ = resp.RawBody().Close()
+			}
+			if body.closes != 1 {
+				t.Fatalf("响应体关闭了 %d 次", body.closes)
 			}
 		})
 	}
