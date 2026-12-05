@@ -3,6 +3,7 @@ package httpcall
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -37,7 +38,8 @@ func OptRequireConfiguredTarget() Option {
 	return func(c *Client) { c.requireTarget = true }
 }
 
-// OptBaseURL 设置普通客户端的 HTTP(S) 基地址，可包含路径前缀。请求仅接受相对路径，不能与 OptCluster 同用。
+// OptBaseURL 设置 HTTP(S) 基地址，可包含路径前缀，不能与 OptCluster 同用。
+// 请求只接受相对路径，遇到重定向时直接返回原响应。
 func OptBaseURL(address string) Option {
 	return func(c *Client) {
 		if c.configErr != nil {
@@ -128,6 +130,10 @@ func validRetryConfig(r *resty.Client) bool {
 		len(r.RetryHooks) == 0 && r.RetryAfter == nil && !r.RetryResetReaders
 }
 
+func stopRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 // New 创建下游客户端。默认每次 HTTP 尝试最长 60 秒，只有集群模式可切换一次节点。
 // 配置无效时返回错误。调用方回调的 panic 原样传播。
 func New(name string, opts ...Option) (*Client, error) {
@@ -169,6 +175,10 @@ func New(name string, opts ...Option) (*Client, error) {
 		}
 		c.resty.SetBaseURL(c.baseURL)
 		c.baseURL = c.resty.BaseURL // 保存 Resty 移除末尾斜杠后的值。
+	}
+	// net/http 跟随重定向时不会重新执行 Resty 的选址和签名回调。
+	if c.baseURL != "" || c.cluster != nil {
+		c.resty.GetClient().CheckRedirect = stopRedirect
 	}
 	// 在业务前置回调之后、Resty 拼接 URL 之前统一检查基地址和请求目标。
 	c.resty.OnBeforeRequest(c.checkTarget)

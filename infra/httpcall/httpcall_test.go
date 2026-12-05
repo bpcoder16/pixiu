@@ -495,6 +495,50 @@ func TestRetryPreparationFailureLogsLastURLAndCurrentDetails(t *testing.T) {
 	}
 }
 
+func TestRedirectPolicyByTarget(t *testing.T) {
+	const location = "https://other.test/final"
+	for _, tc := range []struct {
+		name   string
+		opt    httpcall.Option
+		target string
+	}{
+		{"完整地址", nil, "https://example.test/start"},
+		{"基地址", httpcall.OptBaseURL("https://example.test"), "/start"},
+		{"集群", twoNodeCluster(), "/start"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls, redirects int
+			client := newTestClient(t, "orders", tc.opt, httpcall.OptResty(func(r *resty.Client) {
+				r.GetClient().CheckRedirect = func(*http.Request, []*http.Request) error {
+					redirects++
+					return nil
+				}
+				r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					calls++
+					if calls == 1 {
+						res := response(req, http.StatusTemporaryRedirect)
+						res.Header.Set("Location", location)
+						return res, nil
+					}
+					return response(req, http.StatusOK), nil
+				}))
+			}))
+			defer client.Close()
+			resp, err := client.Request(t.Context()).SetBody("order").Post(tc.target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.opt == nil {
+				if calls != 2 || redirects != 1 || resp.StatusCode() != http.StatusOK {
+					t.Fatalf("未指定下游时应保留自定义策略: calls=%d redirects=%d status=%d", calls, redirects, resp.StatusCode())
+				}
+			} else if calls != 1 || redirects != 0 || resp.StatusCode() != http.StatusTemporaryRedirect || resp.Header().Get("Location") != location {
+				t.Fatalf("指定下游后应原样返回重定向响应: calls=%d redirects=%d status=%d", calls, redirects, resp.StatusCode())
+			}
+		})
+	}
+}
+
 func TestLogDetailsFinalURLAfterRedirect(t *testing.T) {
 	buf := captureLogs(t)
 	client := newTestClient(t, "inventory",

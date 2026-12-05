@@ -142,24 +142,18 @@ func newClusterNode(base *url.URL, port string) *clusterNode {
 	}
 }
 
-func stopRedirect(*http.Request, []*http.Request) error {
-	return http.ErrUseLastResponse
-}
-
 func (c *cluster) start(r *resty.Client) {
 	// Resty 重试次数为 0 时跳过条件回调。即使禁用切换，也需要回调登记故障。
 	r.SetRetryCount(1)
 	r.RetryConditions = []resty.RetryConditionFunc{c.retry}
 	r.OnBeforeRequest(c.route)
-	client := r.GetClient()
-	client.CheckRedirect = stopRedirect
 	// 唯一节点被摘除时总会立即重置，没有需要定期探测的节点。
 	if len(c.nodes) == 1 {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c.cancel = cancel
-	transport := client.Transport
+	transport := r.GetClient().Transport
 	c.monitor.Go(func() {
 		c.runChecks(ctx, transport)
 	})
