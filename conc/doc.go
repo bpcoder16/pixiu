@@ -1,6 +1,15 @@
 // Package conc 编排单次调用中的并发任务。
 //
-// 典型调用：
+// ForEach 用于有界并发地原地处理切片，不创建逐项报告。参数有效时空切片直接成功。
+// 回调失败时取消同批其他工作，等待已启动的回调结束。回调应响应取消，已写入的元素不会回滚。
+//
+//	values := []int{1, 2, 3}
+//	err := conc.ForEach(ctx, values, 2, func(ctx context.Context, value *int) error {
+//		*value *= 2
+//		return nil
+//	})
+//
+// RunNamed 用于按名称汇总独立任务的结果和耗时。典型调用：
 //
 //	package main
 //

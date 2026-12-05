@@ -69,7 +69,7 @@ func main() {
 | --- | --- |
 | [`logit`](logit/doc.go) | 输出文本或有序 JSON 日志，按级别分流，关联请求字段和下游耗时 |
 | [`rotatefile`](rotatefile/doc.go) | 按小时或按天轮转文件，通过固定软链接访问当前文件 |
-| [`conc`](conc/doc.go) | 并发执行一组具名任务，按名称收集结果和错误 |
+| [`conc`](conc/doc.go) | 有界并发遍历切片，或按名称汇总并发任务的结果和错误 |
 | [`lifecycle`](lifecycle/doc.go) | 在统一的超时预算内，按登记的逆序关闭资源 |
 | [`moneyx`](moneyx/doc.go) · [`percentx`](percentx/doc.go) | 精确换算金额和百分比，例如 `YuanToCent("19.90")` 得到 1990 分，`Parse("10.01%")` 得到 1001 个万分之一 |
 | [`jsonx`](jsonx/doc.go) | 解码流中的首个 JSON 值，保留解码期间遇到的底层读取错误 |
