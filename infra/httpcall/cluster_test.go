@@ -282,6 +282,34 @@ func TestClusterPoolWaitTimeout(t *testing.T) {
 	check("/next", "B", 1)
 }
 
+func TestSingleNodeTransportFailure(t *testing.T) {
+	logs := captureLogs(t)
+	var calls int
+	client := newTestClient(t, "orders", httpcall.OptCluster(httpcall.ClusterConfig{
+		BaseURLs: []string{"https://one.test/api"},
+	}), httpcall.OptResty(func(r *resty.Client) {
+		r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			calls++
+			if req.URL.String() != "https://one.test/api/items" {
+				t.Errorf("单节点选址错误: %s", req.URL)
+			}
+			return nil, io.EOF
+		}))
+	}))
+	defer client.Close()
+	stderr := captureStderr(t, func() {
+		if _, err := client.Request(t.Context()).Get("/items"); !errors.Is(err, io.EOF) {
+			t.Errorf("单节点应保留传输错误: %v", err)
+		}
+	})
+	if calls != 1 || stderr != "" {
+		t.Fatalf("单节点应只发送一次且无重试诊断: calls=%d stderr=%q", calls, stderr)
+	}
+	if got := records(t, logs); len(got) != 1 || got[0]["msg"] != "HttpCall" || got[0]["level"] != "ERROR" {
+		t.Fatalf("单节点故障应只记录一次调用结果: %v", got)
+	}
+}
+
 func TestClusterSingleAttemptStillExcludesFailedNode(t *testing.T) {
 	var hosts []string
 	client := newTestClient(t, "orders", httpcall.OptCluster(httpcall.ClusterConfig{

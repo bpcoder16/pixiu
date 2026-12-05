@@ -64,7 +64,7 @@
 //	    if err != nil {
 //	        return err
 //	    }
-//	    if resp.IsError() {
+//	    if !resp.IsSuccess() {
 //	        return fmt.Errorf("inventory: HTTP %d", resp.StatusCode())
 //	    }
 //	    return nil
@@ -182,9 +182,10 @@
 // 多节点默认在符合切换条件时立即换到另一个可用节点，最多切换一次。第二次失败直接返回，仍登记传输故障。
 // 标准 *http.Transport 设置 MaxConnsPerHost 后，等待池内连接超时可换节点，但不摘除原节点。
 // 单节点集群不切换、不摘除节点，不重置黑名单，也不启动后台探测。
+// 单节点集群不进入 Resty 重试流程，也不产生该流程的诊断日志，调用结果日志不变。
 // 多节点集群默认每 60 秒探测已摘除节点，默认 TCP，设置 HealthPath 时只接受 HTTP GET 2xx。
 // 最后一个节点被摘除时立即清空黑名单，每次请求仍会跳过已尝试的节点。
-// 多节点设置 DisableRetry 后，所有请求只尝试一次，仍轮询、摘除和探测节点。
+// 多节点设置 DisableRetry 后，所有请求只尝试一次，仍轮询、登记故障并探测已摘除的节点。
 // 同一客户端的所有 HTTP 方法共用这项配置。无法保证幂等的写入可使用独立客户端。
 //
 //	writer, err := httpcall.New("orders-write", httpcall.OptCluster(httpcall.ClusterConfig{
@@ -201,6 +202,8 @@
 // 发送流式请求前请勿对同一请求调用 GenerateCurlCommand()。
 // Resty 预处理可能提前消费请求体，导致集群无法识别原始流并在故障时重放请求。
 // 切换节点时，客户端关闭被丢弃的响应体。最终返回的流式响应体由调用方关闭。
+// OnResponseLog 仅用于记录日志。请在回调内处理日志写入错误，避免直接返回或包装
+// io.ErrUnexpectedEOF、超时等传输类错误。否则可能误摘除节点或重放请求，尤其是流式响应。
 // OnResponseLog 返回错误或 SetOutput 创建文件失败时，若原始响应体仍未关闭，也由调用方关闭。
 // 业务 OnAfterResponse 回调返回错误时不重试。
 // 标准 JSON/XML 解码错误不会摘除节点。自定义解码器对空响应返回传输类错误时，可能触发摘除和重试。

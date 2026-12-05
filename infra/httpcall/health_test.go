@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func TestSingleNodeSkipsExclusionAndMonitor(t *testing.T) {
+func TestSingleNodeSkipsRetryAndMonitor(t *testing.T) {
 	client, err := New("single", OptCluster(ClusterConfig{
 		BaseURLs: []string{"https://one.test/api"},
 	}))
@@ -16,16 +16,11 @@ func TestSingleNodeSkipsExclusionAndMonitor(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	if !client.cluster.cfg.DisableRetry {
-		t.Fatal("单节点应自动禁用换节点重试")
+	if client.resty.RetryCount != 0 || len(client.resty.RetryConditions) != 0 {
+		t.Fatal("单节点不应启用 Resty 重试或登记故障回调")
 	}
 	if client.cluster.cancel != nil {
 		t.Fatal("单节点不应启动探测任务")
-	}
-	node := client.cluster.nodes[0]
-	client.cluster.fail(t.Context(), node, 0)
-	if version, down := client.cluster.excluded(node); down || version != 0 {
-		t.Fatal("单节点故障不应摘除节点或重置集群")
 	}
 }
 

@@ -74,9 +74,6 @@ func newCluster(name string, cfg ClusterConfig) (*cluster, error) {
 	if len(cfg.BaseURLs) == 0 || cfg.CheckInterval < 0 || cfg.CheckTimeout < 0 {
 		return nil, errors.New("httpcall: invalid cluster configuration")
 	}
-	if len(cfg.BaseURLs) == 1 {
-		cfg.DisableRetry = true
-	}
 	if cfg.CheckInterval == 0 {
 		cfg.CheckInterval = time.Minute
 	}
@@ -143,14 +140,13 @@ func newClusterNode(base *url.URL, port string) *clusterNode {
 }
 
 func (c *cluster) start(r *resty.Client) {
-	// Resty 重试次数为 0 时跳过条件回调。即使禁用切换，也需要回调登记故障。
-	r.SetRetryCount(1)
-	r.RetryConditions = []resty.RetryConditionFunc{c.retry}
 	r.OnBeforeRequest(c.route)
-	// 单节点不参与摘除和恢复。
 	if len(c.nodes) == 1 {
 		return
 	}
+	// 多节点即使禁用切换，也需要 Resty 的重试条件回调登记故障。
+	r.SetRetryCount(1)
+	r.RetryConditions = []resty.RetryConditionFunc{c.retry}
 	ctx, cancel := context.WithCancel(context.Background())
 	c.cancel = cancel
 	transport := r.GetClient().Transport
@@ -181,9 +177,6 @@ func (c *cluster) excluded(n *clusterNode) (uint64, bool) {
 
 // 清空黑名单时使所有在途结果失效，避免旧请求再次摘除刚恢复的节点。
 func (c *cluster) fail(ctx context.Context, n *clusterNode, version uint64) {
-	if len(c.nodes) == 1 {
-		return
-	}
 	c.mu.Lock()
 	if n.version != version || n.down {
 		c.mu.Unlock()
