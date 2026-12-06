@@ -13,9 +13,9 @@ Pixiu 采用 [Apache License 2.0](LICENSE)。本文列出 [Pixiu v1.0.0](README.
 
 ## Go 直接依赖
 
-以下 34 个模块与 [go.mod](go.mod) 中的直接依赖一一对应，包含测试直接使用的模块。每项列出模块根许可证、对应版本的署名来源和主要用途。个别源文件、数据和上游示例另有许可，详见[附加许可与署名](#附加许可与署名)。
+以下 36 个模块与 [go.mod](go.mod) 中的直接依赖一一对应，包含测试直接使用的模块。每项列出模块根许可证、对应版本的署名来源和主要用途。个别源文件、数据和上游示例另有许可，详见[附加许可与署名](#附加许可与署名)。
 
-### HTTP、WebSocket 和 JWT
+### HTTP、gRPC、WebSocket 和 JWT
 
 | Go 模块 | 版本 | 根许可证及上游署名 | 在 Pixiu 中的用途 |
 | --- | --- | --- | --- |
@@ -25,6 +25,8 @@ Pixiu 采用 [Apache License 2.0](LICENSE)。本文列出 [Pixiu v1.0.0](README.
 | `github.com/gorilla/websocket` | `v1.5.3` | BSD-2-Clause · [2013 The Gorilla WebSocket Authors](https://github.com/gorilla/websocket/blob/v1.5.3/LICENSE) | WebSocket 握手与读写 |
 | `github.com/swaggo/swag` | `v1.16.6` | MIT · [2017 Eason Lin](https://github.com/swaggo/swag/blob/v1.16.6/license) | `with_openapi` 构建中的文档注册与读取 |
 | `golang.org/x/net` | `v0.63.0` | BSD-3-Clause · [2009 The Go Authors](https://github.com/golang/net/blob/v0.63.0/LICENSE) | Gin CORS 中间件的 HTTP 头字段校验 |
+| `google.golang.org/grpc` | `v1.85.0` | Apache-2.0 · [2014 gRPC authors](https://github.com/grpc/grpc-go/blob/v1.85.0/NOTICE.txt) | gRPC 服务端及互操作测试协议 |
+| `google.golang.org/protobuf` | `v1.36.12` | BSD-3-Clause · [2018 The Go Authors](https://github.com/protocolbuffers/protobuf-go/blob/v1.36.12/LICENSE) | Protobuf 名称校验和测试消息编解码 |
 
 ### 配置、缓存和调度
 
