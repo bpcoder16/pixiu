@@ -192,8 +192,10 @@ func checkHealth() error {
 2. **请求期间复用客户端。** 每次 HTTP 调用都用 `Request(ctx)` 创建新请求。多个独立任务从同一父上下文派生时，可用 `logit.NewContextScope` 隔离可变日志字段，用 `logit.NewDurationScope` 单独计时。
 3. **退出时先停收，再回收资源。** `apprun` 通过 `Stop` 启动排空，`Wait(ctx)` 返回 nil 才确认完成。超时取消后，业务回调可能还在运行。确认资源不再被使用后，由所有者调用对应包的 `CloseAll`，独立 `New` 创建的客户端由创建者关闭。使用 `lifecycle.Stack` 时先登记日志关闭函数，让日志最后关闭。
 
-### HTTP 重试和日志
+### HTTP 连接池、重试和日志
 
+- 默认客户端通过 TLS 协商 HTTP/2 或 HTTP/1.1，明文 HTTP 默认使用 HTTP/1.1。`MaxConnsPerHost` 限制每个目标的物理连接总数。设为 `1` 时，HTTP/1.1 请求依次使用连接，HTTP/2 可在同一连接上并发处理多个请求。
+- 普通和详细日志均使用 `downstream_details.response_proto` 记录最后一次尝试的实际响应协议（如 `HTTP/1.1`、`HTTP/2.0`）。该次未收到响应时为空字符串。
 - 普通 HTTP 客户端默认只尝试一次。集群模式下，各 HTTP 方法都可能换节点重试一次。非幂等写入请使用配置了 `DisableRetry: true` 的独立客户端。不要额外配置 Resty 重试策略。
 - 先检查 Go 错误，再按最终 HTTP 状态码判断结果。Resty v2.17.2 在重试时可能复用 `SetError` 目标，导致 `resp.Error()` 保留前一次响应的字段。需要准确的错误内容时，请将最终的 JSON 错误正文 `resp.Body()` 解码到新对象，并检查解码错误。[重试与响应处理](infra/httpcall/doc.go)
 - HTTP 详情日志可能包含原始请求头和正文。Redis 慢调用和错误日志默认包含命令参数，可用 `OmitLogArgs: true` 省略。文件日志使用绝对路径，可将 `rotatefile.New` 创建的文件交给 `logit.NewWriter`。

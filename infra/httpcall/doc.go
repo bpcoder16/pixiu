@@ -44,8 +44,10 @@
 // 客户端在拼接 URL 前检查基地址，发现改动时返回错误，不发送请求。
 // 省略 SetTimeout 时，每次 HTTP 尝试最长 60 秒。
 // 连接池示例数值应按下游负载调整，所有上限按该客户端的 Transport 分别计算。
-// 空闲连接上限不限制使用中的连接；达到每目标总连接上限时，新请求等待可用连接，
-// 等待受请求 context 和客户端超时约束。空闲超时按每条连接单独计时。
+// 默认客户端通过 TLS 协商 HTTP/2 或 HTTP/1.1，明文 HTTP 默认使用 HTTP/1.1。
+// MaxConnsPerHost 限制每个目标的物理连接总数。设为 1 时，HTTP/1.1 请求依次使用连接，
+// HTTP/2 可在同一连接上并发处理多个请求。等待可用连接受请求 context 和客户端超时约束。
+// 空闲连接上限仅约束空闲连接，空闲超时按每条连接单独计时。
 // 普通模式只发起一次调用。所有模式均禁止配置 Resty 重试次数、等待、条件、
 // 回调和读取器重置。通过 OptResty 配置时，New、NewNamed 和 NewDefault 均返回错误。
 // 重试配置仅在构造时校验。不得替换内部重试条件或向单次请求追加重试条件。
@@ -240,7 +242,8 @@
 // 请求 context 可设置更短的截止时间，但不能放宽单次尝试的上限。
 // 集群切换时，整次调用可能超过单次尝试上限。需要总截止时间时为请求 context 设置超时。
 // 每次调用通过 logit 记录统一的 downstream_type、downstream_duration_ms、
-// downstream_id 和 downstream_details；details 固定包含 method、attempt、url、status、err，
+// downstream_id 和 downstream_details。details 固定包含 method、attempt、url、status、response_proto、err。
+// response_proto 取最后一次尝试的实际响应协议（如 HTTP/1.1、HTTP/2.0），该次未收到响应时为空字符串。
 // 缺值时字符串为 ""、数字为 0；attempt 为实际尝试次数。
 // 默认摘要 URL 仅含协议、主机和路径；无法解析或为不透明 URI 时留空。err 仅给出错误类别。
 // 显式开启详情时保留完整初始 URL 和错误原文。
@@ -254,7 +257,7 @@
 // 创建请求和预生成 curl 不启动计时；执行前被拒绝的无效请求或 SRV 解析错误记零耗时。
 // 计时信息不引用 Request，集群模式另在请求 context 中记录本次节点选择。
 // OptLogDetails 默认关闭；开启后还会记录双方 Header、可读取的 Body、最终 URL、
-// 响应状态文本、HTTP 协议和 Content-Length。不会读取业务接管的响应流；缺值用
+// 响应状态文本和 Content-Length。不会读取业务接管的响应流；缺值用
 // 空对象、空字符串或 0，未知的 Content-Length 保留 -1。详细内容不脱敏或截断，
 // 可能包含凭据和大量数据，应保护日志存储与收集链路。
 // 没有本轮响应的准备失败或 panic 使用当前请求 Header，不记录旧 RawRequest 的 Header 和 Body。

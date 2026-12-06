@@ -3,10 +3,12 @@ package httpcall_test
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
@@ -175,7 +177,7 @@ func TestRequestMethodsAndUnifiedLog(t *testing.T) {
 		if details["attempt"] != float64(1) {
 			t.Errorf("第 %d 条尝试次数: %v", i, details["attempt"])
 		}
-		if len(details) != 5 || details["err"] != "" {
+		if len(details) != 6 || details["err"] != "" {
 			t.Errorf("第 %d 条详情字段不完整: %v", i, details)
 		}
 		if _, old := log["method"]; old {
@@ -286,6 +288,38 @@ func TestOptLogRequestsKeepsDurationAndRestyDiagnostics(t *testing.T) {
 		if _, ok := logs[0][key].(float64); !ok {
 			t.Errorf("缺少下游耗时 %q: %v", key, logs[0])
 		}
+	}
+}
+
+func TestResponseProtocolLog(t *testing.T) {
+	for _, proto := range []string{"HTTP/1.1", "HTTP/2.0"} {
+		t.Run(proto, func(t *testing.T) {
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			server.EnableHTTP2 = proto == "HTTP/2.0"
+			server.StartTLS()
+			defer server.Close()
+
+			buf := captureLogs(t)
+			roots := server.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+			for _, detailed := range []bool{false, true} {
+				buf.Reset()
+				client := newTestClient(t, "orders", httpcall.OptLogDetails(detailed),
+					httpcall.OptResty(func(r *resty.Client) {
+						r.SetTLSClientConfig(&tls.Config{RootCAs: roots})
+					}))
+				defer client.Close()
+				resp, err := client.Request(t.Context()).Get(server.URL)
+				if err != nil || resp.Proto() != proto {
+					t.Fatalf("期望协商 %s，响应 %v，错误 %v", proto, resp, err)
+				}
+				details := downstreamDetails(t, records(t, buf)[0])
+				if details["response_proto"] != proto {
+					t.Errorf("logDetails=%t，期望记录 %s，得到 %v", detailed, proto, details)
+				}
+			}
+		})
 	}
 }
 
@@ -667,7 +701,7 @@ func TestHTTPStatusAndTransportError(t *testing.T) {
 	if logs[1]["level"] != "ERROR" || downstreamDetails(t, logs[1])["err"] != "transport error" {
 		t.Fatalf("传输错误日志: %v", logs[1])
 	}
-	if details := downstreamDetails(t, logs[1]); len(details) != 5 || details["status"] != float64(0) {
+	if details := downstreamDetails(t, logs[1]); len(details) != 6 || details["status"] != float64(0) || details["response_proto"] != "" {
 		t.Fatalf("传输错误未包含固定状态字段: %v", details)
 	}
 }
@@ -682,9 +716,13 @@ func TestClusterDurationIncludesBothAttemptsAndLogsOnce(t *testing.T) {
 			hosts = append(hosts, req.URL.Host)
 			time.Sleep(15 * time.Millisecond)
 			if len(hosts) == 1 {
-				return response(req, http.StatusServiceUnavailable), nil
+				resp := response(req, http.StatusServiceUnavailable)
+				resp.Proto = "HTTP/1.1"
+				return resp, nil
 			}
-			return response(req, http.StatusOK), nil
+			resp := response(req, http.StatusOK)
+			resp.Proto = "HTTP/2.0"
+			return resp, nil
 		}))
 		if _, err := client.Request(t.Context()).Get("/items"); err != nil {
 			t.Fatal(err)
@@ -692,6 +730,9 @@ func TestClusterDurationIncludesBothAttemptsAndLogsOnce(t *testing.T) {
 		logs := records(t, buf)
 		if strings.Join(hosts, ",") != "example.test,backup.test" || len(logs) != 1 {
 			t.Fatalf("实际访问节点 %v，日志 %d 条", hosts, len(logs))
+		}
+		if downstreamDetails(t, logs[0])["response_proto"] != "HTTP/2.0" {
+			t.Fatalf("应记录最终响应的协议: %v", logs[0])
 		}
 		if downstreamDetails(t, logs[0])["attempt"] != float64(2) || logs[0][logit.DownstreamDurationMSKey] != float64(30) {
 			t.Fatalf("应统计两次请求耗时且不额外退避: %v", logs[0])
@@ -721,7 +762,7 @@ func TestInvalidRequestAndPanicAreLogged(t *testing.T) {
 		t.Fatalf("无效请求和 panic 应各记录一条 Error: %v", logs)
 	}
 	for i, log := range logs {
-		if details := downstreamDetails(t, log); len(details) != 5 {
+		if details := downstreamDetails(t, log); len(details) != 6 || details["response_proto"] != "" {
 			t.Errorf("第 %d 条错误日志详情字段不完整: %v", i, details)
 		}
 	}

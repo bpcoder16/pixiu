@@ -112,15 +112,18 @@ func (c *Client) recordDuration(req *resty.Request) time.Duration {
 func (c *Client) log(req *resty.Request, level logit.Level, resp *resty.Response, err error, duration time.Duration) {
 	ctx := req.Context()
 	status := 0
+	proto := ""
 	if resp != nil {
 		status = resp.StatusCode()
+		proto = resp.Proto()
 	}
 	details := map[string]any{
-		"method":  req.Method,
-		"attempt": req.Attempt,
-		"url":     requestURL(req, c.logDetails),
-		"status":  status,
-		"err":     resultError(err, c.logDetails),
+		"method":         req.Method,
+		"attempt":        req.Attempt,
+		"url":            requestURL(req, c.logDetails),
+		"status":         status,
+		"response_proto": proto,
+		"err":            resultError(err, c.logDetails),
 	}
 	if c.cluster != nil && req.Attempt > 0 {
 		if state, ok := ctx.Value(routeKey{}).(*requestRoute); ok {
@@ -159,13 +162,11 @@ func appendHTTPDetails(details map[string]any, req *resty.Request, resp *resty.R
 	responseBody := ""
 	finalURL := ""
 	statusText := ""
-	proto := ""
 	responseContentLength := int64(0)
 	if resp != nil {
 		responseHeaders = resp.Header().Clone()
 		responseBody = string(resp.Body())
 		statusText = resp.Status()
-		proto = resp.Proto()
 		if raw := resp.RawResponse; raw != nil {
 			responseContentLength = raw.ContentLength
 			if raw.Request != nil && raw.Request.URL != nil {
@@ -181,7 +182,6 @@ func appendHTTPDetails(details map[string]any, req *resty.Request, resp *resty.R
 	details["request_content_length"] = requestContentLength
 	details["request_body"] = requestBody
 
-	details["response_proto"] = proto
 	details["response_headers"] = responseHeaders
 	details["response_body"] = responseBody
 	details["response_content_length"] = responseContentLength
