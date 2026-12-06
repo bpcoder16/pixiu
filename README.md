@@ -90,7 +90,7 @@ func main() {
 | 包 | 用途 |
 | --- | --- |
 | [`infra/httpserver`](infra/httpserver/doc.go) | 为标准 `http.Handler` 配置监听地址、超时和优雅关闭 |
-| [`infra/grpcserver`](infra/grpcserver/doc.go) | 为生成的 gRPC 服务提供注册预检、独立 TCP 监听和四种 RPC，当前 Stop 会立即断开连接 |
+| [`infra/grpcserver`](infra/grpcserver/doc.go) | 为四种 gRPC 调用提供注册预检、独立 TCP 监听和优雅停机，支持 apprun 统一排空与取消 |
 | [`infra/ginx`](infra/ginx/doc.go) | 创建 Gin 引擎，记录访问日志、恢复 panic，按需启用 CORS 和 OpenAPI 文档页 |
 | [`infra/httpcall`](infra/httpcall/doc.go) | 复用 HTTP 连接池，记录调用结果和耗时，按需启用多节点轮询及故障切换 |
 | [`infra/websocketx`](infra/websocketx/doc.go) | 管理 WebSocket 握手、认证回调、心跳和有界收发队列 |

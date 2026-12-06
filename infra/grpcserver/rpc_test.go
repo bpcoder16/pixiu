@@ -73,7 +73,7 @@ func (secondService) UnimplementedCall(context.Context, *pb.Empty) (*pb.Empty, e
 	return &pb.Empty{}, nil
 }
 
-func startInterop(t *testing.T, id string, cfg Config) pb.TestServiceClient {
+func startRPCServer(t *testing.T, id string, cfg Config, opts ...Option) (*Server, pb.TestServiceClient) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -87,7 +87,7 @@ func startInterop(t *testing.T, id string, cfg Config) pb.TestServiceClient {
 		pb.RegisterTestServiceServer(r, interopService{id: id})
 		pb.RegisterUnimplementedServiceServer(r, secondService{})
 		return nil
-	})
+	}, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func startInterop(t *testing.T, id string, cfg Config) pb.TestServiceClient {
 	if _, err := pb.NewUnimplementedServiceClient(conn).UnimplementedCall(ctx, &pb.Empty{}, grpc.WaitForReady(true)); err != nil {
 		t.Fatal(err)
 	}
-	return pb.NewTestServiceClient(conn)
+	return s, pb.NewTestServiceClient(conn)
 }
 
 func TestRPCInstancesAndLimits(t *testing.T) {
@@ -131,11 +131,11 @@ func TestRPCInstancesAndLimits(t *testing.T) {
 		ServerId: "A",
 		Payload:  &pb.Payload{Body: make([]byte, req.ResponseSize)},
 	}
-	a := startInterop(t, "A", Config{
+	_, a := startRPCServer(t, "A", Config{
 		MaxRecvMsgSize: proto.Size(req),
 		MaxSendMsgSize: proto.Size(res),
 	})
-	b := startInterop(t, "B", Config{})
+	_, b := startRPCServer(t, "B", Config{})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -160,7 +160,7 @@ func TestRPCInstancesAndLimits(t *testing.T) {
 }
 
 func TestRPCStreams(t *testing.T) {
-	client := startInterop(t, "A", Config{})
+	_, client := startRPCServer(t, "A", Config{})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
