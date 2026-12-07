@@ -340,7 +340,7 @@ func TestClientListLogsAndRecordsDuration(t *testing.T) {
 	var buf bytes.Buffer
 	useLogger(t, &buf, logit.DebugLevel)
 	client := newWireClient(t, Config{LogCommands: true}, func(string) string { return "+OK\r\n" })
-	ctx := logit.WithStart(context.Background())
+	ctx := logit.NewRequestScope(context.Background())
 	if err := client.Client().ClientList(ctx).Err(); err != nil {
 		t.Fatal(err)
 	}
@@ -363,7 +363,7 @@ func TestHookClientUnblockLogsErrorAndSlow(t *testing.T) {
 		t.Run(strconv.FormatBool(fail), func(t *testing.T) {
 			var buf bytes.Buffer
 			useLogger(t, &buf, logit.DebugLevel)
-			ctx := logit.WithStart(context.Background())
+			ctx := logit.NewRequestScope(context.Background())
 			hook := testLoggerHook("cache", time.Nanosecond, false)
 			var commandErr error
 			wantLevel := "WARN"
@@ -394,7 +394,7 @@ func TestHookClientUnblockLogsErrorAndSlow(t *testing.T) {
 func TestHookClientPipelineFiltersOnlyHandshake(t *testing.T) {
 	var buf bytes.Buffer
 	useLogger(t, &buf, logit.DebugLevel)
-	ctx := logit.WithStart(context.Background())
+	ctx := logit.NewRequestScope(context.Background())
 	hook := testLoggerHook("cache", time.Hour, true)
 	cmds := []redis.Cmder{
 		redis.NewStatusCmd(ctx, "CLIENT", "SETNAME", "private-name"),
@@ -562,7 +562,7 @@ func TestHookRoutesByContextName(t *testing.T) {
 func TestHookRecordsDurationWithoutCommandLog(t *testing.T) {
 	var buf bytes.Buffer
 	useLogger(t, &buf, logit.WarnLevel)
-	ctx := logit.WithStart(context.Background())
+	ctx := logit.NewRequestScope(context.Background())
 	cmd := redis.NewStringCmd(ctx, "GET", "key")
 
 	for _, cfg := range []struct {
@@ -605,7 +605,7 @@ func TestHookRecordsDurationWithoutCommandLog(t *testing.T) {
 func TestHookRecordsDurationForMissErrorAndBatch(t *testing.T) {
 	var buf bytes.Buffer
 	useLogger(t, &buf, logit.InfoLevel)
-	ctx := logit.WithStart(context.Background())
+	ctx := logit.NewRequestScope(context.Background())
 	hook := testLoggerHook("cache", time.Hour, false)
 	cmd := redis.NewStringCmd(ctx, "GET", "key")
 
@@ -659,7 +659,7 @@ func TestHookRecordsDurationForMissErrorAndBatch(t *testing.T) {
 func TestHookSkipsHandshakeOnlyTxPipeline(t *testing.T) {
 	var buf bytes.Buffer
 	useLogger(t, &buf, logit.InfoLevel)
-	ctx := logit.WithStart(t.Context())
+	ctx := logit.NewRequestScope(t.Context())
 	hook := testLoggerHook("cache", time.Hour, true)
 	cmds := []redis.Cmder{
 		redis.NewStatusCmd(ctx, "MULTI"),
@@ -686,7 +686,7 @@ func TestHookSkipsHandshakeOnlyTxPipeline(t *testing.T) {
 func TestHookSkipsDurationForStartupAndInternalCommands(t *testing.T) {
 	var buf bytes.Buffer
 	useLogger(t, &buf, logit.InfoLevel)
-	ctx := logit.WithStart(context.Background())
+	ctx := logit.NewRequestScope(context.Background())
 	hook := testLoggerHook("cache", time.Hour, false)
 	call := hook.ProcessHook(func(context.Context, redis.Cmder) error {
 		return nil

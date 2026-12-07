@@ -13,6 +13,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/bpcoder16/pixiu/logit"
 )
 
 func testConfig() Config {
@@ -29,6 +31,15 @@ func waitUntil(t *testing.T, check func() bool) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatal("等待状态变化超时")
+}
+
+func TestTaskContextAllocationsWithLogID(t *testing.T) {
+	parent := logit.WithContext(t.Context())
+	logit.AddMeta(parent, logit.Str(logit.LogId, logit.NewLogID()))
+	// 只需分配取消隔离层和包含首个 LogID 的独立请求作用域。
+	if got := testing.AllocsPerRun(100, func() { newTaskContext(parent) }); got > 2 {
+		t.Fatalf("继承 LogID 的任务上下文分配 %.0f 次，期望不超过 2 次", got)
+	}
 }
 
 func TestNewRejectsInvalidConfig(t *testing.T) {

@@ -98,7 +98,7 @@ func TestPerformDoesNotLogOrRecordDuration(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
 	}, OptLogRequests(true), OptLogDetails(true))
 	buf.Reset()
-	ctx := logit.WithStart(context.Background())
+	ctx := logit.NewRequestScope(context.Background())
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost/products/_count", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -130,7 +130,7 @@ func TestStartupCheckDoesNotLogOrRecordDuration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ctx := logit.WithStart(context.Background())
+			ctx := logit.NewRequestScope(context.Background())
 			client, err := Attach(cfg, 8, performerFunc(func(req *http.Request) (*http.Response, error) {
 				return jsonResponse(req, 200, `{"version":{"number":"8.0.0"}}`), nil
 			}), nil, transport, OptLogRequests(enabled), OptLogDetails(enabled))
@@ -156,7 +156,7 @@ func TestRequestsWithoutHTTPDoNotRecordDuration(t *testing.T) {
 		t.Fatal("无效参数或空批次发出了请求")
 		return nil, nil
 	})
-	ctx := logit.WithStart(context.Background())
+	ctx := logit.NewRequestScope(context.Background())
 	if _, err := client.Count(ctx, "invalid/index", map[string]any{}); err == nil {
 		t.Fatal("普通请求未拒绝无效索引")
 	}
@@ -295,7 +295,7 @@ func TestRequestDurationUsesClientNameWhenLogsDisabledOrFiltered(t *testing.T) {
 				t.Fatal(err)
 			}
 			buf.Reset()
-			ctx := logit.WithStart(context.Background())
+			ctx := logit.NewRequestScope(context.Background())
 			for range 2 {
 				if _, err := client.Count(ctx, "products", map[string]any{"query": "all"}); err != nil {
 					t.Fatal(err)
@@ -354,7 +354,7 @@ func TestBulkDetailsAndDurationAreRecordedOnce(t *testing.T) {
 				return res, nil
 			}, OptLogRequests(true), OptLogDetails(true))
 			buf.Reset()
-			ctx := logit.WithStart(context.Background())
+			ctx := logit.NewRequestScope(context.Background())
 			_, err := client.Bulk(ctx, "products", []BulkAction{NewBulkIndex("1", map[string]any{"name": "first"})})
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("Bulk 返回错误: %v", err)
@@ -416,7 +416,7 @@ func TestTransportErrorLogsAfterCleanup(t *testing.T) {
 				return nil, transportErr
 			}, OptLogRequests(true), OptLogDetails(true))
 			buf.Reset()
-			ctx := logit.WithStart(context.Background())
+			ctx := logit.NewRequestScope(context.Background())
 			_, err := client.Count(ctx, "products", map[string]any{"query": "all"})
 			if !errors.Is(err, transportErr) {
 				t.Fatalf("传输错误被改变: %v", err)

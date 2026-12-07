@@ -154,7 +154,7 @@ func TestAssumeRoleFailureLogs(t *testing.T) {
 			}))
 			defer server.Close()
 			c := newTestClient(t, testConfig(server.URL), OptLogRequests(tc.enabled))
-			ctx := logit.WithStart(context.Background())
+			ctx := logit.NewRequestScope(context.Background())
 			_, err := c.AssumeRole(ctx, testRequest())
 			if tc.status >= 400 {
 				sdkErr, ok := errors.AsType[*tea.SDKError](err)

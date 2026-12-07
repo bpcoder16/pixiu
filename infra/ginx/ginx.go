@@ -140,16 +140,14 @@ func rejectMissingLogID(c *gin.Context) {
 
 func requestContext(loggerName string) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		ctx := logit.NewContextScope(c.Request.Context())
-		ctx = logit.NewDurationScope(ctx)
-		if loggerName != "" {
-			ctx = logit.WithLoggerName(ctx, loggerName)
-		}
 		id := c.GetHeader(TraceHeader)
 		if id == "" {
 			id = logit.NewLogID()
 		}
-		logit.AddMeta(ctx, logit.Str(logit.LogId, id))
+		ctx := logit.NewRequestScope(c.Request.Context(), id)
+		if loggerName != "" {
+			ctx = logit.WithLoggerName(ctx, loggerName)
+		}
 		c.Request = c.Request.WithContext(ctx)
 		c.Header(TraceHeader, id)
 		c.Next()

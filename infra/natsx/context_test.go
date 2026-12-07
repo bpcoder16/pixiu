@@ -77,7 +77,8 @@ func TestPublishLogIDUsesContextAndPropagatesHeader(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			existing := logit.WithContextLogID(context.Background())
+			existing := logit.WithContext(context.Background())
+			logit.AddMeta(existing, logit.Str(logit.LogId, logit.NewLogID()))
 			manual := logit.WithContext(context.Background())
 			logit.AddMeta(manual, logit.Str(logit.LogId, "manual-id"))
 			logit.AddMeta(manual, logit.Str(logit.LogId, "updated-id"))

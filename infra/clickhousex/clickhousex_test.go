@@ -32,7 +32,7 @@ func captureRecords(t *testing.T) (*bytes.Buffer, context.Context) {
 		logit.SetDefault(old)
 		_ = logit.Close(l)
 	})
-	ctx := logit.WithContext(context.Background())
+	ctx := logit.NewRequestScope(context.Background())
 	logit.AddField(ctx, logit.Str("request_id", "request-1"))
 	return buf, ctx
 }
@@ -215,8 +215,7 @@ func TestGORMCaller(t *testing.T) {
 }
 
 func TestTracePolicyDiagnosticsAndDuration(t *testing.T) {
-	buf, base := captureRecords(t)
-	ctx := logit.WithStart(base)
+	buf, ctx := captureRecords(t)
 	l := newTraceLogger(Config{
 		Name:          "analytics",
 		SlowThreshold: 200 * time.Millisecond,

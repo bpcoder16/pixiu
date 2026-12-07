@@ -40,9 +40,9 @@
 //	    return err
 //	}
 //
-// 使用 logit 时，入口调用一次 logit.WithContextLogID 即可让任务日志沿用链路 ID：
+// 在独立请求入口创建带 LogID 的作用域，任务沿用该 ID。已有请求上下文时直接提交即可。
 //
-//	requestCtx = logit.WithContextLogID(requestCtx)
+//	requestCtx = logit.NewRequestScope(requestCtx, logit.NewLogID())
 //	if err := pool.Submit(requestCtx, "send-notice", func(taskCtx context.Context) error {
 //	    logit.Info(taskCtx, "sending notice")
 //	    return sendNotice(taskCtx)

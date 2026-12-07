@@ -24,7 +24,8 @@
 //
 // 错误保留 SDK 错误链和 Context 取消或超时语义；SDK 错误可能包含敏感原文，勿直接记录。
 // OptLogRequests(true) 开启结果日志，仅记录 operation、status、request_id、error_code。
-// 不记录凭据、Policy 或原始错误；logit.WithStart(ctx) 的下游耗时独立于日志开关。
+// 不记录凭据、Policy 或原始错误。
+// ctx 启用请求级计时后，自动登记下游耗时，不受结果日志开关影响。
 // 官方 Credential.GetCredential 不接收 ctx，已开始的刷新不能保证立即取消，
 // 调用方应为动态凭据提供者配置自己的网络超时。
 //

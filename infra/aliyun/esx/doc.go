@@ -22,7 +22,7 @@
 // SDK 错误通过 %w 保留，可用 errors.As 识别；取消和超时原因可用 errors.Is 判断。
 // 返回的错误仍可能含敏感详情，不宜直接记录。
 // 日志消息和下游类型统一为 AliyunES，耗时字段为 AliyunES_<Name>_<序号>_duration_ms。
-// logit.WithStart(ctx) 启用请求级耗时，与结果日志开关无关。
+// ctx 启用请求级计时后，自动登记下游耗时，不受结果日志开关影响。
 // SDK 自身 dara/credential 的进程级 DEBUG 调试开关须由部署方关闭。
 //
 // 以下示例中的 accessKeyID、accessKeySecret 来自 ES 管理账号的部署配置，

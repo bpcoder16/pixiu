@@ -52,7 +52,7 @@ func captureRecords(t *testing.T) (*bytes.Buffer, context.Context) {
 		logit.SetDefault(old)
 		_ = logit.Close(l)
 	})
-	ctx := logit.WithContext(context.Background())
+	ctx := logit.NewRequestScope(context.Background())
 	logit.AddField(ctx, logit.Str("request_id", "request-1"))
 	return buf, ctx
 }
@@ -295,8 +295,7 @@ func TestTracePolicyAndSQLState(t *testing.T) {
 }
 
 func TestDiagnosticsAndDuration(t *testing.T) {
-	buf, baseCtx := captureRecords(t)
-	ctx := logit.WithStart(baseCtx)
+	buf, ctx := captureRecords(t)
 	l := newTraceLogger(Config{Name: "orders", SlowThreshold: time.Hour}, "slave-1")
 	l.Info(ctx, "notice %s", "ready")
 	l.Warn(ctx, "warning %s", "slow")

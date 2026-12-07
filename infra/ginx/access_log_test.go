@@ -411,6 +411,32 @@ func accessLogRecords(t *testing.T, output *bytes.Buffer) []map[string]any {
 	}
 }
 
+func TestAccessLogUsesFinalRequestContext(t *testing.T) {
+	output := captureAccessLogs(t)
+	router, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	router.GET("/", func(c *gin.Context) {
+		ctx := c.Request.Context()
+		logit.AddDownstreamDurationAuto(ctx, "original", time.Millisecond)
+		id, _ := logit.LogIDFromContext(ctx)
+		ctx = logit.NewRequestScope(ctx, id)
+		logit.AddDownstreamDurationAuto(ctx, "final", 2*time.Millisecond)
+		c.Request = c.Request.WithContext(ctx)
+	})
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set(TraceHeader, "request-id")
+	router.ServeHTTP(httptest.NewRecorder(), req)
+	records := accessLogRecords(t, output)
+	if len(records) != 1 || records[0][logit.LogId] != "request-id" || records[0]["final_1_duration_ms"] != float64(2) {
+		t.Fatalf("访问日志未使用最终请求的计时和 LogID: %v", records)
+	}
+	if _, ok := records[0]["original_1_duration_ms"]; ok {
+		t.Fatalf("访问日志混入初始计时: %v", records)
+	}
+}
+
 func TestAccessLogAlwaysInfoDuration(t *testing.T) {
 	for _, outcome := range []string{"success", "client-error", "server-error", "panic", "committed-panic", "abort"} {
 		t.Run(outcome, func(t *testing.T) {
@@ -496,7 +522,7 @@ func TestAccessLogIsolatesRequestDurations(t *testing.T) {
 			logit.AddDownstreamDurationAuto(c.Request.Context(), c.Param("name"), time.Millisecond)
 		})
 
-		parent := logit.WithStart(t.Context())
+		parent := logit.NewRequestScope(t.Context())
 		time.Sleep(time.Second)
 		for _, name := range []string{"first", "second"} {
 			req := httptest.NewRequestWithContext(parent, http.MethodGet, "/"+name, nil)

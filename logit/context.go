@@ -4,9 +4,13 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 )
 
-// ctxKey 是本包专用的 context key 类型,根除裸 string key 的冲突风险。
+// 两类字段始终同时创建。共用一个 context 节点，分别加锁和追加。
+type storesKey struct{}
+type fieldStores [2]fieldStore
+
 type ctxKey int
 
 const (
@@ -28,10 +32,6 @@ type fieldStore struct {
 	fields []ctxField
 }
 
-func newFieldStore() *fieldStore {
-	return &fieldStore{}
-}
-
 // rangeFields 按添加顺序遍历字段。
 func (s *fieldStore) rangeFields(fn func(f ctxField)) {
 	s.mu.RLock()
@@ -41,12 +41,17 @@ func (s *fieldStore) rangeFields(fn func(f ctxField)) {
 	}
 }
 
-func findStore(ctx context.Context, key ctxKey) *fieldStore {
+func storesFromContext(ctx context.Context) *fieldStores {
 	if ctx == nil {
 		return nil
 	}
-	if v, ok := ctx.Value(key).(*fieldStore); ok {
-		return v
+	stores, _ := ctx.Value(storesKey{}).(*fieldStores)
+	return stores
+}
+
+func findStore(ctx context.Context, key ctxKey) *fieldStore {
+	if stores := storesFromContext(ctx); stores != nil {
+		return &stores[key]
 	}
 	return nil
 }
@@ -54,24 +59,64 @@ func findStore(ctx context.Context, key ctxKey) *fieldStore {
 // WithContext 初始化 ctx 的字段存储(普通 + meta 双作用域),已初始化则原样返回。
 // 之后才可调用 AddField/AddMeta 等可变 API;服务入口处调用一次即可。
 func WithContext(ctx context.Context) context.Context {
-	if findStore(ctx, ctxKeyMeta) == nil {
-		ctx = context.WithValue(ctx, ctxKeyMeta, newFieldStore())
+	if storesFromContext(ctx) != nil {
+		return ctx
 	}
-	if findStore(ctx, ctxKeyFields) == nil {
-		ctx = context.WithValue(ctx, ctxKeyFields, newFieldStore())
-	}
-	return ctx
+	return NewContextScope(ctx)
 }
 
 // NewContextScope 在保留 parent 取消与其他值的同时创建独立日志字段存储。
 // 消息等并发入口不能复用 parent 的可变字段存储，否则字段会跨消息累积。
 func NewContextScope(parent context.Context) context.Context {
-	ctx := context.WithValue(parent, ctxKeyMeta, newFieldStore())
-	return context.WithValue(ctx, ctxKeyFields, newFieldStore())
+	return context.WithValue(parent, storesKey{}, new(fieldStores))
 }
 
-// AddField 向普通作用域添加字段(所有级别可见)。ctx 必须已经 WithContext,
-// 否则 panic——这是编程错误,应在首次测试时暴露。保留字段名也会 panic。
+type requestScope struct {
+	parent context.Context
+	stores fieldStores
+	timing durationState
+	meta   [1]ctxField
+}
+
+// NewRequestScope 为请求创建独立的普通字段、Meta 和计时状态，保留父级取消、期限和其他值。
+// 调用方最多传一个 LogID，省略时不继承或生成 ID。传入的值原样写入 Meta，空字符串不参与传播。
+// 需要新 ID 时使用 NewRequestScope(parent, NewLogID())。请求结束时用 InfoDuration 汇总。
+func NewRequestScope(parent context.Context, logID ...string) context.Context {
+	s := &requestScope{parent: parent}
+	s.timing.started = time.Now()
+	if len(logID) == 0 {
+		s.stores[ctxKeyMeta].fields = s.meta[:0]
+	} else {
+		// 作用域尚未对外可见，直接初始化预留的首个 Meta 字段，无需加锁。
+		s.meta[0] = ctxField{field: Str(LogId, logID[0]), vis: AllLevels}
+		s.stores[ctxKeyMeta].fields = s.meta[:]
+	}
+	return s
+}
+
+// Format 固定输出作用域名称，避免 fmt 通过反射读取并发更新的字段或泄露敏感信息。
+func (*requestScope) Format(state fmt.State, _ rune) {
+	fmt.Fprint(state, "logit.RequestScope")
+}
+
+func (s *requestScope) Deadline() (time.Time, bool) { return s.parent.Deadline() }
+func (s *requestScope) Done() <-chan struct{}       { return s.parent.Done() }
+func (s *requestScope) Err() error                  { return s.parent.Err() }
+
+func (s *requestScope) Value(key any) any {
+	switch key.(type) {
+	case storesKey:
+		return &s.stores
+	case startKey:
+		return &s.timing
+	default:
+		return s.parent.Value(key)
+	}
+}
+
+// AddField 向普通作用域添加所有级别可见的字段。
+// ctx 必须已通过 WithContext、NewContextScope 或 NewRequestScope 初始化日志字段存储。
+// 未初始化或使用保留字段名都会 panic。
 func AddField(ctx context.Context, fields ...Field) {
 	mustStore(ctx, ctxKeyFields).addFields(AllLevels, fields)
 }
@@ -120,10 +165,8 @@ func eachVisible(ctx context.Context, lineLevel Level, fn func(f Field)) {
 			}
 		})
 	}
-	if s := findStore(ctx, ctxKeyMeta); s != nil {
-		walk(s)
-	}
-	if s := findStore(ctx, ctxKeyFields); s != nil {
-		walk(s)
+	if stores := storesFromContext(ctx); stores != nil {
+		walk(&stores[ctxKeyMeta])
+		walk(&stores[ctxKeyFields])
 	}
 }

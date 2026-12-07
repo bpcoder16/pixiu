@@ -87,9 +87,9 @@
 // 日志保留 error_type 分类，并以 error_code 输出白名单内的 Redis 错误码，
 // 其他情况为空字符串；不包含命令返回值或原始错误文本。底层客户端供业务使用全部命令、
 // Pipeline、Lua 和 Pub/Sub；调用方不能自行关闭它或在运行期修改配置与 Hook。
-// ctx 已调用 logit.WithStart 时，每次业务命令或批量执行会以 Redis_<Name> 为前缀自动编号记录下游耗时，
+// ctx 启用请求级计时后，每次业务命令或批量执行会以 Redis_<Name> 为前缀自动编号记录下游耗时，
 // 供业务调用 logit.InfoDuration 汇总；此登记不受 LogCommands 和日志级别限制。
-// 未调用 WithStart 时跳过；初始化 Ping 和连接握手命令不计入。
+// 若 ctx 未启用请求级计时，则跳过登记；初始化 Ping 和连接握手命令不计入。
 // CLIENT 仅过滤 SETNAME、SETINFO、MAINT_NOTIFICATIONS 握手子命令（不区分大小写）；
 // LIST、UNBLOCK 等其他子命令正常参与单命令及批量日志和耗时登记。
 //

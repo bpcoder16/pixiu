@@ -263,7 +263,7 @@ func TestVersionFactoriesBulkResultsAndSingleLog(t *testing.T) {
 					}
 					defer client.Close()
 					buf.Reset()
-					ctx := logit.WithStart(context.Background())
+					ctx := logit.NewRequestScope(context.Background())
 					result, err := client.Bulk(ctx, "products", []elasticsearchx.BulkAction{
 						elasticsearchx.NewBulkIndex("1", map[string]any{"value": 1}),
 						elasticsearchx.NewBulkUpsert("2", map[string]any{"value": 2}),

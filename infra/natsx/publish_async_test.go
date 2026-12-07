@@ -15,7 +15,7 @@ import (
 func TestPublishJetStreamAsyncOwnershipTraceAndDedup(t *testing.T) {
 	buf := captureLogs(t)
 	c := registrationClient(t)
-	ctx, cancel := context.WithTimeout(logit.WithStart(logit.WithContextLogID(context.Background())), 5*time.Second)
+	ctx, cancel := context.WithTimeout(logit.NewRequestScope(context.Background(), logit.NewLogID()), 5*time.Second)
 	defer cancel()
 	if err := c.RegisterStreams(ctx, jetstream.StreamConfig{
 		Name:     "ASYNC",
@@ -128,7 +128,8 @@ func TestPublishJetStreamAsyncCloseWaitsForError(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	msgCtx := logit.WithContextLogID(ctx)
+	msgCtx := logit.WithContext(ctx)
+	logit.AddMeta(msgCtx, logit.Str(logit.LogId, logit.NewLogID()))
 	logID, _ := logit.LogIDFromContext(msgCtx)
 	future, err := c.PublishJetStreamAsync(msgCtx, "noack", nil, "event")
 	if err != nil {

@@ -6,28 +6,46 @@ import (
 	"testing"
 )
 
-func TestWithContextLogIDInitializesAndAppends(t *testing.T) {
-	type key struct{}
-	parent, cancel := context.WithCancel(context.WithValue(context.Background(), key{}, "keep"))
-	defer cancel()
-	ctx := WithContextLogID(parent)
-	first, ok := LogIDFromContext(ctx)
-	if !ok || len(first) != 36 || ctx.Value(key{}) != "keep" {
-		t.Fatalf("入口 ID 或父级值错误: id=%q, ok=%v", first, ok)
+func TestRequestScopeOptionalLogID(t *testing.T) {
+	parent := NewRequestScope(t.Context(), "parent")
+	for _, tc := range []struct {
+		name       string
+		ids        []string
+		wantFields string
+		wantID     string
+	}{
+		{"omitted", nil, "", ""},
+		{"empty", []string{""}, "logId=", ""},
+		{"provided", []string{"request"}, "logId=request", "request"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := NewRequestScope(parent, tc.ids...)
+			if got := strings.Join(collectCtxFieldValues(ctx, InfoLevel), ","); got != tc.wantFields {
+				t.Fatalf("初始字段 = %q，期望 %q", got, tc.wantFields)
+			}
+			id, ok := LogIDFromContext(ctx)
+			if id != tc.wantID || ok != (tc.wantID != "") {
+				t.Fatalf("传播 ID = %q, %v", id, ok)
+			}
+		})
 	}
-	AddField(ctx, Str("stage", "entry"))
-	child := WithContextLogID(ctx)
-	second, ok := LogIDFromContext(child)
-	if !ok || second == first || len(second) != 36 {
-		t.Fatalf("再次调用未生成新 ID: %q", second)
+
+	id := NewLogID()
+	ctx := NewRequestScope(parent, id)
+	child := WithLoggerName(ctx, "child")
+	AddMeta(child, Str("extra", "value"))
+	if got, ok := LogIDFromContext(child); !ok || got != id {
+		t.Fatalf("派生后 ID = %q, %v，期望 %q", got, ok, id)
 	}
-	want := "logId=" + first + ",logId=" + second + ",stage=entry"
-	if got := strings.Join(collectCtxFieldValues(ctx, InfoLevel), ","); got != want {
-		t.Fatalf("快捷方法改变了字段追加或共享语义: %q", got)
+	AddMeta(child, Str(LogId, "last"))
+	if got := strings.Join(collectCtxFieldValues(ctx, DebugLevel), ","); got != "logId="+id+",extra=value,logId=last" {
+		t.Fatalf("追加 Meta 后的字段顺序错误: %q", got)
 	}
-	cancel()
-	if child.Err() != context.Canceled {
-		t.Fatal("未继承父级取消")
+	if got, _ := LogIDFromContext(ctx); got != "last" {
+		t.Fatalf("追加的 ID 未生效: %q", got)
+	}
+	if got := strings.Join(collectCtxFieldValues(parent, InfoLevel), ","); got != "logId=parent" {
+		t.Fatalf("父级字段被修改: %q", got)
 	}
 }
 

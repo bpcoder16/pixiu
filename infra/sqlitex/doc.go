@@ -76,7 +76,7 @@
 // 等待写锁时，驱动可能在请求 context 到期后才返回 SQLITE_BUSY。
 // 请结合请求预算配置 BusyTimeout。LogSQL 控制正常
 // 查询的 Info 日志；错误和慢查询始终记录 SQL。InterpolateSQL 默认关闭，
-// 需要输出展开参数后的 SQL 时可显式开启。已调用 logit.WithStart 的请求会
+// 需要输出展开参数后的 SQL 时可显式开启。ctx 启用请求级计时后，每次 GORM Trace 会
 // 以 SQLite_<Name> 为前缀自动编号记录下游耗时，供 logit.InfoDuration 汇总。命名客户端由
 // CloseAll 关闭；独立 New 创建的客户端仍由调用方单独关闭。
 //

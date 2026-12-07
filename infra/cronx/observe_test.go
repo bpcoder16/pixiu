@@ -143,6 +143,51 @@ func TestWaitIncludesShutdownLogging(t *testing.T) {
 	<-waited
 }
 
+func TestExecuteIsolatesRequestScopes(t *testing.T) {
+	records := recordLogs(t)
+	mark := func(ctx context.Context, name string) {
+		logit.AddField(ctx, logit.Str("round", name))
+		logit.AddMeta(ctx, logit.Str("owner", name))
+		logit.AddDownstreamDurationAuto(ctx, name, time.Millisecond)
+	}
+	parent := logit.NewRequestScope(t.Context())
+	mark(parent, "parent")
+	s := &Scheduler{ctx: parent}
+	var round string
+	job := Job{
+		Name:         "report",
+		SuccessLevel: logit.InfoLevel,
+		Handler: func(ctx context.Context) error {
+			mark(ctx, round)
+			logit.InfoDuration(ctx, "scope")
+			return nil
+		},
+	}
+	for _, round = range []string{"first", "second"} {
+		s.execute(job)
+	}
+	logit.InfoDuration(parent, "scope")
+
+	// 只检查主动汇总的日志，CronJobResult 仍按任务的结果级别单独输出。
+	var summaries []string
+	for _, line := range records() {
+		if strings.Contains(line, " msg=[scope]") {
+			summaries = append(summaries, line)
+		}
+	}
+	if len(summaries) != 3 {
+		t.Fatalf("期望两轮执行和父级各一次汇总，实际为 %v", summaries)
+	}
+	for i, name := range []string{"first", "second", "parent"} {
+		line := summaries[i]
+		if strings.Count(line, " round=[") != 1 || !strings.Contains(line, " round=["+name+"]") ||
+			strings.Count(line, " owner=[") != 1 || !strings.Contains(line, " owner=["+name+"]") ||
+			strings.Count(line, "_duration_ms=[") != 3 || !strings.Contains(line, " "+name+"_1_duration_ms=[1.000]") {
+			t.Errorf("%s 的普通字段、Meta 或计时未隔离: %s", name, line)
+		}
+	}
+}
+
 func TestTimeoutWhenHandlerOutrunsTimer(t *testing.T) {
 	// 单核运行短暂忙循环，使回调有机会在定时器执行前越过期限。
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))

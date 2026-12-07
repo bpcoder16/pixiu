@@ -1,6 +1,7 @@
 package logit
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strconv"
@@ -14,26 +15,13 @@ type startKey struct{}
 type durationState struct {
 	started    time.Time
 	mu         sync.RWMutex
-	downstream map[string]time.Duration
-	next       uint64
+	downstream []downstreamDuration
 }
 
-// WithStart 在 ctx 中记录首次调用的时间点；已有起点时原样返回。
-// 同时初始化请求级下游耗时表，不要求预先调用 WithContext。
-func WithStart(ctx context.Context) context.Context {
-	if durationFromContext(ctx) != nil {
-		return ctx
-	}
-	return NewDurationScope(ctx)
-}
-
-// NewDurationScope 创建独立起点和下游耗时表,保留 parent 的取消、期限及其他值。
-// 嵌套的独立工作使用此入口;普通派生仍用 WithStart 保留首次计时。
-func NewDurationScope(parent context.Context) context.Context {
-	return context.WithValue(parent, startKey{}, &durationState{
-		started:    time.Now(),
-		downstream: make(map[string]time.Duration),
-	})
+// WithoutDuration 屏蔽父级计时和下游记录，保留日志字段、取消和期限。
+// 长流需要消息级计时时，用 NewRequestScope 创建独立作用域并显式传入要沿用的 LogID。
+func WithoutDuration(parent context.Context) context.Context {
+	return context.WithValue(parent, startKey{}, (*durationState)(nil))
 }
 
 func durationFromContext(ctx context.Context) *durationState {
@@ -45,8 +33,9 @@ func durationFromContext(ctx context.Context) *durationState {
 }
 
 // AddDownstreamDurationAuto 自动为一次下游调用生成请求内唯一的 prefix_序号；
-// 空 prefix、self、total 会 panic；有效 prefix 在 ctx 没有 WithStart 时跳过。
-// 适合基础功能模块在不要求业务启用耗时统计时调用。
+// 空 prefix、self、total 始终会 panic；有效 prefix 在 ctx 未启用计时时跳过登记。
+// 在独立请求入口调用 NewRequestScope 启用计时。
+// prefix 会保留到计时作用域释放，建议使用简短、稳定的标识。
 func AddDownstreamDurationAuto(ctx context.Context, prefix string, duration time.Duration) {
 	if prefix == "" || prefix == "self" || prefix == "total" {
 		panic("logit: invalid downstream duration prefix " + prefix)
@@ -57,42 +46,69 @@ func AddDownstreamDurationAuto(ctx context.Context, prefix string, duration time
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	state.next++
-	name := prefix + "_" + strconv.FormatUint(state.next, 10)
-	state.downstream[name] = duration
+	state.downstream = append(state.downstream, downstreamDuration{prefix: prefix, duration: duration})
 }
 
+const durationSuffix = "_duration_ms"
+
 type downstreamDuration struct {
-	name     string
+	prefix   string
 	duration time.Duration
 }
 
-// durationFields 从请求级耗时表获取一致快照，再按耗时和名称输出下游、自身和总耗时。
-func durationFields(fields []Field, state *durationState) []Field {
-	total := time.Since(state.started)
+// appendDurationFields 将调用点字段和耗时追加到调用方指定的缓冲区。
+// 自定义 Logger 使用独立切片，内置 Logger 可复用行缓冲区。
+func appendDurationFields(dst, fields []Field, state *durationState) []Field {
+	// 在同一读锁内采样，避免总耗时早于快照中的最新记录。记录只追加，锁外可安全读取。
 	state.mu.RLock()
-	entries := make([]downstreamDuration, 0, len(state.downstream))
-	for name, duration := range state.downstream {
-		entries = append(entries, downstreamDuration{name: name, duration: duration})
-	}
+	entries := state.downstream
+	total := time.Since(state.started)
 	state.mu.RUnlock()
-	slices.SortFunc(entries, func(a, b downstreamDuration) int {
-		if a.duration < b.duration {
-			return -1
-		}
-		if a.duration > b.duration {
-			return 1
-		}
-		return strings.Compare(a.name, b.name)
-	})
 
-	// 创建新切片，避免改写调用方传入字段的空余容量。
-	result := make([]Field, len(fields), len(fields)+len(entries)+2)
-	copy(result, fields)
+	result := slices.Grow(dst, len(fields)+len(entries)+2)
+	result = append(result, fields...)
 	var downstreamTotal time.Duration
-	for _, entry := range entries {
-		result = append(result, Dur(entry.name+"_duration_ms", entry.duration))
-		downstreamTotal += entry.duration
+	switch len(entries) {
+	case 0:
+	case 1:
+		downstreamTotal = entries[0].duration
+		result = append(result, Dur(entries[0].prefix+"_1"+durationSuffix, downstreamTotal))
+	default:
+		result, downstreamTotal = appendDownstreamFields(result, entries)
 	}
 	return append(result, Dur("self_duration_ms", total-downstreamTotal), Dur("total_duration_ms", total))
+}
+
+// appendDownstreamFields 为多条记录一次分配字段名存储，排序前按登记位置编号。
+func appendDownstreamFields(result []Field, entries []downstreamDuration) ([]Field, time.Duration) {
+	// 先计入分隔符和一位序号，再补齐 10、100 等边界之后增加的位数。
+	size := len(entries) * (2 + len(durationSuffix))
+	for power := 10; power <= len(entries); power *= 10 {
+		size += len(entries) - power + 1
+	}
+	for _, entry := range entries {
+		size += len(entry.prefix)
+	}
+	var keys strings.Builder
+	keys.Grow(size)
+	var digits [20]byte
+	var downstreamTotal time.Duration
+	start := len(result)
+	for i, entry := range entries {
+		offset := keys.Len()
+		keys.WriteString(entry.prefix)
+		keys.WriteByte('_')
+		keys.Write(strconv.AppendInt(digits[:0], int64(i+1), 10))
+		keys.WriteString(durationSuffix)
+		result = append(result, Dur(keys.String()[offset:], entry.duration))
+		downstreamTotal += entry.duration
+	}
+	slices.SortFunc(result[start:], func(a, b Field) int {
+		if a.num != b.num {
+			return cmp.Compare(int64(a.num), int64(b.num))
+		}
+		// 同耗时时按不含后缀的名称排序，保留第 1 次排在第 10 次之前的语义。
+		return strings.Compare(a.Key[:len(a.Key)-len(durationSuffix)], b.Key[:len(b.Key)-len(durationSuffix)])
+	})
+	return result, downstreamTotal
 }

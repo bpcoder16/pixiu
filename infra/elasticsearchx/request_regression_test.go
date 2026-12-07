@@ -38,7 +38,7 @@ func TestSearchPartialResultPreservesCloseErrorAndObservation(t *testing.T) {
 			c := newLoggingTestClient(t, func(req *http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: 200, Body: body}, nil
 			}, OptLogRequests(true))
-			ctx := logit.WithStart(context.Background())
+			ctx := logit.NewRequestScope(context.Background())
 			result, err := c.Search(ctx, "products", map[string]any{})
 			var partialErr *PartialSearchError
 			if !errors.As(err, &partialErr) || !partialErr.TimedOut || partialErr.FailedShards != 1 {
@@ -219,7 +219,7 @@ func TestOperationDurationIncludesBodyRead(t *testing.T) {
 		}, nil
 	}, OptLogRequests(true))
 	c.slowThreshold = time.Millisecond
-	ctx := logit.WithStart(context.Background())
+	ctx := logit.NewRequestScope(context.Background())
 	if _, err := c.Count(ctx, "products", map[string]any{}); err != nil {
 		t.Fatal(err)
 	}
@@ -444,7 +444,7 @@ func TestClosedOperationsDoNotRecordDuration(t *testing.T) {
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
-	ctx := logit.WithStart(context.Background())
+	ctx := logit.NewRequestScope(context.Background())
 	if _, err := c.Count(ctx, "products", map[string]any{}); err == nil {
 		t.Fatal("关闭后未拒绝操作")
 	}

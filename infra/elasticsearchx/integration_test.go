@@ -144,7 +144,7 @@ func TestVersionFactoriesPassLogOptionsAndPreserveResponse(t *testing.T) {
 				},
 			} {
 				buf.Reset()
-				ctx := logit.WithStart(context.Background())
+				ctx := logit.NewRequestScope(context.Background())
 				client, err := factory.open(cfg, tt.opts...)
 				if err != nil {
 					t.Fatal(err)

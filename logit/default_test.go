@@ -37,7 +37,7 @@ func TestUnconfiguredDefaultIsSilent(t *testing.T) {
 	})
 	// 空操作 Logger 不校验输出字段；显式构造的 Logger 仍按原约定拒绝保留键。
 	fields := []logit.Field{logit.Str("msg", "reserved"), deferred}
-	ctx := logit.WithStart(context.Background())
+	ctx := logit.NewRequestScope(context.Background())
 	logit.AddDownstreamDurationAuto(ctx, "redis", time.Millisecond)
 	for _, current := range []context.Context{nil, context.Background(), logit.WithLoggerName(ctx, "missing")} {
 		if logit.DebugEnabled(current) || logit.InfoEnabled(current) || logit.WarnEnabled(current) || logit.ErrorEnabled(current) {

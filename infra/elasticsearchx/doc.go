@@ -248,7 +248,7 @@
 // 成功及文档不存在为 Info，慢操作和 HTTP 4xx 为 Warn；
 // 网络、HTTP 5xx、解析、收尾及 Search 部分结果错误为 Error。error_type 保留服务端错误类型，
 // 其余情况使用 document_not_found、bulk_error、partial_search_error、transport_error 或 response_error。
-// ctx 已调用 logit.WithStart 时，每次实际业务请求还记录 elasticsearch_<Name>_<序号>
+// ctx 启用请求级计时后，每次实际业务请求还记录 elasticsearch_<Name>_<序号>
 // 下游耗时，独立于日志开关和级别过滤；业务可调用 logit.InfoDuration 汇总，
 // 例如 Name 为 catalog 时输出 elasticsearch_catalog_1_duration_ms。
 // 耗时包含请求执行、响应解析和 Body 关闭，不包含请求编码及日志写入。

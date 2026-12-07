@@ -77,7 +77,7 @@
 // 模块不自动重试。代理须支持扩展查询协议的 Parse/Describe。
 // 初始化错误保留网络、TLS 和证书配置的具体原因，服务端错误保留 SQLSTATE；
 // 返回错误不携带完整连接 URI 或含凭据的驱动配置。
-// ctx 已调用 logit.WithStart 时，每次 GORM Trace 以 PostgreSQL_<Name> 为前缀自动编号记录下游耗时，
+// ctx 启用请求级计时后，每次 GORM Trace 以 PostgreSQL_<Name> 为前缀自动编号记录下游耗时，
 // 供业务调用 logit.InfoDuration 汇总；直接调用底层 *sql.DB 不经过 Trace。
 //
 // 单个逻辑下游可显式初始化默认客户端，省去每次按名称查询。cfg 已由应用构造：

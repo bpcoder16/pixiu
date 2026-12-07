@@ -251,8 +251,8 @@
 // attempted_nodes 按顺序记录节点，节点状态变更单独记录日志。
 // OptLogRequests 默认开启；设为 false 时不输出上述 HttpCall 结果日志，
 // OptLogDetails 此时也不输出详细内容，Resty 自身的 stderr 诊断仍会保留。
-// ctx 已调用 logit.WithStart 时，每次 Execute 以 HttpCall_<name> 为前缀自动编号记录下游耗时，
-// 即使关闭结果日志也不受影响，供业务调用 logit.InfoDuration 汇总；未调用 WithStart 时跳过。
+// ctx 启用请求级计时后，每次 Execute 以 HttpCall_<name> 为前缀自动编号记录下游耗时，
+// 即使关闭结果日志也不受影响，供业务调用 logit.InfoDuration 汇总；若 ctx 未启用请求级计时，则跳过登记。
 // 首次尝试写入独立起点，包含业务前置回调和集群切换，继承 context 的新请求独立计时。
 // 创建请求和预生成 curl 不启动计时；执行前被拒绝的无效请求或 SRV 解析错误记零耗时。
 // 计时信息不引用 Request，集群模式另在请求 context 中记录本次节点选择。

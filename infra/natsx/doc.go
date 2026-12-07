@@ -2,8 +2,8 @@
 // 操作结果成功写 Info，失败写 Error。
 // Config.LoggerName 指定连接、异步错误及消费入口的命名 Logger，空值或未注册名称回退默认 Logger。
 // Handler 及其下游沿用消息 ctx 时继承此路由；Publish、Request 及 JetStream 发布始终使用调用方 ctx。
-// Publish、Request、PublishJetStream、PublishJetStreamAsync 在 ctx 启用 logit.WithStart 时登记请求级耗时，
-// 字段为 NATS_<连接名>_<序号>_duration_ms；日志被过滤时仍登记，供 InfoDuration 等汇总。
+// Publish、Request、PublishJetStream、PublishJetStreamAsync 仅在 ctx 启用请求级计时后登记下游耗时，
+// 字段为 NATS_<连接名>_<序号>_duration_ms；日志被过滤时仍登记，供 logit.InfoDuration 汇总。
 // 耗时不包含日志构建或写入，消费回调不计入下游调用。
 // 操作日志默认记录概要：保留操作、主题、耗时、错误、PubAck 和已有消费元数据。
 // 有消息时记录 request_bytes，Request 收到响应时记录 response_bytes，均为正文字节数，不含 Header。
@@ -109,7 +109,7 @@
 //	    return err
 //	}
 //	defer client.Close()
-//	ctx = logit.WithContextLogID(ctx) // 服务入口生成一次，后续发布直接复用 ctx
+//	ctx = logit.NewRequestScope(ctx, logit.NewLogID()) // 仅在独立请求入口生成，后续发布复用 ctx
 //	return client.Publish(ctx, "orders.created", payload)
 //
 // 上例需导入 github.com/bpcoder16/pixiu/infra/natsx 和 github.com/bpcoder16/pixiu/logit。

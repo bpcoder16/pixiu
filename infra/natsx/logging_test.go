@@ -47,8 +47,9 @@ func TestAsyncLogDetailsArePerClient(t *testing.T) {
 		clients[i] = c
 		t.Cleanup(func() { _ = c.Close() })
 	}
-	ctx, cancel := context.WithTimeout(logit.WithContextLogID(context.Background()), 5*time.Second)
+	ctx, cancel := context.WithTimeout(logit.WithContext(context.Background()), 5*time.Second)
 	defer cancel()
+	logit.AddMeta(ctx, logit.Str(logit.LogId, logit.NewLogID()))
 	if err := clients[0].RegisterStreams(ctx, jetstream.StreamConfig{
 		Name:     "LOG_MODES",
 		Subjects: []string{"logs.*"},

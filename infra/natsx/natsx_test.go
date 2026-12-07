@@ -493,8 +493,9 @@ func TestRequestOptionalHeaders(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(logit.WithContextLogID(context.Background()), 3*time.Second)
+	ctx, cancel := context.WithTimeout(logit.WithContext(context.Background()), 3*time.Second)
 	defer cancel()
+	logit.AddMeta(ctx, logit.Str(logit.LogId, logit.NewLogID()))
 	id, _ := logit.LogIDFromContext(ctx)
 	header := nats.Header{"X-Source": []string{"service"}}
 	extra := nats.Header{}

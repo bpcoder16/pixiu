@@ -76,8 +76,16 @@ func TestLoggerLevelFilter(t *testing.T) {
 }
 
 func TestLoggerReleasesPooledFieldReferences(t *testing.T) {
-	for _, panicDuringEncoding := range []bool{false, true} {
-		t.Run(fmt.Sprintf("panic=%t", panicDuringEncoding), func(t *testing.T) {
+	for _, test := range []struct {
+		duration bool
+		panics   bool
+	}{
+		{},
+		{panics: true},
+		{duration: true},
+		{duration: true, panics: true},
+	} {
+		t.Run(fmt.Sprintf("duration=%t/panic=%t", test.duration, test.panics), func(t *testing.T) {
 			l, _ := newTestLogger(t)
 			var states []*lineState
 			// 捕获实际分配的记录，避免依赖 sync.Pool 必须返回同一个对象。
@@ -87,17 +95,26 @@ func TestLoggerReleasesPooledFieldReferences(t *testing.T) {
 				return state
 			}
 			ctx := WithContext(context.Background())
+			log := l.Info
+			if test.duration {
+				old := Default()
+				SetDefault(l)
+				defer SetDefault(old)
+				ctx = NewRequestScope(t.Context())
+				AddDownstreamDurationAuto(ctx, "db", time.Millisecond)
+				log = InfoDuration
+			}
 			AddMeta(ctx, Str("meta", "request"))
 			AddField(ctx, Any("payload", map[string]string{"body": "value"}))
 			func() {
 				defer func() {
 					r := recover()
-					if panicDuringEncoding && r != "encode failed" || !panicDuringEncoding && r != nil {
+					if test.panics && r != "encode failed" || !test.panics && r != nil {
 						t.Fatalf("编码 panic = %v", r)
 					}
 				}()
-				l.Info(ctx, "record", Defer("lazy", func() Field {
-					if panicDuringEncoding {
+				log(ctx, "record", Defer("lazy", func() Field {
+					if test.panics {
 						panic("encode failed")
 					}
 					return Str("lazy", "resolved")
@@ -248,6 +265,37 @@ func TestLoggerFilterKeysWithDuplicateFields(t *testing.T) {
 	}
 	if got := strings.Count(line, "password=[***]"); got != 3 {
 		t.Fatalf("masked duplicate count = %d, want 3: %q", got, line)
+	}
+}
+
+func TestInfoDurationMasksBeforeResolvingDeferredFields(t *testing.T) {
+	l, buf := newTestLogger(t, OptFilterKeys("token"))
+	old := Default()
+	SetDefault(l)
+	defer SetDefault(old)
+
+	masked := Defer("token", func() Field {
+		t.Fatal("脱敏字段不应执行回调")
+		return Field{}
+	})
+	var calls []string
+	lazy := func(key string) Field {
+		return Defer(key, func() Field {
+			calls = append(calls, key)
+			return Int("ignored", len(calls))
+		})
+	}
+	ctx := NewRequestScope(t.Context())
+	AddMeta(ctx, masked)
+	AddField(ctx, lazy("context"))
+	InfoDuration(ctx, "request", masked, lazy("call"))
+
+	if !slices.Equal(calls, []string{"context", "call"}) {
+		t.Fatalf("惰性字段回调次数或顺序错误: %v", calls)
+	}
+	const want = " token=[***] context=[1] token=[***] call=[2] self_duration_ms=["
+	if !strings.Contains(buf.String(), want) {
+		t.Fatalf("脱敏结果、原始字段名或输出顺序错误: %s", buf.String())
 	}
 }
 

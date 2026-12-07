@@ -47,7 +47,7 @@ func captureRecords(t *testing.T) (*bytes.Buffer, context.Context) {
 		logit.SetDefault(old)
 		_ = logit.Close(l)
 	})
-	ctx := logit.WithContext(context.Background())
+	ctx := logit.NewRequestScope(context.Background())
 	logit.AddField(ctx, logit.Str("request_id", "request-1"))
 	return buf, ctx
 }
@@ -250,8 +250,7 @@ func TestTraceMySQLErrorDetails(t *testing.T) {
 }
 
 func TestTraceDurationWithoutSQLLog(t *testing.T) {
-	buf, baseCtx := captureRecords(t)
-	ctx := logit.WithStart(baseCtx)
+	buf, ctx := captureRecords(t)
 	query := func() (string, int64) {
 		t.Fatal("禁用 SQL 日志时不应生成 SQL")
 		return "", 0

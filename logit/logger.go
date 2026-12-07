@@ -151,7 +151,25 @@ func (l *coreLogger) With(fields ...Field) Logger {
 	return &clone
 }
 
-// Output 是所有日志方法的唯一汇聚点。
+func (l *coreLogger) getLine() *lineState {
+	ls := l.pool.Get().(*lineState)
+	ls.buf = ls.buf[:0]
+	ls.order = ls.order[:0]
+	return ls
+}
+
+func (l *coreLogger) putLine(ls *lineState) {
+	// 归还前释放请求字段引用；过滤、编码或写入 panic 时也不能留在池中。
+	clear(ls.order)
+	l.pool.Put(ls)
+}
+
+// Output 将普通日志交给与耗时日志相同的输出路径。
+func (l *coreLogger) Output(ctx context.Context, level Level, callDepth int, msg string, fields ...Field) {
+	l.output(ctx, level, callDepth+1, msg, fields, nil)
+}
+
+// output 是内置 Logger 的唯一汇聚点。
 //
 // 语义:
 //   - 调用点保留字段名始终 panic;其余字段在级别未启用或无目标 writer 时直接返回
@@ -159,7 +177,14 @@ func (l *coreLogger) With(fields ...Field) Logger {
 //     同名 key 不合并,按出现顺序逐个输出
 //   - Defer 字段此刻才求值;命中 FilterKeys 的字段值打码为 ***
 //   - 写入失败不返回给业务调用,但通过 WriteErrorStats/回调保持可观测
-func (l *coreLogger) Output(ctx context.Context, level Level, callDepth int, msg string, fields ...Field) {
+func (l *coreLogger) output(ctx context.Context, level Level, callDepth int, msg string, fields []Field, timing *durationState) {
+	var ls *lineState
+	if timing != nil {
+		// 耗时在级别过滤前汇总，普通日志仍在启用后才借用缓冲区。
+		ls = l.getLine()
+		defer l.putLine(ls)
+		ls.order = appendDurationFields(ls.order, fields, timing)
+	}
 	for _, f := range fields {
 		rejectReservedField(f.Key)
 	}
@@ -171,17 +196,10 @@ func (l *coreLogger) Output(ctx context.Context, level Level, callDepth int, msg
 		return
 	}
 	w := l.levelWriter[i]
-	ls, _ := l.pool.Get().(*lineState)
 	if ls == nil {
-		ls = &lineState{buf: make([]byte, 0, 256), order: make([]Field, 0, 12)}
+		ls = l.getLine()
+		defer l.putLine(ls)
 	}
-	ls.buf = ls.buf[:0]
-	ls.order = ls.order[:0]
-	defer func() {
-		// 归还前释放请求字段引用；编码或写入 panic 时也不能留在池中。
-		clear(ls.order)
-		l.pool.Put(ls)
-	}()
 
 	if l.caller {
 		// 只对内置具体类型走快速路径。嵌入内置编码器的自定义类型可能重写
@@ -203,16 +221,18 @@ func (l *coreLogger) Output(ctx context.Context, level Level, callDepth int, msg
 		ls.buf = l.encoder.AppendPrefix(ls.buf, level, time.Now(), "")
 	}
 
+	// 已汇总的调用点字段和耗时位于缓冲区前段，编码时先输出 With 和 ctx。
+	summaryEnd := len(ls.order)
 	ls.order = append(ls.order, l.base...)
 	eachVisible(ctx, level, func(f Field) {
 		ls.order = append(ls.order, f)
 	})
-	ls.order = append(ls.order, fields...)
-	for _, f := range ls.order {
-		if f.typ == deferType || l.filterKeys != nil {
-			f = l.prepareField(f)
-		}
-		ls.buf = l.encoder.AppendField(ls.buf, f)
+	if timing == nil {
+		ls.order = append(ls.order, fields...)
+	}
+	l.encodeFields(ls, ls.order[summaryEnd:])
+	if summaryEnd != 0 {
+		l.encodeFields(ls, ls.order[:summaryEnd])
 	}
 
 	ls.buf = l.encoder.AppendMessage(ls.buf, msg)
@@ -230,6 +250,23 @@ func (l *coreLogger) Output(ctx context.Context, level Level, callDepth int, msg
 		if l.exit != nil {
 			l.exit(1)
 		}
+	}
+}
+
+func (l *coreLogger) encodeFields(ls *lineState, fields []Field) {
+	for _, f := range fields {
+		// 先脱敏，命中的惰性字段不执行回调。此时已释放上下文字段的读锁。
+		if l.filterKeys != nil {
+			if _, ok := l.filterKeys[f.Key]; ok {
+				f = Str(f.Key, "***")
+			}
+		}
+		if f.typ == deferType {
+			resolved := f.val.(func() Field)()
+			resolved.Key = f.Key // 以 Defer 构造时的字段名为准。
+			f = resolved
+		}
+		ls.buf = l.encoder.AppendField(ls.buf, f)
 	}
 }
 
@@ -254,23 +291,3 @@ func (l *coreLogger) recordWriteError(err error) {
 func (l *coreLogger) WriteErrors() int64 { return l.writeState.countValue() }
 
 func (l *coreLogger) LastWriteError() error { return l.writeState.lastValue() }
-
-// prepareField 在字段收集完成后执行脱敏与 Defer 求值,
-// 避免 context 字段的回调发生在 fieldStore 的读锁内。
-func (l *coreLogger) prepareField(f Field) Field {
-	if l.filterKeys != nil {
-		if _, ok := l.filterKeys[f.Key]; ok {
-			f.typ, f.str, f.num, f.val = strType, "***", 0, nil
-		}
-	}
-	if f.typ == deferType {
-		if fn, ok := f.val.(func() Field); ok {
-			resolved := fn()
-			resolved.Key = f.Key // Defer 构造时的 key 优先
-			f = resolved
-		} else {
-			f = Field{Key: f.Key, typ: strType, str: "<bad defer>"}
-		}
-	}
-	return f
-}

@@ -18,7 +18,7 @@
 // SDK 错误可用 errors.As 识别；失败时保留 context 取消或超时原因供 errors.Is 判定，超时不代表远端没有写入。
 //
 // OptLogRequests(true) 开启脱敏结果日志，默认关闭；不提供正文日志。
-// logit.WithStart(ctx) 启用请求级耗时，登记与结果日志开关无关。
+// ctx 启用请求级计时后，自动登记下游耗时，不受结果日志开关影响。
 // 上传、删除、元数据查询进入 SDK 后的参数错误同样登记；本地前置拒绝及签名不登记。
 // 官方 Credential.GetCredential 不接收 ctx，已开始的刷新不能保证立即取消；
 // 自定义 Reader 也须及时响应读取，调用方不能依赖超时强制中断任意阻塞的 Read。

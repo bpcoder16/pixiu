@@ -207,7 +207,7 @@ func TestRequestDurationWithMutedResultLogs(t *testing.T) {
 	})
 	client := newTestClient(t, "inventory", configure)
 	payments := newTestClient(t, "payments", configure)
-	ctx := logit.WithStart(context.Background())
+	ctx := logit.NewRequestScope(context.Background())
 	for _, client := range []*httpcall.Client{client, payments} {
 		if _, err := client.Request(logit.WithLoggerName(ctx, t.Name())).Get("https://example.test/items"); err != nil {
 			t.Fatal(err)
@@ -255,7 +255,7 @@ func TestOptLogRequestsKeepsDurationAndRestyDiagnostics(t *testing.T) {
 		}),
 	)
 	defer client.Close()
-	ctx := logit.WithStart(context.Background())
+	ctx := logit.NewRequestScope(context.Background())
 	if _, err := client.Request(ctx).Get("/ok"); err != nil {
 		t.Fatal(err)
 	}
@@ -786,7 +786,7 @@ func TestOptRestySuccessHookPanicLogsOnce(t *testing.T) {
 			panic("callback failed")
 		})
 	}))
-	ctx := logit.WithStart(context.Background())
+	ctx := logit.NewRequestScope(context.Background())
 	var recovered any
 	func() {
 		defer func() { recovered = recover() }()

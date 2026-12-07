@@ -181,7 +181,7 @@ func TestLoggingAndDuration(t *testing.T) {
 				cfg.SlowThreshold = time.Nanosecond
 			}
 			c := newTestClient(t, cfg, OptLogRequests(tt.enabled))
-			ctx := logit.WithStart(context.Background())
+			ctx := logit.NewRequestScope(context.Background())
 			_, err := c.DescribeInstance(ctx)
 			if (err != nil) != (tt.status >= 400) {
 				t.Fatalf("unexpected error: %v", err)

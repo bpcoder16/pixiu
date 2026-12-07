@@ -16,8 +16,7 @@ func (s *Scheduler) execute(job Job) {
 		return
 	}
 	defer s.work.Done()
-	ctx := logit.NewDurationScope(logit.NewContextScope(s.ctx))
-	logit.AddMeta(ctx, logit.Str(logit.LogId, logit.NewLogID()))
+	ctx := logit.NewRequestScope(s.ctx, logit.NewLogID())
 	logit.AddField(ctx, logit.Str("job_name", job.Name))
 	var cancel context.CancelFunc
 	if job.Timeout > 0 {

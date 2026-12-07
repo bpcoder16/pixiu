@@ -138,7 +138,7 @@ func TestRequestDurationIsolatedAcrossRequests(t *testing.T) {
 					}),
 				)
 				defer client.Close()
-				ctx := logit.WithStart(context.Background())
+				ctx := logit.NewRequestScope(context.Background())
 				req := client.Request(ctx)
 				var recovered any
 				var err error
@@ -216,7 +216,7 @@ func TestRequestDurationExcludesCurlPreparation(t *testing.T) {
 			}))
 		}))
 		defer client.Close()
-		ctx := logit.WithStart(context.Background())
+		ctx := logit.NewRequestScope(context.Background())
 		req := client.Request(ctx).SetDebug(true).EnableGenerateCurlOnDebug()
 		req.Method = http.MethodGet
 		req.URL = "/items"
@@ -269,7 +269,7 @@ func TestRequestDurationIsolatedFromInheritedContext(t *testing.T) {
 				return response(req, http.StatusOK), nil
 			}))
 		}))
-		req := parent.Request(logit.WithStart(context.Background()))
+		req := parent.Request(logit.NewRequestScope(context.Background()))
 		if _, err := req.Get("https://example.test/parent"); err != nil {
 			t.Fatal(err)
 		}
@@ -311,7 +311,7 @@ func TestBeforeRequestDurationIncludesCallbacks(t *testing.T) {
 						return response(req, http.StatusOK), nil
 					}))
 				}))
-				ctx := logit.WithStart(context.Background())
+				ctx := logit.NewRequestScope(context.Background())
 				var recovered any
 				var err error
 				func() {
@@ -345,7 +345,7 @@ func TestClusterRetryWithDerivedContext(t *testing.T) {
 	type attemptKey struct{}
 	synctest.Test(t, func(t *testing.T) {
 		buf := captureLogs(t)
-		ctx := logit.WithStart(t.Context())
+		ctx := logit.NewRequestScope(t.Context())
 		client := newTestClient(t, "orders", httpcall.OptCluster(httpcall.ClusterConfig{
 			BaseURLs: []string{"https://one.test", "https://two.test"},
 		}), httpcall.OptResty(func(r *resty.Client) {

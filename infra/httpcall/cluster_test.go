@@ -496,8 +496,7 @@ func TestClusterConcurrentRoundRobin(t *testing.T) {
 
 func TestClusterAttemptLogAndRetryBudget(t *testing.T) {
 	buf := captureLogs(t)
-	ctx := logit.WithStart(logit.WithContext(t.Context()))
-	logit.AddMeta(ctx, logit.Str(logit.LogId, "request-id"))
+	ctx := logit.NewRequestScope(t.Context(), "request-id")
 	var hosts []string
 	client := newTestClient(t, "orders",
 		httpcall.OptPropagateLogID(true),

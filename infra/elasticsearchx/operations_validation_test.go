@@ -207,7 +207,7 @@ func TestIndexReplicaFailuresDoNotFailWrite(t *testing.T) {
 			c := newLoggingTestClient(t, func(req *http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: 201, Body: body}, nil
 			}, OptLogRequests(true))
-			ctx := logit.WithStart(context.Background())
+			ctx := logit.NewRequestScope(context.Background())
 			err := c.Index(ctx, "products", "1", map[string]any{})
 			if !errors.Is(err, closeErr) || body.closed != 1 {
 				t.Fatalf("副本失败影响写入结果或关闭错误丢失: err=%v closed=%d", err, body.closed)

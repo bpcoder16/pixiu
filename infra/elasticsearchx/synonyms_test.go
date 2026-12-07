@@ -17,7 +17,7 @@ const clearRequestCacheResponse = `{"_shards":{"total":3,"successful":2,"failed"
 
 func TestReloadSearchAnalyzersRequestsAndResults(t *testing.T) {
 	buf := captureElasticsearchLogs(t)
-	ctx := logit.WithStart(context.Background())
+	ctx := logit.NewRequestScope(context.Background())
 	var bodies []*errorResponseBody
 	client := newLoggingTestClient(t, func(req *http.Request) (*http.Response, error) {
 		if req.Context() != ctx || req.Method != http.MethodPost || req.ContentLength != 0 {
@@ -82,7 +82,7 @@ func TestReloadSearchAnalyzersPreservesCompletedStages(t *testing.T) {
 		for _, failure := range []string{"partial", "http", "read", "close", "partial_and_close", "transport", "cancel"} {
 			t.Run(stage+"/"+failure, func(t *testing.T) {
 				buf := captureElasticsearchLogs(t)
-				ctx := logit.WithStart(context.Background())
+				ctx := logit.NewRequestScope(context.Background())
 				calls := 0
 				var failedBody *errorResponseBody
 				client := newLoggingTestClient(t, func(req *http.Request) (*http.Response, error) {

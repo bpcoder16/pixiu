@@ -22,7 +22,7 @@ func TestLocallyRejectedOperationsHaveNoDuration(t *testing.T) {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("rejected operation reached server") }))
 	defer s.Close()
 	c := newTestClient(t, testConfig(s.URL), OptLogRequests(true))
-	ctx := logit.WithStart(context.Background())
+	ctx := logit.NewRequestScope(context.Background())
 	for _, req := range []PutObjectRequest{
 		{},
 		{Key: "key"},
@@ -107,7 +107,7 @@ func TestSDKKeyValidation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			buf := captureLogs(t)
-			ctx := logit.WithStart(context.Background())
+			ctx := logit.NewRequestScope(context.Background())
 			err := tc.invoke(ctx)
 			sdkErr, ok := errors.AsType[oss.InvalidParamError](err)
 			if !ok || !strings.HasSuffix(sdkErr.Field(), ".Key") {

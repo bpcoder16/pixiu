@@ -74,7 +74,8 @@ func TestLoggerRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, route := range []string{"http", "cron"} {
-		caller := logit.WithContextLogID(logit.WithLoggerName(ctx, t.Name()+"/"+route))
+		caller := logit.WithContext(logit.WithLoggerName(ctx, t.Name()+"/"+route))
+		logit.AddMeta(caller, logit.Str(logit.LogId, logit.NewLogID()))
 		if err := client.Publish(caller, "routing.core", nil); err != nil {
 			t.Fatal(err)
 		}

@@ -5,11 +5,7 @@
 //	logger := logit.MustNew(logit.OptWriter(logit.Stdout()))
 //	logit.SetDefault(logger) // 显式启用默认日志
 //	defer logit.Close(logger)
-//	ctx := context.Background()
-//	ctx = logit.WithContextLogID(ctx)               // 入口初始化字段并生成链路 ID
-//	ctx = logit.WithStart(ctx)                      // 记录请求起点
-//	msgCtx := logit.NewContextScope(ctx)             // 并发消息各用独立字段存储
-//	msgCtx = logit.NewDurationScope(msgCtx)          // 独立计时,不继承父请求耗时表
+//	ctx := logit.NewRequestScope(context.Background(), logit.NewLogID())
 //	logit.AddField(ctx, logit.Str("uid", "42"))    // 请求级字段
 //	logit.Info(ctx, "user login", logit.Int("uid", 42))
 //	logit.AddDownstreamDurationAuto(ctx, "mysql", 12*time.Millisecond) // 自动生成 mysql_1
@@ -17,13 +13,35 @@
 //	svc := logit.With(logit.Str("mod", "Order")) // 模块级子 Logger
 //	svc.Error(ctx, "create failed", logit.Err(err))
 //
-// WithContextLogID 每次调用都会追加新的 ID，只在入口调用一次；后续直接传递 ctx。
-// 无需 ID 时仍使用 WithContext；已有 ID 时初始化后调用
-// AddMeta(ctx, Str(LogId, id))。LogIDFromContext 读取 meta 中最后一个非空字符串 LogId，
-// 不从普通字段或调用点字段读取，不改变日志重复字段的输出规则。
+// NewRequestScope 返回 context.Context，隔离父级普通字段、Meta 和计时，保留取消、
+// 期限和命名 Logger 路由。只需隔离字段时用 NewContextScope。汇总时将当前的 ctx
+// 传给 InfoDuration，派生上下文中的新起点或计时屏蔽同样生效。
+// 自定义 Logger 收到独立的字段切片，字段值为浅拷贝。明确无需计时时可直接调用 Info。
 //
-// 基础功能模块可用 AddDownstreamDurationAuto 自动编号并记录下游耗时；ctx 没有
-// WithStart 时跳过，不要求未启用耗时统计的调用方额外初始化 context。
+// NewRequestScope 最多接收一个 LogID。省略时不继承或生成 ID，已有 ID 时使用
+// logit.NewRequestScope(parent, id)。传入的 ID 原样写入 Meta，无需再调用 AddMeta。
+// LogIDFromContext 只读取 Meta 中最后一个非空字符串 LogId，不读取普通字段或调用点字段。
+// 若要复用已有字段并保留原计时状态，可在入口初始化字段并追加一个新的 ID。
+//
+//	ctx = logit.WithContext(ctx)
+//	logit.AddMeta(ctx, logit.Str(logit.LogId, logit.NewLogID()))
+//
+// 在入口调用一次 NewRequestScope，内部直接传递 ctx，避免重置字段和计时。
+// AddDownstreamDurationAuto 在启用计时时自动编号并记录下游耗时，
+// 未启用时跳过登记。汇总在同一读锁内取得总耗时和已登记的下游记录，
+// 建议等待相关下游完成后统一汇总一次。多条下游字段名共享当次汇总的字符串存储，
+// 自定义 Logger 或 Encoder 若只长期保留个别键，可用 strings.Clone 复制。
+//
+// 长流可用 WithoutDuration 屏蔽父级计时，避免下游记录在整个流中累积。
+// 每条消息独立记录字段和耗时。下面的流已有 LogID，循环外读取一次并显式传入。
+//
+//	streamCtx := logit.WithoutDuration(ctx)
+//	id, _ := logit.LogIDFromContext(streamCtx)
+//	for msg := range messages {
+//		msgCtx := logit.NewRequestScope(streamCtx, id)
+//		handleMessage(msgCtx, msg)
+//		logit.InfoDuration(msgCtx, "message done")
+//	}
 //
 // 按 context 选择命名 Logger(未注册时回退默认 Logger)：
 //
@@ -86,7 +104,8 @@
 // 初始化前取得的 Logger 或 With 子 Logger 保持空操作，需要输出时须重新获取。
 // 启动时先配置默认或命名 Logger，再通过 Default、With 或 Named 获取并缓存模块 Logger。
 // 后续 SetDefault 或命名注册不会更新已保存的空操作实例；包级 Info(ctx, ...) 等方法每次选择当前 Logger。
-// WithContext 前置约束及 panic 专用接口语义不受默认 Logger 是否配置影响。
+// 无论是否配置默认 Logger，调用 AddField、AddDebugField 或 AddMeta 前都必须初始化日志字段存储。
+// panic 专用接口的语义也不受默认 Logger 是否配置影响。
 // 测试可先用 Default 保存旧值,再用 SetDefault 替换并在结束时恢复。
 // panic 专用 Logger 独立配置脱敏字段，不继承默认 Logger 的设置。例如：
 //

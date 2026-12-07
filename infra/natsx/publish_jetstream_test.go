@@ -20,7 +20,7 @@ func TestPublishJetStreamRequiredIDAndOptionalHeaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	ctx, cancel := context.WithTimeout(logit.WithContextLogID(context.Background()), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	stream, err := c.JetStream().CreateStream(ctx, jetstream.StreamConfig{
 		Name:       "JS_OPTIONS",
@@ -31,7 +31,7 @@ func TestPublishJetStreamRequiredIDAndOptionalHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx = logit.WithStart(ctx)
+	ctx = logit.NewRequestScope(ctx, logit.NewLogID())
 	id, _ := logit.LogIDFromContext(ctx)
 	header := nats.Header{
 		jetstream.MsgIDHeader: []string{"stale-id"},
@@ -89,8 +89,9 @@ func TestPublishJetStreamRequiredIDAndOptionalHeaders(t *testing.T) {
 func TestJetStreamPublishPreservesHeadersOnError(t *testing.T) {
 	captureLogs(t)
 	c := registrationClient(t)
-	ctx, cancel := context.WithTimeout(logit.WithContextLogID(context.Background()), 3*time.Second)
+	ctx, cancel := context.WithTimeout(logit.WithContext(context.Background()), 3*time.Second)
 	defer cancel()
+	logit.AddMeta(ctx, logit.Str(logit.LogId, logit.NewLogID()))
 	for _, async := range []bool{false, true} {
 		name := "sync"
 		if async {

@@ -61,8 +61,8 @@
 // 业务仓库决定是否执行自动迁移，模型只传给主库。事务和要求读己之写的查询使用
 // MasterDB；其他可接受从库延迟的读取可使用 SlaveDB。GORM 的 Info、Warn、Error
 // 诊断消息按对应级别记录，不要求包含 SQL；LogSQL 只控制正常查询的 SQL 日志。
-// ctx 已调用 logit.WithStart 时，每次 GORM Trace 还会以 MySQL_<Name> 为前缀自动编号记录下游耗时，
-// 供业务调用 logit.InfoDuration 汇总；未调用 WithStart 时跳过。
+// ctx 启用请求级计时后，每次 GORM Trace 还会以 MySQL_<Name> 为前缀自动编号记录下游耗时，
+// 供业务调用 logit.InfoDuration 汇总；若 ctx 未启用请求级计时，则跳过登记。
 // 创建时使用内部超时 context，连接、验活与版本探测共用 InitTimeout；完成后释放，业务查询不继承它。
 //
 // 单个逻辑下游可显式初始化默认客户端，省去每次按名称查询。cfg 已由应用构造：

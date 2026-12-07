@@ -2,7 +2,7 @@
   <img src="assets/pixiu-logo.png" width="160" alt="貔貅 Pixiu 吉祥物">
 </p>
 
-# 貔貅 · Pixiu v1.0.0
+# 貔貅 · Pixiu
 
 Pixiu 是一个按包使用的 Go 后端基础库。可以从一条结构化日志开始，也可以把 HTTP 入口、下游调用和数据库查询串在同一个 `context.Context` 中，查看一次请求的总耗时和各项下游耗时。
 
@@ -10,9 +10,28 @@ Pixiu 是一个按包使用的 Go 后端基础库。可以从一条结构化日�
 
 ## 版本与兼容性
 
-**v1.0.0 是 Pixiu 的首个正式版本。从 v1.0.0 起，后续版本将对所有已发布的公开功能保持向下兼容。** 兼容范围包括公开 API、配置项及其默认行为，以及文档约定的输入、输出和错误语义。已有应用可以继续使用原有的导入路径、调用方式和配置。
+v1.0.0 是 Pixiu 的首个正式版本。向下兼容范围包括公开 API、配置项及其默认行为，以及文档约定的输入、输出和错误语义。快速开始使用已发布的 **v1.0.7**。下游耗时示例使用当前开发版，需在本地 Pixiu 源码目录运行。
 
 所有公开包共用一个 Go 模块 `github.com/bpcoder16/pixiu`。顶层包彼此独立，生产代码只依赖 Go 标准库。`infra/` 提供可以组合使用的客户端、服务和中间件。应用负责选择组件、传入配置和管理资源生命周期。
+
+### 从 WithContextLogID 迁移
+
+**破坏性变更**：当前开发版已移除 `logit.WithContextLogID`。v1.0.7 仍提供该函数，但没有 `NewRequestScope`。升级前可将 `ctx = logit.WithContextLogID(ctx)` 替换为以下两行，保留已有字段和计时状态，并追加一个新的 LogID。
+
+```go
+ctx = logit.WithContext(ctx)
+logit.AddMeta(ctx, logit.Str(logit.LogId, logit.NewLogID()))
+```
+
+如果入口需要隔离父级日志字段并重新计时，升级后可用 `ctx := logit.NewRequestScope(parent, logit.NewLogID())`。已有上游 ID 时传入 `logit.NewRequestScope(parent, id)`。最多传一个 ID，省略时不会继承或生成 ID。请求内继续传递返回的上下文。
+
+### 从 WithStart 和 NewDurationScope 迁移
+
+当前开发版移除了这两个公开函数。升级后按计时边界选择调用方式。
+
+- 原先用 `WithStart` 启动计时的入口改用 `logit.NewRequestScope(parent, id)`。已有请求作用域时直接传递 ctx，重复创建会重置字段、起点和下游编号。
+- 原先用 `NewDurationScope` 单独计时的子任务改用 `logit.NewRequestScope(parent, id)`。新作用域不共享父级普通字段和 Meta。需要沿用 LogID 时先用 `logit.LogIDFromContext(parent)` 读取，其他字段按需重新添加。
+- 长流可用 `logit.WithoutDuration(ctx)` 屏蔽父级计时，按需为单条消息创建请求作用域。
 
 ## 快速开始
 
@@ -22,7 +41,7 @@ Pixiu 是一个按包使用的 Go 后端基础库。可以从一条结构化日�
 mkdir hello-pixiu
 cd hello-pixiu
 go mod init example.com/hello-pixiu
-go get github.com/bpcoder16/pixiu/logit@v1.0.0
+go get github.com/bpcoder16/pixiu/logit@v1.0.7
 ```
 
 将下面的代码保存为 `main.go`，运行 `go run .`。
@@ -43,7 +62,8 @@ func main() {
 	)
 	defer logit.Close(logger)
 
-	ctx := logit.WithContextLogID(context.Background())
+	ctx := logit.WithContext(context.Background())
+	logit.AddMeta(ctx, logit.Str(logit.LogId, logit.NewLogID()))
 	logit.AddField(ctx, logit.Str("job", "catalog-sync"))
 	logger.Info(ctx, "开始同步")
 	logger.Info(ctx, "同步完成")
@@ -57,7 +77,7 @@ func main() {
 {"logId":"6943c048-b4b9-4685-9be8-b05810d34ec3","job":"catalog-sync","msg":"同步完成"}
 ```
 
-`WithContextLogID` 初始化日志字段并添加追踪 ID。`AddField` 追加的字段会出现在后续使用该上下文的日志里。需要让 Pixiu 组件也写入这个 Logger 时，在应用启动时调用 `logit.SetDefault(logger)`。
+`WithContext` 初始化日志字段，`AddMeta` 写入链路 ID。`AddField` 追加的字段会出现在后续使用该上下文的日志里。需要让 Pixiu 组件也写入这个 Logger 时，在应用启动时调用 `logit.SetDefault(logger)`。
 
 ## 按场景选包
 
@@ -119,10 +139,10 @@ func main() {
 
 ## 记录下游耗时
 
-下面的程序启动一个本地 HTTP 服务，调用一次健康检查接口，再输出汇总日志。它只需要本机回环端口。沿用快速开始的目录，运行以下命令，再将示例保存为 `main.go` 并执行 `go run .`。
+下面的程序启动一个本地 HTTP 服务，调用一次健康检查接口，再输出汇总日志。它只需要本机回环端口。示例使用 v1.0.7 尚未提供的 `NewRequestScope`。将代码保存到仓库外的 `hello-pixiu/main.go`，在当前开发版的 Pixiu 仓库根目录执行以下命令（假设两个目录同级）。
 
 ```sh
-go get github.com/bpcoder16/pixiu/infra/httpcall@v1.0.0
+go run ../hello-pixiu/main.go
 ```
 
 ```go
@@ -162,7 +182,7 @@ func checkHealth() error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	ctx = logit.WithStart(logit.WithContextLogID(ctx))
+	ctx = logit.NewRequestScope(ctx, logit.NewLogID())
 
 	client, err := httpcall.New("health")
 	if err != nil {
@@ -181,7 +201,7 @@ func checkHealth() error {
 }
 ```
 
-用同一个 `logId` 可以找到两条日志。`HttpCall` 记录本次调用的地址、状态码和耗时。`健康检查完成` 中的 `HttpCall_health_1_duration_ms` 表示第一次下游调用的耗时，`total_duration_ms` 表示从 `WithStart` 到输出汇总时的总耗时。
+用同一个 `logId` 可以找到两条日志。`HttpCall` 记录本次调用的地址、状态码和耗时。`健康检查完成` 中的 `HttpCall_health_1_duration_ms` 表示第一次下游调用的耗时，`total_duration_ms` 表示从 `NewRequestScope` 创建作用域到输出汇总时的总耗时。
 
 在 Gin 服务中，直接把 `c.Request.Context()` 传给下游客户端，`ginx` 会在访问日志中汇总请求耗时。需要向下游传递已有的 `logId` 时，为 HTTP 客户端设置 `httpcall.OptPropagateLogID(true)`。
 
@@ -190,7 +210,7 @@ func checkHealth() error {
 ### 客户端和退出顺序
 
 1. **启动时创建客户端。** 对支持命名注册的可关闭客户端，串行调用 `NewNamed` 或 `NewDefault`。只有 `NewDefault` 会设置默认实例，`Default()` 和 `Named(name)` 共享该实例。
-2. **请求期间复用客户端。** 每次 HTTP 调用都用 `Request(ctx)` 创建新请求。多个独立任务从同一父上下文派生时，可用 `logit.NewContextScope` 隔离可变日志字段，用 `logit.NewDurationScope` 单独计时。
+2. **请求期间复用客户端。** 每次 HTTP 调用都用 `Request(ctx)` 创建新请求。只需隔离字段时用 `logit.NewContextScope`。需要独立计时时，在入口用 `ctx := logit.NewRequestScope(parent, id)` 隔离字段并开始计时，结束时调用 `logit.InfoDuration(ctx, "request done")`。
 3. **退出时先停收，再回收资源。** `apprun` 通过 `Stop` 启动排空，`Wait(ctx)` 返回 nil 才确认完成。超时取消后，业务回调可能还在运行。确认资源不再被使用后，由所有者调用对应包的 `CloseAll`，独立 `New` 创建的客户端由创建者关闭。使用 `lifecycle.Stack` 时先登记日志关闭函数，让日志最后关闭。
 
 ### HTTP 连接池、重试和日志

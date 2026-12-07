@@ -1,6 +1,7 @@
 package websocketx
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -8,8 +9,60 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bpcoder16/pixiu/logit"
 	"github.com/gorilla/websocket"
 )
+
+func TestMessageLogScopeIsolation(t *testing.T) {
+	var output bytes.Buffer
+	logger := logit.MustNew(logit.OptWriter(logit.NewWriter(&output)))
+	old := logit.Default()
+	logit.SetDefault(logger)
+	t.Cleanup(func() {
+		logit.SetDefault(old)
+		_ = logit.Close(logger)
+	})
+
+	mark := func(ctx context.Context, name string) {
+		logit.AddMeta(ctx, logit.Str(logit.LogId, name))
+		logit.AddField(ctx, logit.Str("owner", name))
+		logit.AddDownstreamDurationAuto(ctx, name, time.Millisecond)
+	}
+	opened := make(chan context.Context, 1)
+	handled := make(chan context.Context, 2)
+	_, server := newTestEndpoint(t, Config{
+		Logger: old, // 传输事件不写入业务汇总缓冲区。
+		OnOpen: func(_ context.Context, s *Session) error {
+			mark(s.Context(), "session")
+			opened <- s.Context()
+			return nil
+		},
+		OnMessage: func(ctx context.Context, _ *Session, m Message) error {
+			mark(ctx, string(m.Data))
+			handled <- ctx
+			return nil
+		},
+	})
+	c := dialTest(t, server)
+	parent := await(t, opened)
+	for _, name := range []string{"first", "second"} {
+		if err := c.WriteMessage(websocket.TextMessage, []byte(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 两条消息都登记后再汇总，既检查继承，也检查后续消息是否反向污染已有作用域。
+	first, second := await(t, handled), await(t, handled)
+	for name, ctx := range map[string]context.Context{"session": parent, "first": first, "second": second} {
+		output.Reset()
+		logit.InfoDuration(ctx, "summary")
+		line := output.String()
+		if strings.Count(line, " logId=[") != 1 || !strings.Contains(line, " logId=["+name+"]") ||
+			strings.Count(line, " owner=[") != 1 || !strings.Contains(line, " owner=["+name+"]") ||
+			strings.Count(line, "_duration_ms=[") != 3 || !strings.Contains(line, " "+name+"_1_duration_ms=[1.000]") {
+			t.Errorf("%s 的字段或计时未隔离: %s", name, line)
+		}
+	}
+}
 
 func TestReadFailuresKeepCloseClassification(t *testing.T) {
 	for _, tc := range []struct {

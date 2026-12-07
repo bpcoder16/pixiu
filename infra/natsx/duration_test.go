@@ -22,7 +22,7 @@ func TestOutboundDurationSummary(t *testing.T) {
 	}{
 		{name: "enabled", timing: true},
 		{name: "filtered", timing: true, filtered: true},
-		{name: "withoutStart"},
+		{name: "withoutTiming"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			buf := captureLogs(t)
@@ -62,7 +62,7 @@ func TestOutboundDurationSummary(t *testing.T) {
 			}
 			ctx := context.Background()
 			if tt.timing {
-				ctx = logit.WithStart(ctx)
+				ctx = logit.NewRequestScope(ctx)
 			}
 			ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
@@ -120,7 +120,7 @@ func TestOutboundDurationSummary(t *testing.T) {
 			}
 			if !tt.timing {
 				if count != 0 {
-					t.Fatalf("未启用 WithStart 时不应登记耗时: %v", summary)
+					t.Fatalf("未启用计时 时不应登记耗时: %v", summary)
 				}
 				return
 			}

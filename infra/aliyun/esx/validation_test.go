@@ -53,7 +53,7 @@ func TestRejectedOperationsHaveNoDuration(t *testing.T) {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("rejected operation reached server") }))
 	defer s.Close()
 	c := newTestClient(t, testConfig(s.URL), OptLogRequests(true))
-	ctx := logit.WithStart(context.Background())
+	ctx := logit.NewRequestScope(context.Background())
 	if _, err := c.ListSynonymsDicts(nil); err == nil {
 		t.Fatal("nil context accepted")
 	}

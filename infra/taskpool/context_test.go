@@ -30,8 +30,10 @@ func TestTaskContextPreservesLogIDAcrossQueueAndRetry(t *testing.T) {
 	type key struct{}
 	parent, cancel := context.WithTimeout(context.Background(), time.Hour)
 	defer cancel()
-	first := logit.WithContextLogID(context.WithValue(parent, key{}, "first"))
-	second := logit.WithContextLogID(context.WithValue(context.Background(), key{}, "second"))
+	first := logit.WithContext(context.WithValue(parent, key{}, "first"))
+	logit.AddMeta(first, logit.Str(logit.LogId, logit.NewLogID()))
+	second := logit.WithContext(context.WithValue(context.Background(), key{}, "second"))
+	logit.AddMeta(second, logit.Str(logit.LogId, logit.NewLogID()))
 	firstID, _ := logit.LogIDFromContext(first)
 	secondID, _ := logit.LogIDFromContext(second)
 	release := make(chan struct{})
@@ -99,8 +101,9 @@ func TestTaskContextAndChildIgnorePoolCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Shutdown()
-	source, cancel := context.WithCancelCause(logit.WithContextLogID(context.Background()))
+	source, cancel := context.WithCancelCause(logit.WithContext(context.Background()))
 	defer cancel(nil)
+	logit.AddMeta(source, logit.Str(logit.LogId, logit.NewLogID()))
 	wantID, _ := logit.LogIDFromContext(source)
 	started := make(chan context.Context, 1)
 	release := make(chan struct{})
@@ -155,7 +158,8 @@ func TestTaskContextsIsolateLogFieldsAndGenerateIDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	source := logit.WithContextLogID(context.Background())
+	source := logit.WithContext(context.Background())
+	logit.AddMeta(source, logit.Str(logit.LogId, logit.NewLogID()))
 	logit.AddMeta(source, logit.Str("parent_meta", "parent"))
 	logit.AddField(source, logit.Str("parent_field", "parent"))
 	wantID, _ := logit.LogIDFromContext(source)
@@ -273,7 +277,7 @@ func TestTaskDurationStartsAtAcceptanceAndIsolatesParent(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		parent := logit.WithStart(logit.WithContextLogID(context.Background()))
+		parent := logit.NewRequestScope(context.Background(), logit.NewLogID())
 		id, _ := logit.LogIDFromContext(parent)
 		logit.AddDownstreamDurationAuto(parent, "parent", time.Millisecond)
 		time.Sleep(7 * time.Millisecond)

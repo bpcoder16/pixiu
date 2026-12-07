@@ -98,7 +98,7 @@ func (e *Endpoint) recordDrainFailure(kind string) {
 }
 
 func scope(parent context.Context) context.Context {
-	return logit.NewDurationScope(logit.NewContextScope(parent))
+	return logit.NewRequestScope(parent)
 }
 
 func eventLevel(event Event) logit.Level {

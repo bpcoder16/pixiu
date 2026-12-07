@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -82,15 +83,13 @@ func TestFacadeBasic(t *testing.T) {
 	}
 }
 
-func TestInfoDurationOnlyAddsFieldWithStart(t *testing.T) {
+func TestInfoDurationOnlyAddsFieldsForTimedContext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		buf := capture(t)
-		ctx := logit.WithStart(context.Background())
+		ctx := logit.NewRequestScope(context.Background())
 		logit.Info(ctx, "ordinary")
 		time.Sleep(12 * time.Millisecond)
-		if same := logit.WithStart(ctx); same != ctx {
-			t.Fatal("重复 WithStart 应保留首次起点和原 context")
-		}
+		ctx = logit.WithLoggerName(ctx, "")
 		logit.AddDownstreamDurationAuto(ctx, "redis", 2*time.Millisecond)
 		logit.AddDownstreamDurationAuto(context.WithValue(ctx, routeTestKey{}, true), "redis", 3*time.Millisecond)
 		logit.AddDownstreamDurationAuto(ctx, "redis", 2*time.Millisecond)
@@ -126,7 +125,7 @@ func TestInfoDurationUsesNamedJSONLoggerAndBusinessCaller(t *testing.T) {
 			logit.OptEncoder(logit.DefaultJSONEncoder),
 			logit.OptCaller(true),
 		))
-		ctx := logit.WithLoggerName(logit.WithStart(context.Background()), name)
+		ctx := logit.WithLoggerName(logit.NewRequestScope(context.Background()), name)
 		logit.AddDownstreamDurationAuto(ctx, "mysql", time.Millisecond)
 		logit.AddDownstreamDurationAuto(ctx, "mysql", time.Millisecond)
 		time.Sleep(1500 * time.Microsecond)
@@ -154,10 +153,73 @@ func TestInfoDurationUsesNamedJSONLoggerAndBusinessCaller(t *testing.T) {
 	})
 }
 
+type durationRecorder struct {
+	logit.Logger
+	records [][]logit.Field
+}
+
+func (r *durationRecorder) Output(_ context.Context, level logit.Level, depth int, _ string, fields ...logit.Field) {
+	if level == logit.InfoLevel && depth == 1 {
+		// 故意保留原切片，验证后续输出不会复用自定义 Logger 收到的字段。
+		r.records = append(r.records, fields)
+	}
+}
+
+func TestInfoDurationWrappedLogger(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		recorder := &durationRecorder{Logger: logit.MustNew(
+			logit.OptWriter(logit.NewWriter(&bytes.Buffer{})),
+			logit.OptMinLevel(logit.WarnLevel),
+		)}
+		old := logit.Default()
+		logit.SetDefault(recorder)
+		defer logit.SetDefault(old)
+
+		scope := logit.NewRequestScope(t.Context())
+		logit.AddDownstreamDurationAuto(scope, "db", 2*time.Millisecond)
+		logit.AddDownstreamDurationAuto(scope, "cache", time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
+		fields := []logit.Field{logit.Str("arg", "first")}
+		logit.InfoDuration(scope, "first", fields...)
+		fields[0] = logit.Str("arg", "second")
+		logit.AddDownstreamDurationAuto(scope, "rpc", time.Millisecond)
+		logit.InfoDuration(context.WithValue(scope, routeTestKey{}, true), "second", fields...)
+		logit.InfoDuration(logit.WithoutDuration(scope), "untimed", fields...)
+		fields[0] = logit.Str("arg", "changed")
+
+		if len(recorder.records) != 3 {
+			t.Fatalf("Info 关闭时三次汇总仍应调用 Output(InfoLevel, 1)，收到 %d 次", len(recorder.records))
+		}
+		want := [][]logit.Field{
+			{
+				logit.Str("arg", "first"),
+				logit.Dur("cache_2_duration_ms", time.Millisecond),
+				logit.Dur("db_1_duration_ms", 2*time.Millisecond),
+				logit.Dur("self_duration_ms", 2*time.Millisecond),
+				logit.Dur("total_duration_ms", 5*time.Millisecond),
+			},
+			{
+				logit.Str("arg", "second"),
+				logit.Dur("cache_2_duration_ms", time.Millisecond),
+				logit.Dur("rpc_3_duration_ms", time.Millisecond),
+				logit.Dur("db_1_duration_ms", 2*time.Millisecond),
+				logit.Dur("self_duration_ms", time.Millisecond),
+				logit.Dur("total_duration_ms", 5*time.Millisecond),
+			},
+			{logit.Str("arg", "second")},
+		}
+		for i, got := range recorder.records {
+			if !slices.Equal(got, want[i]) {
+				t.Errorf("第 %d 次汇总字段 = %v, want %v", i+1, got, want[i])
+			}
+		}
+	})
+}
+
 func TestInfoDurationWithoutDownstream(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		buf := capture(t)
-		ctx := logit.WithStart(context.Background())
+		ctx := logit.NewRequestScope(context.Background())
 		time.Sleep(3 * time.Millisecond)
 		logit.InfoDuration(ctx, "without downstream")
 		if got := buf.String(); !strings.Contains(got, "self_duration_ms=[3.000] total_duration_ms=[3.000]") {
@@ -167,7 +229,7 @@ func TestInfoDurationWithoutDownstream(t *testing.T) {
 }
 
 func TestAddDownstreamDurationAutoRejectsInvalidPrefixes(t *testing.T) {
-	ctx := logit.WithStart(context.Background())
+	ctx := logit.NewRequestScope(context.Background())
 	for _, scope := range []struct {
 		name string
 		ctx  context.Context
@@ -193,7 +255,7 @@ func TestAddDownstreamDurationAutoRejectsInvalidPrefixes(t *testing.T) {
 
 func TestAddDownstreamDurationAuto(t *testing.T) {
 	buf := capture(t)
-	ctx := logit.WithStart(context.Background())
+	ctx := logit.NewRequestScope(context.Background())
 	logit.AddDownstreamDurationAuto(ctx, "mysql", 2*time.Millisecond)
 	logit.AddDownstreamDurationAuto(ctx, "httpcall", 3*time.Millisecond)
 	logit.AddDownstreamDurationAuto(ctx, "mysql", 4*time.Millisecond)
@@ -212,7 +274,7 @@ func TestAddDownstreamDurationAuto(t *testing.T) {
 
 func TestAddDownstreamDurationAutoConcurrent(t *testing.T) {
 	buf := capture(t)
-	ctx := logit.WithStart(context.Background())
+	ctx := logit.NewRequestScope(context.Background())
 	var wg sync.WaitGroup
 	for i := 0; i < 16; i++ {
 		wg.Add(1)
@@ -232,28 +294,52 @@ func TestAddDownstreamDurationAutoConcurrent(t *testing.T) {
 }
 
 func TestAddDownstreamDurationAutoConcurrentSnapshot(t *testing.T) {
+	const steps = 16
 	buf := capture(t)
-	ctx := logit.WithStart(context.Background())
+	parent := logit.NewRequestScope(t.Context())
+	start := make(chan struct{})
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 32; i++ {
-			logit.InfoDuration(ctx, "during concurrent calls")
+	for _, id := range []string{"first", "second"} {
+		scope := logit.NewRequestScope(parent, id)
+		// 原始和派生上下文共享计时状态，最后一次登记后的快照一定包含全部记录。
+		for _, ctx := range []context.Context{scope, context.WithValue(scope, routeTestKey{}, true)} {
+			wg.Go(func() {
+				<-start
+				for range steps {
+					logit.AddDownstreamDurationAuto(ctx, id, time.Microsecond)
+					logit.InfoDuration(ctx, id)
+				}
+			})
 		}
-	}()
-	for i := 0; i < 32; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			logit.AddDownstreamDurationAuto(ctx, "call", time.Microsecond)
-		}()
 	}
+	close(start)
 	wg.Wait()
-	logit.InfoDuration(ctx, "after concurrent calls")
+
+	// 写出顺序不等于快照顺序，逐行检查编号连续性，按请求分别取最大值。
+	largest := make(map[string]int)
 	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
-	if got := strings.Count(lines[len(lines)-1], "_duration_ms="); got != 34 {
-		t.Fatalf("最后一行应输出 32 个下游、self 和 total，实际 %d: %q", got, lines[len(lines)-1])
+	if len(lines) != 4*steps {
+		t.Fatalf("汇总行数 = %d，期望 %d", len(lines), 4*steps)
+	}
+	for _, line := range lines {
+		_, msg, _ := strings.Cut(line, " msg=[")
+		id := strings.TrimSuffix(msg, "]")
+		if strings.Count(line, " logId=[") != 1 || !strings.Contains(line, " logId=["+id+"]") {
+			t.Fatalf("请求字段串用: %q", line)
+		}
+		n := strings.Count(line, "_duration_ms=") - 2
+		if n < 1 || !strings.Contains(line, " self_duration_ms=") || !strings.Contains(line, " total_duration_ms=") {
+			t.Fatalf("耗时快照不完整: %q", line)
+		}
+		for i := 1; i <= n; i++ {
+			if !strings.Contains(line, fmt.Sprintf(" %s_%d_duration_ms=[0.001]", id, i)) {
+				t.Fatalf("请求 %s 缺少第 %d 次登记: %q", id, i, line)
+			}
+		}
+		largest[id] = max(largest[id], n)
+	}
+	if largest["first"] != 2*steps || largest["second"] != 2*steps {
+		t.Fatalf("并发登记丢失或串用: %v", largest)
 	}
 }
 
