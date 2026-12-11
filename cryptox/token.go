@@ -58,7 +58,7 @@ func (c *AESGCM) DecryptToken(token, purpose string) ([]byte, error) {
 		return nil, ErrDecrypt
 	}
 	// Strict 仍会忽略 CR/LF，须单独拒绝；其他非法字符和非零尾部位交给解码器检查。
-	if strings.ContainsAny(encoded, "\r\n") {
+	if strings.IndexByte(encoded, '\r') >= 0 || strings.IndexByte(encoded, '\n') >= 0 {
 		return nil, ErrDecrypt
 	}
 	encrypted, err := tokenEncoding.DecodeString(encoded)

@@ -1,10 +1,14 @@
 package cryptox_test
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -27,11 +31,11 @@ func ExampleHMACSHA256() {
 	if err != nil {
 		panic(err)
 	}
-	req, err := http.NewRequest(http.MethodPost, "https://internal.example/jobs?queue=normal", nil)
+	body := []byte(`{"job":"42"}`)
+	req, err := http.NewRequest(http.MethodPost, "https://internal.example?queue=normal", bytes.NewReader(body))
 	if err != nil {
 		panic(err)
 	}
-	body := []byte(`{"job":"42"}`)
 	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
 	message, err := requestMessage(req, body, timestamp, nonce)
 	if err != nil {
@@ -41,8 +45,34 @@ func ExampleHMACSHA256() {
 	if err != nil {
 		panic(err)
 	}
-	// 接收端从请求重建相同 message，再验证签名；成功后还须校验时间窗口并原子登记 nonce。
-	fmt.Println(signer.Verify(message, signature))
+	req.Header.Set("X-Timestamp", timestamp)
+	req.Header.Set("X-Nonce", nonce)
+	req.Header.Set("X-Signature", hex.EncodeToString(signature))
+
+	// 在内存中传输 HTTP 请求，接收端只使用实际收到的字段和正文重建签名消息。
+	var wire bytes.Buffer
+	if err := req.Write(&wire); err != nil {
+		panic(err)
+	}
+	incoming, err := http.ReadRequest(bufio.NewReader(&wire))
+	if err != nil {
+		panic(err)
+	}
+	defer incoming.Body.Close()
+	receivedBody, err := io.ReadAll(http.MaxBytesReader(nil, incoming.Body, 64<<10))
+	if err != nil {
+		panic(err)
+	}
+	receivedMessage, err := requestMessage(incoming, receivedBody, incoming.Header.Get("X-Timestamp"), incoming.Header.Get("X-Nonce"))
+	if err != nil {
+		panic(err)
+	}
+	receivedSignature, err := hex.DecodeString(incoming.Header.Get("X-Signature"))
+	if err != nil {
+		panic(err)
+	}
+	// 成功后还须校验时间窗口并原子登记 nonce。
+	fmt.Println(signer.Verify(receivedMessage, receivedSignature))
 	// Output: true
 }
 
@@ -58,12 +88,17 @@ func requestMessage(req *http.Request, body []byte, timestamp, nonce string) ([]
 			return nil, fmt.Errorf("duplicate query parameter")
 		}
 	}
+	path := req.URL.EscapedPath()
+	if path == "" {
+		// HTTP 请求会把空路径写成 "/"。
+		path = "/"
+	}
 	digest := sha256.Sum256(body)
 	fields := []string{
 		"cryptox:request:v1",
 		req.Method,
 		req.Host,
-		req.URL.EscapedPath(),
+		path,
 		query.Encode(),
 		string(digest[:]),
 		timestamp,

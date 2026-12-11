@@ -12,9 +12,7 @@ func RandomBytes(size int) ([]byte, error) {
 		return nil, ErrInvalidSize
 	}
 	result := make([]byte, size)
-	if _, err := rand.Read(result); err != nil {
-		return nil, err
-	}
+	rand.Read(result)
 	return result, nil
 }
 

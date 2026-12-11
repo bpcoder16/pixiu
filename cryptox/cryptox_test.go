@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -60,6 +61,21 @@ func TestHMACSHA256(t *testing.T) {
 		if err != nil || !bytes.Equal(got, mac.Sum(nil)) || !other.Verify(message, got) {
 			t.Fatalf("与标准库不一致: %v", err)
 		}
+	}
+}
+
+func TestAESGCMPlaintextLimit(t *testing.T) {
+	c, err := NewAESGCM(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 直接核对可编码长度，避免为 32 位边界测试分配接近 2 GiB 的明文。
+	want := uint64(1<<36 - 32)
+	if math.MaxInt == math.MaxInt32 {
+		want = uint64(math.MaxInt32 - c.aead.Overhead())
+	}
+	if maxGCMPlaintext != want {
+		t.Fatalf("最大明文长度 = %d，期望 %d", maxGCMPlaintext, want)
 	}
 }
 
