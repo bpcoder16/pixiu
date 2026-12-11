@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -34,21 +35,21 @@ type taskJob struct {
 }
 
 type taskState struct {
-	result   Result
-	finished bool
+	result Result
+	// 取消后跳过的任务也可登记结果；未登记的结果由 collectResults 补齐。
+	resultRecorded bool
 }
 
 type runState struct {
 	sync.Mutex
 	tasks    []taskState
 	deadline time.Time
-	closed   bool
 }
 
 func (s *runState) start(index int) bool {
 	s.Lock()
 	defer s.Unlock()
-	if s.closed || !time.Now().Before(s.deadline) {
+	if s.tasks == nil || !time.Now().Before(s.deadline) {
 		return false
 	}
 	s.tasks[index].result.Started = true
@@ -59,61 +60,77 @@ func (s *runState) finish(index int, result Result) {
 	if s.deadline.IsZero() {
 		// 未设置整体超时时等待全部任务结束，每个任务只写自己的槽位。
 		s.tasks[index].result = result
+		s.tasks[index].resultRecorded = true
 		return
 	}
 	s.Lock()
-	if !s.closed {
+	if s.tasks != nil {
 		s.tasks[index].result = result
-		s.tasks[index].finished = true
+		s.tasks[index].resultRecorded = true
 	}
 	s.Unlock()
 }
 
-func (s *runState) snapshot() []Result {
+func (s *runState) snapshot() []taskState {
 	if s.deadline.IsZero() {
-		results := make([]Result, len(s.tasks))
-		for index, task := range s.tasks {
-			results[index] = task.result
-		}
-		return results
+		return s.tasks
 	}
+	// 锁内移交结果切片，迟到的任务不再写入，也不持有已完成的结果。
 	s.Lock()
-	defer s.Unlock()
-	results := make([]Result, len(s.tasks))
-	for index, task := range s.tasks {
-		if !task.finished {
-			results[index] = Result{Err: context.DeadlineExceeded, Started: task.result.Started, TimedOut: true}
-			continue
-		}
-		results[index] = task.result
-	}
-	// 超时后尚未返回的任务不会修改快照，也不应让其值留在后台任务中。
-	s.closed = true
+	tasks := s.tasks
 	s.tasks = nil
-	return results
+	s.Unlock()
+	return tasks
 }
 
 func runTask(ctx context.Context, job taskJob, cancelOnError context.CancelFunc, state *runState) {
 	var result Result
+	ctxErr := ctx.Err()
 	switch {
 	case job.item.fn == nil:
 		result.Err = ErrNilTask
-	case ctx.Err() != nil:
+	case ctxErr != nil:
 		// 取消后保留任务名，但不调用尚未开始的函数。
-		result.Err = ctx.Err()
+		result.Err = ctxErr
+		if result.Err == context.DeadlineExceeded && !state.deadline.IsZero() {
+			// 父级更早超时仍属于取消跳过，整体超时则留给快照统一标记。
+			if deadline, ok := ctx.Deadline(); ok && deadline.Equal(state.deadline) {
+				return
+			}
+		}
 	case !state.deadline.IsZero() && !state.start(job.index):
-		result.Err = context.DeadlineExceeded
+		return
 	default:
 		result = callTask(ctx, job.item)
 	}
-	if result.Err != nil && cancelOnError != nil {
+	// 取消传播可能跨过截止时间，先保存结果，避免快照将失败任务误记为超时。
+	state.finish(job.index, result)
+	// 开始前已观察到取消时，保留逐项错误，无需再次传播取消。
+	if result.Err != nil && cancelOnError != nil && ctxErr == nil {
 		cancelOnError()
 	}
-	state.finish(job.index, result)
 }
 
-func runTasks(ctx context.Context, items []namedTask, limit int, deadline time.Time, cancelOnError context.CancelFunc) []Result {
-	state := &runState{tasks: make([]taskState, len(items)), deadline: deadline}
+func runTasks(ctx context.Context, items []namedTask, limit int, deadline time.Time, cancelOnError context.CancelFunc) []taskState {
+	tasks := make([]taskState, len(items))
+	if err := ctx.Err(); err != nil {
+		// 整体时限也已耗尽时，留给 collectResults 统一处理。
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			return tasks
+		}
+		for i, item := range items {
+			tasks[i].resultRecorded = true
+			tasks[i].result.Err = err
+			if item.fn == nil {
+				tasks[i].result.Err = ErrNilTask
+			}
+		}
+		return tasks
+	}
+	state := &runState{
+		tasks:    tasks,
+		deadline: deadline,
+	}
 	if limit > 0 && limit < len(items) {
 		runLimitedTasks(ctx, items, limit, cancelOnError, state)
 	} else {
@@ -123,21 +140,24 @@ func runTasks(ctx context.Context, items []namedTask, limit int, deadline time.T
 }
 
 func runLimitedTasks(ctx context.Context, items []namedTask, limit int, cancelOnError context.CancelFunc, state *runState) {
-	jobs := make(chan taskJob)
-	var wg sync.WaitGroup
-	wg.Add(limit)
-	for range limit {
-		go func() {
-			defer wg.Done()
-			for job := range jobs {
-				runTask(ctx, job, cancelOnError, state)
+	var next atomic.Uint64
+	work := func() {
+		for {
+			i := next.Add(1) - 1
+			if i >= uint64(len(items)) {
+				return
 			}
-		}()
+			runTask(ctx, taskJob{index: int(i), item: items[i]}, cancelOnError, state)
+		}
 	}
-	for index, item := range items {
-		jobs <- taskJob{index: index, item: item}
+	var wg sync.WaitGroup
+	for range limit {
+		// 轻量任务可能已被先启动的 worker 全部领取。
+		if next.Load() >= uint64(len(items)) {
+			break
+		}
+		wg.Go(work)
 	}
-	close(jobs)
 	wg.Wait()
 }
 
@@ -183,12 +203,20 @@ func runDirectTasks(ctx context.Context, items []namedTask, cancelOnError contex
 	}
 }
 
-func collectResults(items []namedTask, results []Result) (Report, error) {
+func collectResults(items []namedTask, results []taskState) (Report, error) {
 	report := Report{Results: make(map[string]Result, len(items))}
 	var taskErrors []error
 	timedOut := false
 	for index, item := range items {
-		result := results[index]
+		result := results[index].result
+		if !results[index].resultRecorded {
+			if item.fn == nil {
+				result.Err = ErrNilTask
+			} else {
+				result.Err = context.DeadlineExceeded
+				result.TimedOut = true
+			}
+		}
 		report.Results[item.name] = result
 		if result.TimedOut {
 			timedOut = true

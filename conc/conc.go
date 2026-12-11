@@ -121,14 +121,17 @@ func RunNamed(ctx context.Context, tasks map[string]Task, opts ...Option) (repor
 	}
 	runCtx := ctx
 	var deadline time.Time
-	var cancelTimeout context.CancelFunc
+	var cancelOnError context.CancelFunc
 	if o.timeoutSet {
+		var cancelTimeout context.CancelFunc
 		deadline = start.Add(o.timeout)
 		runCtx, cancelTimeout = context.WithDeadline(ctx, deadline)
 		defer cancelTimeout()
-	}
-	var cancelOnError context.CancelFunc
-	if o.cancelOnError {
+		// 失败时复用截止时间的取消函数，整体等待仍由独立定时器控制。
+		if o.cancelOnError {
+			cancelOnError = cancelTimeout
+		}
+	} else if o.cancelOnError {
 		runCtx, cancelOnError = context.WithCancel(runCtx)
 		defer cancelOnError()
 	}

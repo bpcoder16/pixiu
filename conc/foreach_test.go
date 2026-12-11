@@ -36,6 +36,34 @@ func TestForEachInputs(t *testing.T) {
 	}
 }
 
+func TestForEachSerialWriteback(t *testing.T) {
+	for _, tc := range []struct {
+		items []int
+		limit int
+	}{
+		{[]int{1}, 4},
+		{[]int{1, 2, 3}, 1},
+	} {
+		next := 0
+		err := ForEach(t.Context(), tc.items, tc.limit, func(_ context.Context, item *int) error {
+			if next >= len(tc.items) || item != &tc.items[next] {
+				return errors.New("回调未按顺序收到原切片元素")
+			}
+			*item *= 2
+			next++
+			return nil
+		})
+		if err != nil || next != len(tc.items) {
+			t.Fatalf("执行 %d 次，错误 %v", next, err)
+		}
+		for i, value := range tc.items {
+			if value != 2*(i+1) {
+				t.Fatalf("第 %d 项写回结果为 %d", i, value)
+			}
+		}
+	}
+}
+
 func TestForEachLimitAndWriteback(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		items := make([]int, 17)
@@ -64,6 +92,38 @@ func TestForEachLimitAndWriteback(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestForEachHighLimit(t *testing.T) {
+	const size = 1024
+	items := make([]int, size)
+	err := ForEach(t.Context(), items, size, func(_ context.Context, item *int) error {
+		*item++
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, count := range items {
+		if count != 1 {
+			t.Fatalf("第 %d 项执行了 %d 次", i, count)
+		}
+	}
+
+	failure := errors.New("首项失败")
+	var active atomic.Int32
+	err = ForEach(t.Context(), items, size, func(ctx context.Context, item *int) error {
+		if item == &items[0] {
+			return failure
+		}
+		active.Add(1)
+		defer active.Add(-1)
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	if err != failure || active.Load() != 0 {
+		t.Fatalf("首项失败后仍有 %d 个回调在执行，错误 %v", active.Load(), err)
+	}
 }
 
 func TestForEachCancelsAndWaits(t *testing.T) {
@@ -99,6 +159,22 @@ func TestForEachCancelsAndWaits(t *testing.T) {
 			t.Fatalf("未保留原始错误或取消了父 context: %v", err)
 		}
 	})
+}
+
+func TestForEachParentCanceledDuringWork(t *testing.T) {
+	for _, limit := range []int{1, 2} {
+		parent, cancel := context.WithCancelCause(t.Context())
+		cause := errors.New("调用方中止遍历")
+		var calls atomic.Int32
+		err := ForEach(parent, []int{0, 1, 2}, limit, func(ctx context.Context, _ *int) error {
+			calls.Add(1)
+			cancel(cause)
+			return ctx.Err()
+		})
+		if n := calls.Load(); err != cause || n < 1 || int(n) > limit {
+			t.Fatalf("并发上限 %d，执行 %d 次，返回 %v", limit, n, err)
+		}
+	}
 }
 
 func TestForEachPanic(t *testing.T) {

@@ -31,8 +31,8 @@ func ForEach[T any](ctx context.Context, items []T, limit int, fn func(context.C
 	if limit == 1 || len(items) == 1 {
 		for i := range items {
 			err := callItem(ctx, i, &items[i], fn)
-			if cause := context.Cause(ctx); cause != nil {
-				return cause
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
 			}
 			if err != nil {
 				return err
@@ -56,9 +56,12 @@ func ForEach[T any](ctx context.Context, items []T, limit int, fn func(context.C
 			}
 		}
 	}
-	// 调用方也处理任务，额外 goroutine 数量只与并发上限和元素数的较小值有关。
+	// 调用方也处理任务。已有协程可能在启动期间就领完全部工作或触发取消。
 	var wg sync.WaitGroup
 	for range min(limit, len(items)) - 1 {
+		if ctx.Err() != nil || next.Load() >= uint64(len(items)) {
+			break
+		}
 		wg.Go(work)
 	}
 	work()

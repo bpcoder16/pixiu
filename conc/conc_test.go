@@ -3,10 +3,12 @@ package conc
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -225,6 +227,151 @@ func TestRunNamedLimitsActiveTasks(t *testing.T) {
 	results := report.Results
 	if err != nil || len(results) != 3 {
 		t.Fatalf("RunNamed = %v, %v", results, err)
+	}
+}
+
+func TestRunNamedLimitedRunsEachTaskOnce(t *testing.T) {
+	const size = 1024
+	calls := make([]atomic.Int32, size)
+	tasks := make(map[string]Task, size)
+	for i := range size {
+		tasks[strconv.Itoa(i)] = func(context.Context) (any, error) {
+			calls[i].Add(1)
+			return i, nil
+		}
+	}
+	for _, limit := range []int{8, size - 1} {
+		for i := range calls {
+			calls[i].Store(0)
+		}
+		report, err := RunNamed(t.Context(), tasks, WithLimit(limit))
+		if err != nil || len(report.Results) != size {
+			t.Fatalf("限额 %d，结果数量 %d，错误 %v", limit, len(report.Results), err)
+		}
+		for i := range size {
+			r := report.Results[strconv.Itoa(i)]
+			if n := calls[i].Load(); n != 1 || !r.Started || r.Value != i {
+				t.Fatalf("限额 %d，任务 %d 执行 %d 次，结果 %+v", limit, i, n, r)
+			}
+		}
+	}
+}
+
+func TestRunNamedHighLimitReachesCapacity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const limit = 128
+		var started atomic.Int32
+		release := make(chan struct{})
+		tasks := make(map[string]Task, limit+1)
+		for i := range limit + 1 {
+			tasks[strconv.Itoa(i)] = func(context.Context) (any, error) {
+				started.Add(1)
+				<-release
+				return nil, nil
+			}
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := RunNamed(t.Context(), tasks, WithLimit(limit))
+			done <- err
+		}()
+		synctest.Wait()
+		if n := started.Load(); n != limit {
+			t.Errorf("阻塞期间启动 %d 项，期望 %d 项", n, limit)
+		}
+		close(release)
+		if err := <-done; err != nil || started.Load() != limit+1 {
+			t.Fatalf("解除阻塞后启动 %d 项，错误 %v", started.Load(), err)
+		}
+	})
+}
+
+func TestRunNamedAlreadyCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(errors.New("请求终止"))
+	tasks := map[string]Task{
+		"nil": nil,
+		"valid": func(context.Context) (any, error) {
+			t.Error("父 context 已取消，不应启动任务")
+			return nil, nil
+		},
+	}
+	for _, opts := range [][]Option{
+		nil,
+		{WithLimit(1), WithCancelOnError()},
+		{WithTimeout(time.Minute)},
+		{WithTimeout(time.Minute), WithCancelOnError()},
+	} {
+		report, err := RunNamed(ctx, tasks, opts...)
+		if len(report.Results) != 2 || !errors.Is(err, context.Canceled) || !errors.Is(err, ErrNilTask) {
+			t.Fatalf("未保留取消和 nil 任务错误: %+v, %v", report, err)
+		}
+		for name, want := range map[string]error{"nil": ErrNilTask, "valid": context.Canceled} {
+			if r := report.Results[name]; r != (Result{Err: want}) {
+				t.Fatalf("任务 %q 应跳过并返回 %v，实际 %+v", name, want, r)
+			}
+		}
+	}
+}
+
+func TestRunNamedAlreadyExpiredParent(t *testing.T) {
+	parent, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	report, err := RunNamed(parent, map[string]Task{
+		"nil": nil,
+		"valid": func(context.Context) (any, error) {
+			t.Error("父级已超时，不应启动任务")
+			return nil, nil
+		},
+	}, WithTimeout(time.Minute), WithCancelOnError())
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrNilTask) ||
+		report.Results["valid"] != (Result{Err: context.DeadlineExceeded}) ||
+		report.Results["nil"] != (Result{Err: ErrNilTask}) {
+		t.Fatalf("父级超时不应标记为整体超时: %+v, %v", report, err)
+	}
+}
+
+func TestRunTasksCanceledWithExpiredDeadline(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	items := []namedTask{
+		{name: "nil"},
+		{
+			name: "valid",
+			fn: func(context.Context) (any, error) {
+				t.Error("整体时限已耗尽，不应启动任务")
+				return nil, nil
+			},
+		},
+	}
+	results := runTasks(ctx, items, 0, time.Now().Add(-time.Second), nil)
+	report, err := collectResults(items, results)
+	r := report.Results["valid"]
+	if r.Started || !r.TimedOut || r.Err != context.DeadlineExceeded || r.Duration != 0 ||
+		report.Results["nil"] != (Result{Err: ErrNilTask}) || !errors.Is(err, ErrNilTask) ||
+		!errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		t.Fatalf("整体时限耗尽时的错误优先级不正确: %+v, %v", report, err)
+	}
+}
+
+func TestRunTasksAlreadyCanceledSkipsWorkerAllocation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	items := make([]namedTask, 512)
+	for i := range items {
+		items[i].fn = func(context.Context) (any, error) {
+			t.Error("不应启动任务")
+			return nil, nil
+		}
+	}
+	// 只测调度阶段，排除聚合错误时逐项包装任务名的分配。
+	for _, deadline := range []time.Time{{}, time.Now().Add(time.Minute)} {
+		allocs := testing.AllocsPerRun(3, func() {
+			runTasks(ctx, items, 0, deadline, nil)
+		})
+		if allocs >= float64(len(items)) {
+			t.Fatalf("截止时间 %v，取消后 %d 个任务仍分配 %.0f 次", deadline, len(items), allocs)
+		}
 	}
 }
 
@@ -518,11 +665,73 @@ func TestRunNamedTimeoutKeepsUnstartedNames(t *testing.T) {
 	}
 }
 
+func TestRunNamedTimeoutKeepsNilTaskError(t *testing.T) {
+	report, err := RunNamed(t.Context(), map[string]Task{
+		"nil": nil,
+		"pending": func(context.Context) (any, error) {
+			t.Error("时限耗尽后不应调用任务")
+			return nil, nil
+		},
+	}, WithTimeout(time.Nanosecond))
+	r := report.Results["nil"]
+	if r.Err != ErrNilTask || r.Started || r.TimedOut || r.Duration != 0 ||
+		!errors.Is(err, ErrNilTask) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("未保留 nil 任务错误或整体超时: %+v, %v", report, err)
+	}
+}
+
+func TestRunTaskDeadlineBeforeStart(t *testing.T) {
+	deadline := time.Now().Add(-time.Second)
+	expired, cancel := context.WithDeadline(t.Context(), deadline)
+	defer cancel()
+	parent, cancelParent := context.WithDeadline(t.Context(), deadline.Add(-time.Second))
+	defer cancelParent()
+	for _, tc := range []struct {
+		name     string
+		ctx      context.Context
+		timedOut bool
+	}{
+		{"派发后时限耗尽", context.Background(), true},
+		{"整体超时已通知", expired, true},
+		{"父级先超时", parent, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			item := namedTask{
+				name: "pending",
+				fn: func(context.Context) (any, error) {
+					t.Error("不应启动任务")
+					return nil, nil
+				},
+			}
+			state := &runState{
+				tasks:    make([]taskState, 1),
+				deadline: deadline,
+			}
+			runTask(tc.ctx, taskJob{item: item}, nil, state)
+			report, err := collectResults([]namedTask{item}, state.snapshot())
+			r := report.Results[item.name]
+			if r.Started || r.TimedOut != tc.timedOut || r.Duration != 0 ||
+				r.Err != context.DeadlineExceeded || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("未启动任务的超时状态错误: %+v, %v", r, err)
+			}
+		})
+	}
+}
+
 func TestRunTasksExpiredDeadlineSkipsWorkerAllocation(t *testing.T) {
 	// 直接传入已过期的截止时间，避免用机器负载敏感的短时限判断是否预建了全部协程。
 	items := make([]namedTask, 512)
+	for i := range items {
+		items[i] = namedTask{
+			name: strconv.Itoa(i),
+			fn: func(context.Context) (any, error) {
+				t.Error("不应启动任务")
+				return nil, nil
+			},
+		}
+	}
 	deadline := time.Now().Add(-time.Second)
-	var results []Result
+	var results []taskState
 	allocs := testing.AllocsPerRun(3, func() {
 		results = runTasks(context.Background(), items, 0, deadline, nil)
 	})
@@ -533,7 +742,8 @@ func TestRunTasksExpiredDeadlineSkipsWorkerAllocation(t *testing.T) {
 	if len(results) != len(items) {
 		t.Fatalf("结果数量 = %d，期望 %d", len(results), len(items))
 	}
-	for _, result := range results {
+	report, _ := collectResults(items, results)
+	for _, result := range report.Results {
 		if result.Started || !result.TimedOut || !errors.Is(result.Err, context.DeadlineExceeded) {
 			t.Fatalf("已过期任务状态错误: %+v", result)
 		}
@@ -710,6 +920,64 @@ func TestRunNamedTimeoutPreservesParentCancelWait(t *testing.T) {
 	}
 }
 
+func TestRunNamedParentDeadlineBeforeFailureAndTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		parent, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		failure := errors.New("父级超时后返回的业务错误")
+		release := make(chan struct{})
+		defer close(release)
+		start := time.Now()
+		report, err := RunNamed(parent, map[string]Task{
+			"failed": func(ctx context.Context) (any, error) {
+				<-ctx.Done()
+				if ctx.Err() != context.DeadlineExceeded {
+					t.Errorf("任务未收到父级超时: %v", ctx.Err())
+				}
+				return 42, failure
+			},
+			"slow": func(context.Context) (any, error) {
+				<-release
+				return nil, nil
+			},
+		}, WithTimeout(2*time.Second), WithCancelOnError())
+		failed, slow := report.Results["failed"], report.Results["slow"]
+		if time.Since(start) != 2*time.Second || !errors.Is(err, failure) || !errors.Is(err, context.DeadlineExceeded) ||
+			!failed.Started || failed.TimedOut || failed.Value != 42 || failed.Err != failure ||
+			!slow.Started || !slow.TimedOut || slow.Err != context.DeadlineExceeded {
+			t.Fatalf("父级超时、任务失败和整体超时未正确区分: %+v, %v", report, err)
+		}
+	})
+}
+
+func TestRunTasksTimeoutDuringFailureCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		failure := errors.New("部分失败")
+		items := []namedTask{{
+			name: "failed",
+			fn: func(context.Context) (any, error) {
+				time.Sleep(time.Millisecond)
+				return 42, failure
+			},
+		}}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		release := make(chan struct{})
+		defer close(release)
+		// 让取消传播跨过整体截止时间，快照应保留已经返回的任务结果。
+		results := runTasks(ctx, items, 0, time.Now().Add(time.Second), func() {
+			cancel()
+			<-release
+		})
+		report, err := collectResults(items, results)
+		r := report.Results["failed"]
+		if ctx.Err() != context.Canceled || !errors.Is(err, failure) || errors.Is(err, context.DeadlineExceeded) ||
+			!r.Started || r.TimedOut || r.Value != 42 || r.Err != failure || r.Duration != time.Millisecond {
+			t.Fatalf("取消传播期间丢失失败结果: %+v, 错误=%v", r, err)
+		}
+	})
+}
+
 func TestRunNamedTimeoutAfterFailFastCancellation(t *testing.T) {
 	failure := errors.New("提前失败")
 	otherStarted := make(chan struct{})
@@ -839,5 +1107,37 @@ func TestRunNamedRejectsInvalidInput(t *testing.T) {
 	empty, err := RunNamed(context.Background(), nil)
 	if err != nil || empty.Results == nil || len(empty.Results) != 0 {
 		t.Fatalf("空任务结果 = %v, %v", empty, err)
+	}
+}
+
+func TestRunTasksSkipRepeatedCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	failure := errors.New("首项失败")
+	items := []namedTask{
+		{
+			name: "failed",
+			fn: func(context.Context) (any, error) {
+				return nil, failure
+			},
+		},
+		{name: "nil"},
+		{
+			name: "skipped",
+			fn: func(context.Context) (any, error) {
+				t.Error("取消后不应调用任务")
+				return nil, nil
+			},
+		},
+	}
+	// 单个 worker 按顺序领取任务，首项失败后不再重复调用取消函数。
+	calls := 0
+	results := runTasks(ctx, items, 1, time.Time{}, func() {
+		calls++
+		cancel()
+	})
+	report, err := collectResults(items, results)
+	if calls != 1 || !errors.Is(err, failure) || !errors.Is(err, ErrNilTask) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("取消 %d 次，报告 %+v，错误 %v", calls, report, err)
 	}
 }
