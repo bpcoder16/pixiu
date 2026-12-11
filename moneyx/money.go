@@ -30,8 +30,8 @@ func YuanToCent(value string) (int64, error) {
 		}
 	}
 	// 小数补齐两位并保留负号后直接解析为分，避免浮点运算，也覆盖 int64 最小值。
-	fraction += strings.Repeat("0", 2-len(fraction))
-	amount := whole + fraction
+	padding := "00"[len(fraction):]
+	amount := whole + fraction + padding
 	if negative {
 		amount = "-" + amount
 	}

@@ -27,6 +27,7 @@ func TestYuanToCent(t *testing.T) {
 		{"-000.0", 0},
 		{"-0.01", -1},
 		{"-0.1", -10},
+		{"-00000000000000000000.9", -90},
 		{"-1", -100},
 		{"-1.2", -120},
 		{"-12.34", -1234},
@@ -46,6 +47,19 @@ func TestYuanToCent(t *testing.T) {
 				t.Fatalf("YuanToCent(%q) = (%d, %v), want (%d, nil)", tc.yuan, got, err, tc.cent)
 			}
 		})
+	}
+}
+
+func TestYuanToCentPaddingAllocations(t *testing.T) {
+	for _, yuan := range []string{"10", "10.1", "-10.1", "10.01"} {
+		allocs := testing.AllocsPerRun(100, func() {
+			if _, err := moneyx.YuanToCent(yuan); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if allocs != 0 {
+			t.Errorf("YuanToCent(%q) 分配 %g 次，期望 0 次", yuan, allocs)
+		}
 	}
 }
 

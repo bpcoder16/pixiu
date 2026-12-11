@@ -2,7 +2,6 @@ package percentx
 
 import (
 	"errors"
-	"fmt"
 	"strconv"
 	"strings"
 )
@@ -18,14 +17,22 @@ var (
 // 例如 1000 返回 10%，-1001 返回 -10.01%；支持 int64 完整范围，不使用浮点运算。
 func Format(value int64) string {
 	whole, fraction := value/100, value%100
-	sign := ""
+	var buf [len("-92233720368547758.08%")]byte
+	out := buf[:0]
 	if value < 0 {
 		// 拆分后再取反，避免直接对 int64 最小值取反溢出，并保留不足 1% 时的负号。
-		sign = "-"
 		whole, fraction = -whole, -fraction
+		out = append(out, '-')
 	}
-	percentage := fmt.Sprintf("%s%d.%02d", sign, whole, fraction)
-	return strings.TrimRight(strings.TrimRight(percentage, "0"), ".") + "%"
+	out = strconv.AppendInt(out, whole, 10)
+	if fraction != 0 {
+		out = append(out, '.', '0'+byte(fraction/10))
+		if last := fraction % 10; last != 0 {
+			out = append(out, '0'+byte(last))
+		}
+	}
+	out = append(out, '%')
+	return string(out)
 }
 
 // Parse 将带 % 后缀的百分比字符串转换为万分之一整数，例如 -10.01% 返回 -1001。
@@ -49,9 +56,17 @@ func Parse(value string) (int64, error) {
 			}
 		}
 	}
+	// 换算为 int64 万分之一整数时，百分比的整数部分最多 17 位。先校验字符，再判断溢出，避免拼接超长字符串。
+	const maxWholeDigits = 17
+	if len(whole) > maxWholeDigits {
+		whole = strings.TrimLeft(whole, "0")
+		if len(whole) > maxWholeDigits {
+			return 0, ErrPercentOverflow
+		}
+	}
 	// 小数补齐两位后直接解析为万分之一整数；保留负号以覆盖 int64 最小值。
-	fraction += strings.Repeat("0", 2-len(fraction))
-	scaled := whole + fraction
+	padding := "00"[len(fraction):]
+	scaled := whole + fraction + padding
 	if negative {
 		scaled = "-" + scaled
 	}
