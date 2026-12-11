@@ -64,7 +64,8 @@ func (s *Stack) Register(closeFunc func() error) error {
 }
 
 // Close 逆序执行全部关闭函数并汇总错误；后续调用等待并返回已收集的错误。
-// 关闭函数不得递归调用同一个 Stack 的 Close。
+// 空栈直接返回 nil，并拒绝后续登记。
+// 关闭函数不得递归调用同一个 Stack 的 Close，也不得直接或间接调用 runtime.Goexit。
 // 关闭函数 panic 时继续执行其余关闭函数，随后向首次调用者传播第一个 panic。
 // 后续调用返回包含 panic 信息及关闭错误的汇总结果。
 // 超时停止发起后续关闭；正在执行的回调可能继续运行，调用方须随后退出进程。
@@ -78,6 +79,11 @@ func (s *Stack) Close() (err error) {
 	}
 	done := make(chan struct{})
 	s.done = done
+	if len(s.closers) == 0 {
+		close(done)
+		s.mu.Unlock()
+		return nil
+	}
 	closers := s.closers
 	s.closers = nil
 	s.mu.Unlock()
@@ -102,17 +108,17 @@ func (s *Stack) Close() (err error) {
 			panic(firstPanic)
 		}
 	}()
+	type result struct {
+		err        error
+		panicValue any
+	}
+	// 收到结果后才启动下一个回调；一个缓冲位足以让超时后返回的回调完成发送。
+	completed := make(chan result, 1)
 	for _, closer := range slices.Backward(closers) {
 		if ctx.Err() != nil {
 			errs = append(errs, ErrCloseTimeout, ctx.Err())
 			return nil
 		}
-		type result struct {
-			err        error
-			panicValue any
-		}
-		// 缓冲允许超时后迟到的回调结束，不把调用方重新绑回无限等待。
-		completed := make(chan result, 1)
 		go func() {
 			closeErr, recovered := callCloser(closer)
 			completed <- result{

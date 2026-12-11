@@ -62,6 +62,18 @@ func TestNewCloseTimeout(t *testing.T) {
 	}
 }
 
+func TestCloseEmptyStackWithShortTimeout(t *testing.T) {
+	stack, err := New(time.Nanosecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := stack.Close(); err != nil {
+			t.Fatalf("关闭空栈应返回 nil，得到 %v", err)
+		}
+	}
+}
+
 func TestZeroStackCloseTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var stack Stack
