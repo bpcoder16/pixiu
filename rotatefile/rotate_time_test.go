@@ -3,6 +3,7 @@ package rotatefile
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -186,6 +187,45 @@ func TestRotateMaxFilesThreeKeepsPreviousPeriods(t *testing.T) {
 		}
 	}
 	assertLink(t, path, path+".2026092302")
+}
+
+func TestRotateCleanupUsesSameDirectoryAsPeriodFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 会先按路径文本折叠 ..")
+	}
+	root := t.TempDir()
+	storage := filepath.Join(root, "storage")
+	instance := filepath.Join(storage, "instance")
+	if err := os.MkdirAll(instance, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "current")
+	if err := os.Symlink(instance, link); err != nil {
+		t.Fatal(err)
+	}
+	// 两个目录放入同名历史文件，确保清理只影响实际写入的目录。
+	for _, dir := range []string{root, storage} {
+		for _, suffix := range []string{"2000010100", "2000010101", "2000010102", "2000010103"} {
+			if err := os.WriteFile(filepath.Join(dir, "app.log."+suffix), []byte("archive"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// 保留原始的 ..，由文件系统解析 current 后再回到 storage。
+	r, err := New(link+"/../app.log", OptMaxFiles(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, err := os.Stat(filepath.Join(storage, "app.log")); err != nil {
+		t.Fatalf("实际目录的稳定软链不可读: %v", err)
+	}
+	if _, count := readAll(t, storage, "app.log"); count != 3 {
+		t.Errorf("实际目录有 %d 个时段文件，期望 3 个", count)
+	}
+	if _, count := readAll(t, root, "app.log"); count != 4 {
+		t.Errorf("其他目录的历史文件只剩 %d 个，期望保留全部 4 个", count)
+	}
 }
 
 func TestRotateCleanupCountsCurrentPeriodAndPreservesUnrelatedFiles(t *testing.T) {

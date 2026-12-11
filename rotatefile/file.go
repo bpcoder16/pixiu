@@ -54,7 +54,7 @@ func OptMaxFiles(n int) Option {
 type File struct {
 	mu          sync.Mutex
 	path        string
-	dir         string
+	dir         string // 原始目录前缀，含末尾分隔符
 	baseName    string
 	f           *os.File
 	boundary    time.Time
@@ -69,6 +69,7 @@ type File struct {
 var _ io.WriteCloser = (*File)(nil)
 
 // New 要求绝对路径，打开当前时段的实际文件并建立稳定软链，之后仅在 Write 进入更晚时段时轮转。
+// 已存在的时段文件必须是普通文件。调用方应避免其他程序并发替换日志目录或时段文件。
 // 空闲或停服期间不补建文件；每小时整点清理，使用结束后必须 Close 停止定时循环。
 func New(path string, opts ...Option) (*File, error) {
 	cfg := defaultConfig()
@@ -94,28 +95,24 @@ func openFile(path string, cfg config, now time.Time) (*File, error) {
 	if cfg.maxFiles < 3 {
 		return nil, errors.New("rotatefile: max files must be at least 3")
 	}
-	dir := filepath.Dir(path)
+	// 保留目录软链后的 ..，避免 Dir 或 Join 提前折叠它而改变清理目录。
+	dir, baseName := filepath.Split(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
 	r := &File{
 		path:     path,
 		dir:      dir,
-		baseName: filepath.Base(path),
+		baseName: baseName,
 		boundary: periodStart(now, cfg.every),
 		cfg:      cfg,
 	}
-	target := r.periodPath(r.boundary)
-	f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := r.openPeriod(r.boundary)
 	if err != nil {
 		return nil, err
 	}
-	if err := replaceSymlink(path, filepath.Base(target)); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
 	r.f = f
-	if err := r.cleanup(); err != nil {
+	if err = r.cleanup(); err != nil {
 		_ = f.Close()
 		return nil, err
 	}
@@ -195,14 +192,9 @@ func (r *File) advanceLocked(now time.Time) error {
 	boundary := periodStart(now, r.cfg.every)
 	// 同时段或时钟回拨时继续写当前文件，避免重新打开清理可能删除的旧路径。
 	if boundary.After(r.boundary) {
-		target := r.periodPath(boundary)
-		nextFile, openErr := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-		if openErr != nil {
-			return openErr
-		}
-		if linkErr := replaceSymlink(r.path, filepath.Base(target)); linkErr != nil {
-			_ = nextFile.Close()
-			return linkErr
+		nextFile, err := r.openPeriod(boundary)
+		if err != nil {
+			return err
 		}
 		oldFile := r.f
 		r.f = nextFile
@@ -257,9 +249,32 @@ func (r *File) periodPath(boundary time.Time) string {
 	return r.path + "." + boundary.Format(layout)
 }
 
+// openPeriod 先检查时段路径，避免打开软链或其他特殊文件。
+func (r *File) openPeriod(boundary time.Time) (*os.File, error) {
+	target := r.periodPath(boundary)
+	if info, err := os.Lstat(target); err == nil {
+		// 目录交给只写打开处理，保留系统返回的路径错误和错误码。
+		if mode := info.Mode(); !mode.IsRegular() && !mode.IsDir() {
+			return nil, fmt.Errorf("rotatefile: period path %q is not a regular file", target)
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if err = r.replaceSymlink(filepath.Base(target)); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 // replaceSymlink 先在同目录生成新软链，再用 rename 替换稳定路径。
 // 软链目标只写文件名，移动整个日志目录时仍能正确解析。
-func replaceSymlink(path, target string) error {
+func (r *File) replaceSymlink(target string) error {
+	path := r.path
 	if info, err := os.Lstat(path); err == nil {
 		if info.Mode()&os.ModeSymlink == 0 {
 			return fmt.Errorf("rotatefile: path %q exists and is not a symlink", path)
@@ -270,10 +285,9 @@ func replaceSymlink(path, target string) error {
 	if current, err := os.Readlink(path); err == nil && current == target {
 		return nil
 	}
-	dir := filepath.Dir(path)
 	for {
 		// 固定前缀避免长文件名叠加随机后缀后超限；由 Symlink 检查名称冲突。
-		name := filepath.Join(dir, ".rotatefile-link-"+rand.Text())
+		name := r.dir + ".rotatefile-link-" + rand.Text()
 		if err := os.Symlink(target, name); err != nil {
 			if os.IsExist(err) {
 				continue
@@ -314,7 +328,7 @@ func (r *File) cleanup() error {
 			kept++
 			continue
 		}
-		err := os.Remove(filepath.Join(r.dir, e.Name()))
+		err = os.Remove(r.dir + e.Name())
 		if err != nil && !os.IsNotExist(err) {
 			removeErr = errors.Join(removeErr, err)
 		}
@@ -339,5 +353,6 @@ func periodStart(t time.Time, every time.Duration) time.Time {
 	if every == time.Hour {
 		hour = t.Hour()
 	}
-	return time.Date(t.Year(), t.Month(), t.Day(), hour, 0, 0, 0, t.Location())
+	year, month, day := t.Date()
+	return time.Date(year, month, day, hour, 0, 0, 0, t.Location())
 }
