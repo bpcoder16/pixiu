@@ -37,6 +37,10 @@ func IsHTTPURL(s string) bool {
 		return false
 	}
 	for _, r := range s {
+		// '!' 到 '~' 都是可见 ASCII 字符，不含空白或控制字符，可跳过下面的 Unicode 判断。
+		if r >= '!' && r <= '~' {
+			continue
+		}
 		if unicode.IsSpace(r) || unicode.IsControl(r) {
 			return false
 		}

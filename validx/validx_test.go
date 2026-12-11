@@ -66,6 +66,30 @@ func TestIsEmail(t *testing.T) {
 	})
 }
 
+func TestIsEmailLocalBytes(t *testing.T) {
+	t.Parallel()
+	// 两侧都有 atom 时，点和其余允许的 ASCII 字符都应通过。
+	const allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.!#$%&'*+-/=?^_`{|}~"
+	for i := 0; i < 256; i++ {
+		input := "a" + string([]byte{byte(i)}) + "b@example.com"
+		want := strings.IndexByte(allowed, byte(i)) >= 0
+		if got := IsEmail(input); got != want {
+			t.Errorf("IsEmail(%q) = %t，期望 %t", input, got, want)
+		}
+	}
+}
+
+func TestIsEmailAllocations(t *testing.T) {
+	allocs := testing.AllocsPerRun(100, func() {
+		if !IsEmail("user.name+tag@example.com") || IsEmail("user..name@example.com") {
+			t.Fatal("邮箱本地部分校验结果错误")
+		}
+	})
+	if allocs != 0 {
+		t.Errorf("校验合法和非法邮箱共分配 %g 次，期望零分配", allocs)
+	}
+}
+
 func TestIsHTTPURL(t *testing.T) {
 	t.Parallel()
 	label := strings.Repeat("a", 63)
@@ -78,6 +102,7 @@ func TestIsHTTPURL(t *testing.T) {
 		"https://[2001:db8::1]/", "http://[::1]:1/", "http://[::ffff:192.0.2.1]:65535",
 		"http://example.com:00080/", "http://user:pass@example.com/",
 		"http://example.com/中文?q=查询#片段", "http://xn--fsqu00a.xn--0zwm56d/",
+		"http://example.com/!~#\ufffd",
 		"http://example.com/a%20b?x=%2f+%20#%23", "http://example.com/?x=a;b&x=c",
 		"http://example.com/?", "http://example.com/#", "http://" + longestHost + ".",
 	})
@@ -99,6 +124,7 @@ func TestIsHTTPURL(t *testing.T) {
 		" http://example.com", "http://example.com ", "http://example.com/a b",
 		"http://example.com/?x=a b", "http://example.com/#a b", "http://example.com/\u00a0",
 		"http://example.com/\n", "http://example.com/\x7f", "http://example.com/\u0085",
+		"http://example.com/#\x1f", "http://example.com/#\x7f", "http://example.com/#\u2003",
 		"http://example.com/\xff", "http://example.com/?x=\xff", "http://example.com/#\xff",
 		"http://example.com/%", "http://example.com/?x=%", "http://example.com/?x=%2",
 		"http://example.com/?x=%gg", "http://example.com/#%xy",
