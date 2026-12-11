@@ -1,7 +1,6 @@
 package moneyx
 
 import (
-	"fmt"
 	"strconv"
 	"strings"
 )
@@ -22,6 +21,14 @@ func YuanToCent(value string) (int64, error) {
 			}
 		}
 	}
+	// int64 分金额的整数元最多 17 位。字符校验后再判断溢出，避免拼接超长字符串。
+	const maxWholeDigits = 17
+	if len(whole) > maxWholeDigits {
+		whole = strings.TrimLeft(whole, "0")
+		if len(whole) > maxWholeDigits {
+			return 0, ErrOverflow
+		}
+	}
 	// 小数补齐两位并保留负号后直接解析为分，避免浮点运算，也覆盖 int64 最小值。
 	fraction += strings.Repeat("0", 2-len(fraction))
 	amount := whole + fraction
@@ -38,9 +45,14 @@ func YuanToCent(value string) (int64, error) {
 // CentToYuan 将 int64 分金额转换为元字符串，固定保留两位小数，不损失精度，零输出为 "0.00"。
 func CentToYuan(value int64) string {
 	whole, fraction := value/100, value%100
+	var buf [len("-92233720368547758.08")]byte
+	out := buf[:0]
 	if value < 0 {
 		// 先拆出整数和小数部分再取反，避免直接对 int64 最小值取反溢出。
-		return fmt.Sprintf("-%d.%02d", -whole, -fraction)
+		whole, fraction = -whole, -fraction
+		out = append(out, '-')
 	}
-	return fmt.Sprintf("%d.%02d", whole, fraction)
+	out = strconv.AppendInt(out, whole, 10)
+	out = append(out, '.', '0'+byte(fraction/10), '0'+byte(fraction%10))
+	return string(out)
 }
