@@ -6,6 +6,9 @@ import (
 	"io"
 )
 
+// 用私有标记识别解码器回传的读取错误，避免比较任意错误值或调用其 Is 方法。
+var errReadFailed = errors.New("jsonx: read failed")
+
 // DecodeOne 解码首个 JSON 值到 target，不检查尾部或额外确认 EOF。
 // reader 必须非 nil；target 的类型与未知字段处理沿用 encoding/json 的默认规则。
 // 解码期间观察到的读取错误不会因已解析出完整值而被忽略，可通过错误链检查。
@@ -20,13 +23,8 @@ func DecodeOne(reader io.Reader, target any) error {
 	if input.err == nil {
 		return decodeErr
 	}
-	if decodeErr == nil {
+	if decodeErr == nil || decodeErr == errReadFailed {
 		return input.err
-	}
-
-	// 解码错误可能已经包含读取错误，避免在错误链中重复加入。
-	if errors.Is(decodeErr, input.err) {
-		return decodeErr
 	}
 	return errors.Join(decodeErr, input.err)
 }
@@ -39,9 +37,14 @@ type errorReader struct {
 }
 
 func (r *errorReader) Read(p []byte) (int, error) {
+	// 解码器处理完已读字节后若仍需数据，避免再次读取底层 Reader 而阻塞。
+	if r.err != nil {
+		return 0, errReadFailed
+	}
 	n, err := r.Reader.Read(p)
-	if err != nil && err != io.EOF && r.err == nil {
+	if err != nil && err != io.EOF {
 		r.err = err
+		return n, errReadFailed
 	}
 	return n, err
 }

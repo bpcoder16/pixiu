@@ -109,12 +109,14 @@ func TestDecodeOneStandardSemantics(t *testing.T) {
 
 // 同一次 Read 可以同时返回有效字节与读取错误；后续读取不再重复该错误。
 type finalErrorReader struct {
-	data string
-	err  error
+	data        string
+	err         error
+	readPastEnd bool
 }
 
 func (r *finalErrorReader) Read(p []byte) (int, error) {
 	if r.data == "" {
+		r.readPastEnd = true
 		return 0, io.EOF
 	}
 	n := copy(p, r.data)
@@ -127,10 +129,14 @@ func (r *finalErrorReader) Read(p []byte) (int, error) {
 
 func TestDecodeOnePreservesReadErrors(t *testing.T) {
 	readErr := errors.New("读取失败")
-	for _, input := range []string{`{"count":1}`, `{"count":`, `{"count":]}`} {
+	for _, input := range []string{`{"count":1}`, `{"count":`, `{"count":]}`, `42`, " "} {
 		t.Run(input, func(t *testing.T) {
+			reader := &finalErrorReader{data: input, err: readErr}
 			var got any
-			err := DecodeOne(&finalErrorReader{data: input, err: readErr}, &got)
+			err := DecodeOne(reader, &got)
+			if reader.readPastEnd {
+				t.Fatal("读取出错后不应再次读取底层 Reader")
+			}
 			if !errors.Is(err, readErr) {
 				t.Fatalf("读取错误丢失: %v", err)
 			}
@@ -139,12 +145,52 @@ func TestDecodeOnePreservesReadErrors(t *testing.T) {
 				if !errors.As(err, &syntaxErr) {
 					t.Fatalf("语法错误丢失: %v", err)
 				}
+			} else if err != readErr {
+				t.Fatalf("应原样返回读取错误: %v", err)
 			}
 		})
 	}
 	var got any
 	if err := DecodeOne(&finalErrorReader{data: `{"count":1}`, err: io.EOF}, &got); err != nil {
 		t.Fatalf("有效 JSON 随 EOF 返回不应失败: %v", err)
+	}
+}
+
+type readErrorWithDetail struct {
+	detail any
+}
+
+func (readErrorWithDetail) Error() string { return "读取失败" }
+
+func TestDecodeOneNonComparableReadError(t *testing.T) {
+	// 结构体类型可比较，但接口字段中的切片会让两个错误值的比较触发 panic。
+	readErr := readErrorWithDetail{detail: []int{1}}
+	var got any
+	if err := DecodeOne(iotest.ErrReader(readErr), &got); !reflect.DeepEqual(err, readErr) {
+		t.Fatalf("应原样返回读取错误: %v", err)
+	}
+}
+
+type matchingDecodeError struct{}
+
+func (matchingDecodeError) Error() string { return "解码失败" }
+
+func (matchingDecodeError) Is(target error) bool {
+	_, ok := target.(readErrorWithDetail)
+	return ok
+}
+
+func (e matchingDecodeError) UnmarshalJSON([]byte) error { return e }
+
+func TestDecodeOnePreservesDistinctMatchingErrors(t *testing.T) {
+	// 解码错误的 Is 方法匹配读取错误，但其错误链并不包含原始读取错误。
+	readErr := readErrorWithDetail{detail: "连接中断"}
+	var target matchingDecodeError
+	err := DecodeOne(&finalErrorReader{data: `{}`, err: readErr}, &target)
+	var decodeErr matchingDecodeError
+	var got readErrorWithDetail
+	if !errors.As(err, &decodeErr) || !errors.As(err, &got) || got != readErr {
+		t.Fatalf("应同时保留解码错误和读取错误: %v", err)
 	}
 }
 
