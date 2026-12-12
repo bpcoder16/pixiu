@@ -107,7 +107,22 @@ func runTask(ctx context.Context, job taskJob, cancelOnError context.CancelFunc,
 	state.finish(job.index, result)
 	// 开始前已观察到取消时，保留逐项错误，无需再次传播取消。
 	if result.Err != nil && cancelOnError != nil && ctxErr == nil {
+		// 截止后由派生 context 通知超时，避免迟到的失败将其改为主动取消。
+		if !state.deadline.IsZero() && !time.Now().Before(state.deadline) {
+			return
+		}
 		cancelOnError()
+	}
+}
+
+// skipTasks 只写入尚未派发的连续区间，保留 nil 任务自身的错误。
+func skipTasks(items []namedTask, tasks []taskState, err error) {
+	for i, item := range items {
+		tasks[i].resultRecorded = true
+		tasks[i].result.Err = err
+		if item.fn == nil {
+			tasks[i].result.Err = ErrNilTask
+		}
 	}
 }
 
@@ -118,13 +133,7 @@ func runTasks(ctx context.Context, items []namedTask, limit int, deadline time.T
 		if !deadline.IsZero() && !time.Now().Before(deadline) {
 			return tasks
 		}
-		for i, item := range items {
-			tasks[i].resultRecorded = true
-			tasks[i].result.Err = err
-			if item.fn == nil {
-				tasks[i].result.Err = ErrNilTask
-			}
-		}
+		skipTasks(items, tasks, err)
 		return tasks
 	}
 	state := &runState{
@@ -142,7 +151,7 @@ func runTasks(ctx context.Context, items []namedTask, limit int, deadline time.T
 func runLimitedTasks(ctx context.Context, items []namedTask, limit int, cancelOnError context.CancelFunc, state *runState) {
 	var next atomic.Uint64
 	work := func() {
-		for {
+		for ctx.Err() == nil {
 			i := next.Add(1) - 1
 			if i >= uint64(len(items)) {
 				return
@@ -153,12 +162,16 @@ func runLimitedTasks(ctx context.Context, items []namedTask, limit int, cancelOn
 	var wg sync.WaitGroup
 	for range limit {
 		// 轻量任务可能已被先启动的 worker 全部领取。
-		if next.Load() >= uint64(len(items)) {
+		if next.Load() >= uint64(len(items)) || ctx.Err() != nil {
 			break
 		}
 		wg.Go(work)
 	}
 	wg.Wait()
+	// worker 退出后领取边界已固定，剩余结果由调用方一次补齐。
+	if i := next.Load(); i < uint64(len(items)) {
+		skipTasks(items[i:], state.tasks[i:], ctx.Err())
+	}
 }
 
 func runDirectTasks(ctx context.Context, items []namedTask, cancelOnError context.CancelFunc, state *runState) {
@@ -180,24 +193,46 @@ func runDirectTasks(ctx context.Context, items []namedTask, cancelOnError contex
 			done <- struct{}{}
 		}
 	}
+	dispatched := 0
 	for index, item := range items {
+		err := ctx.Err()
 		if done != nil && !time.Now().Before(state.deadline) {
-			return
+			break
+		}
+		if err != nil {
+			skipTasks(items[index:], state.tasks[index:], err)
+			break
 		}
 		go run(taskJob{index: index, item: item})
+		dispatched++
 	}
 	if done == nil {
+		// 预先登记了整批任务，取消后扣除没有对应 goroutine 的部分。
+		if dispatched < len(items) {
+			wg.Add(dispatched - len(items))
+		}
 		wg.Wait()
 		return
 	}
 
-	// 父 context 或失败取消只通知任务，不能提前结束整体等待。
-	timer := time.NewTimer(time.Until(state.deadline))
-	defer timer.Stop()
-	for range items {
+	// 先等派生 context 发出超时通知，避免独立计时器先到，返回时把超时改成主动取消。
+	canceled := ctx.Done()
+	var timeout <-chan time.Time
+	for dispatched > 0 {
 		select {
 		case <-done:
-		case <-timer.C:
+			dispatched--
+		case <-canceled:
+			remaining := time.Until(state.deadline)
+			if remaining <= 0 {
+				return
+			}
+			// 父级或失败提前取消，仍按剩余时限等待在途任务。
+			canceled = nil
+			timer := time.NewTimer(remaining)
+			defer timer.Stop()
+			timeout = timer.C
+		case <-timeout:
 			return
 		}
 	}

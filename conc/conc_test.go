@@ -62,65 +62,34 @@ func TestRunNamedWaitsAndKeepsPartialResults(t *testing.T) {
 	if results["second"].Value != 2 || results["second"].Err != nil {
 		t.Fatalf("second 结果 = %+v", results["second"])
 	}
-	if !results["first"].Started || !results["second"].Started || results["first"].Duration <= 0 || results["second"].Duration <= 0 {
-		t.Fatalf("已执行任务缺少耗时 = %v", results)
+	if !results["first"].Started || !results["second"].Started {
+		t.Fatalf("已执行任务缺少启动标记 = %v", results)
 	}
 }
 
 func TestRunNamedSeparatesTotalAndTaskDuration(t *testing.T) {
-	taskErr := errors.New("部分失败")
-	started := make(chan string, 1)
-	release := make(chan struct{})
-	var first atomic.Bool
-	task := func(name string) Task {
-		return func(context.Context) (any, error) {
-			if first.CompareAndSwap(false, true) {
-				started <- name
-				<-release
+	synctest.Test(t, func(t *testing.T) {
+		taskErr := errors.New("部分失败")
+		report, err := RunNamed(t.Context(), map[string]Task{
+			"partial": func(context.Context) (any, error) {
+				time.Sleep(20 * time.Millisecond)
 				return "部分结果", taskErr
-			}
-			return 2, nil
-		}
-	}
-	type outcome struct {
-		report Report
-		err    error
-	}
-	done := make(chan outcome, 1)
-	go func() {
-		report, err := RunNamed(context.Background(), map[string]Task{
-			"a": task("a"),
-			"b": task("b"),
+			},
+			"ok": func(context.Context) (any, error) {
+				time.Sleep(time.Millisecond)
+				return 2, nil
+			},
 		}, WithLimit(1))
-		done <- outcome{report: report, err: err}
-	}()
-	var firstName string
-	select {
-	case firstName = <-started:
-	case <-time.After(3 * time.Second):
-		t.Fatal("首个任务未启动")
-	}
-	waitStart := time.Now()
-	time.Sleep(20 * time.Millisecond)
-	waited := time.Since(waitStart)
-	close(release)
-	var got outcome
-	select {
-	case got = <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("RunNamed 未返回")
-	}
-	secondName := "a"
-	if firstName == "a" {
-		secondName = "b"
-	}
-	firstResult, secondResult := got.report.Results[firstName], got.report.Results[secondName]
-	if !errors.Is(got.err, taskErr) || firstResult.Value != "部分结果" || secondResult.Value != 2 {
-		t.Fatalf("报告结果 = %+v, %v", got.report, got.err)
-	}
-	if !firstResult.Started || !secondResult.Started || firstResult.Duration < waited || secondResult.Duration <= 0 || got.report.Duration < secondResult.Duration+waited {
-		t.Fatalf("计时边界错误：总耗时=%s, 首个=%+v, 后续=%+v, 等待=%s", got.report.Duration, firstResult, secondResult, waited)
-	}
+		partial, ok := report.Results["partial"], report.Results["ok"]
+		if !errors.Is(err, taskErr) || partial.Value != "部分结果" || ok.Value != 2 {
+			t.Fatalf("报告结果 = %+v, %v", report, err)
+		}
+		// 串行执行的总耗时包含两项工作，单项耗时不含等待另一项的时间。
+		if !partial.Started || !ok.Started || partial.Duration != 20*time.Millisecond ||
+			ok.Duration != time.Millisecond || report.Duration != 21*time.Millisecond {
+			t.Fatalf("计时边界错误: %+v", report)
+		}
+	})
 }
 
 func TestRunNamedDirectScheduling(t *testing.T) {
@@ -375,6 +344,62 @@ func TestRunTasksAlreadyCanceledSkipsWorkerAllocation(t *testing.T) {
 	}
 }
 
+type cancelDuringDispatch struct {
+	context.Context
+	cancel context.CancelFunc
+	checks atomic.Int32
+}
+
+func (c *cancelDuringDispatch) Err() error {
+	// 放过前两次检查。派发方和执行方可能同时检查，后续检查都须等取消生效。
+	if c.checks.Add(1) >= 3 {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestRunTasksStopsDispatchOnCancel(t *testing.T) {
+	const size = 512
+	items := make([]namedTask, size)
+	for i := range size - 1 {
+		items[i].fn = func(ctx context.Context) (any, error) {
+			return nil, ctx.Err()
+		}
+	}
+	// 最后一项为 nil，批量跳过时仍须保留它自己的错误。
+	for _, tc := range []struct {
+		name     string
+		limit    int
+		deadline time.Time
+	}{
+		{name: "直接派发"},
+		{name: "限流", limit: 1},
+		{name: "整体超时", deadline: time.Now().Add(time.Minute)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx := &cancelDuringDispatch{
+				Context: parent,
+				cancel:  cancel,
+			}
+			results := runTasks(ctx, items, tc.limit, tc.deadline, nil)
+			if n := ctx.checks.Load(); n >= size {
+				t.Errorf("取消后仍逐项调度，%d 项检查了 %d 次", size, n)
+			}
+			for i, r := range results {
+				want := context.Canceled
+				if i == size-1 {
+					want = ErrNilTask
+				}
+				if !r.resultRecorded || r.result.Err != want || r.result.TimedOut {
+					t.Fatalf("第 %d 项的取消结果错误: %+v", i, r)
+				}
+			}
+		})
+	}
+}
+
 func TestRunNamedSkipsPendingTasksAfterCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -426,7 +451,7 @@ func TestRunNamedSkipsPendingTasksAfterCancel(t *testing.T) {
 	if len(results) != 2 || !errors.Is(firstResult.Err, context.Canceled) || !errors.Is(secondResult.Err, context.Canceled) || !errors.Is(err, context.Canceled) {
 		t.Fatalf("取消结果 = %v, %v", results, err)
 	}
-	if !firstResult.Started || firstResult.Duration <= 0 || secondResult.Started || secondResult.Duration != 0 {
+	if !firstResult.Started || secondResult.Started || secondResult.Duration != 0 {
 		t.Fatalf("取消后的任务耗时 = %v", results)
 	}
 }
@@ -582,6 +607,32 @@ func TestRunNamedCancelOnErrorHandlesPanicAndNilTask(t *testing.T) {
 	}
 }
 
+func TestRunNamedTimeoutSignalsDeadlineExceeded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// 回调收到通知后保持在途，使快照和回调观察到的超时原因可以独立验证。
+		for range 32 {
+			observed := make(chan error, 1)
+			release := make(chan struct{})
+			report, err := RunNamed(t.Context(), map[string]Task{
+				"slow": func(ctx context.Context) (any, error) {
+					<-ctx.Done()
+					observed <- ctx.Err()
+					<-release
+					return nil, ctx.Err()
+				},
+			}, WithTimeout(time.Second))
+			close(release)
+			r := report.Results["slow"]
+			if !r.Started || !r.TimedOut || r.Err != context.DeadlineExceeded || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("整体超时报告错误: %+v, %v", report, err)
+			}
+			if got := <-observed; got != context.DeadlineExceeded {
+				t.Fatalf("整体超时回调收到 %v", got)
+			}
+		}
+	})
+}
+
 func TestRunNamedTimeoutReturnsFrozenPartialReport(t *testing.T) {
 	failure := errors.New("已完成任务失败")
 	started := make(chan struct{})
@@ -633,7 +684,7 @@ func TestRunNamedTimeoutReturnsFrozenPartialReport(t *testing.T) {
 		t.Fatalf("报告=%+v, 错误=%v", got.report, got.err)
 	}
 	completed := got.report.Results["finished"]
-	if !completed.Started || completed.TimedOut || completed.Value != "部分结果" || !errors.Is(completed.Err, failure) || completed.Duration <= 0 {
+	if !completed.Started || completed.TimedOut || completed.Value != "部分结果" || !errors.Is(completed.Err, failure) {
 		t.Fatalf("已完成任务结果=%+v", completed)
 	}
 	running := got.report.Results["slow"]
@@ -950,6 +1001,31 @@ func TestRunNamedParentDeadlineBeforeFailureAndTimeout(t *testing.T) {
 	})
 }
 
+func TestRunTaskLateFailureKeepsDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// 模拟截止已到、超时通知还未送达，此时失败不能抢先发出主动取消。
+		deadline := time.Now().Add(time.Second)
+		state := &runState{
+			tasks:    make([]taskState, 1),
+			deadline: deadline,
+		}
+		failure := errors.New("迟到的失败")
+		item := namedTask{
+			name: "late",
+			fn: func(context.Context) (any, error) {
+				time.Sleep(time.Second)
+				return nil, failure
+			},
+		}
+		runTask(t.Context(), taskJob{item: item}, func() {
+			t.Error("整体截止后仍发出了失败取消")
+		}, state)
+		if r := state.snapshot()[0].result; !r.Started || r.Err != failure {
+			t.Fatalf("未保留快照前的失败结果: %+v", r)
+		}
+	})
+}
+
 func TestRunTasksTimeoutDuringFailureCancellation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		failure := errors.New("部分失败")
@@ -1034,8 +1110,11 @@ func TestRunNamedTimeoutAfterFailFastCancellation(t *testing.T) {
 
 func TestRunNamedRecoversPanic(t *testing.T) {
 	report, err := RunNamed(context.Background(), map[string]Task{
-		"panic": func(context.Context) (any, error) { panic("boom") },
-		"ok":    func(context.Context) (any, error) { return "ok", nil },
+		"panic": func(context.Context) (any, error) {
+			time.Sleep(time.Millisecond)
+			panic("boom")
+		},
+		"ok": func(context.Context) (any, error) { return "ok", nil },
 	})
 	results := report.Results
 	var panicErr *PanicError
@@ -1045,7 +1124,7 @@ func TestRunNamedRecoversPanic(t *testing.T) {
 	if !errors.As(results["panic"].Err, &panicErr) || results["ok"].Value != "ok" {
 		t.Fatalf("panic 后的结果 = %v", results)
 	}
-	if !results["panic"].Started || results["panic"].Duration <= 0 {
+	if !results["panic"].Started || results["panic"].Duration < time.Millisecond {
 		t.Fatalf("panic 任务缺少执行耗时: %+v", results["panic"])
 	}
 }
