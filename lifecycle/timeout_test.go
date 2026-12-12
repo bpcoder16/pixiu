@@ -12,44 +12,76 @@ import (
 )
 
 func TestCloseSharesDeadlineAndFreezesResult(t *testing.T) {
-	stack, err := New(60 * time.Millisecond)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var skipped atomic.Bool
-	release, finished := make(chan struct{}), make(chan struct{})
-	finish := sync.OnceFunc(func() { close(release) })
-	defer finish()
-	want := errors.New("已完成的关闭失败")
-	_ = stack.Register(func() error {
-		skipped.Store(true)
-		return nil
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = 60 * time.Millisecond
+		stack, err := New(timeout)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var started, skipped atomic.Bool
+		release := make(chan struct{})
+		want := errors.New("已完成的关闭失败")
+		late := errors.New("迟到错误")
+		_ = stack.Register(func() error {
+			skipped.Store(true)
+			return nil
+		})
+		_ = stack.Register(func() error {
+			started.Store(true)
+			<-release
+			return late
+		})
+		_ = stack.Register(func() error {
+			time.Sleep(20 * time.Millisecond)
+			return want
+		})
+		start := time.Now()
+		err = stack.Close()
+		elapsed := time.Since(start)
+		repeated := stack.Close()
+		close(release)
+		synctest.Wait()
+
+		// 首个回调已消耗 20ms，第二个回调只能再等 40ms。
+		if elapsed != timeout || !started.Load() || skipped.Load() {
+			t.Fatalf("总回收耗时 %v，阻塞回调启动 %t，后续回调启动 %t", elapsed, started.Load(), skipped.Load())
+		}
+		if !errors.Is(err, ErrCloseTimeout) || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, want) {
+			t.Fatalf("关闭结果丢失期限或已完成错误: %v", err)
+		}
+		if repeated != err || stack.Close() != err || errors.Is(err, late) {
+			t.Fatal("重复调用或迟到回调改变了已发布的超时结果")
+		}
 	})
-	_ = stack.Register(func() error {
-		defer close(finished)
-		<-release
-		return errors.New("迟到错误")
+}
+
+func TestCloseAtDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = 50 * time.Millisecond
+		// 回调和超时通知同时就绪，覆盖完成通知先到的调度顺序。
+		for _, pending := range []bool{false, true} {
+			for range 32 {
+				stack, err := New(timeout)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if pending {
+					_ = stack.Register(func() error {
+						t.Error("总期限耗尽后仍启动了后续回调")
+						return nil
+					})
+				}
+				_ = stack.Register(func() error {
+					time.Sleep(timeout)
+					return nil
+				})
+				err = stack.Close()
+				if !errors.Is(err, ErrCloseTimeout) || !errors.Is(err, context.DeadlineExceeded) || stack.Close() != err {
+					t.Fatalf("回调恰好耗尽期限，存在后续回调 %t，关闭结果 %v", pending, err)
+				}
+			}
+		}
 	})
-	_ = stack.Register(func() error {
-		time.Sleep(20 * time.Millisecond)
-		return want
-	})
-	started := time.Now()
-	err = stack.Close()
-	if !errors.Is(err, ErrCloseTimeout) || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, want) {
-		t.Fatalf("关闭结果丢失期限或已完成错误: %v", err)
-	}
-	if elapsed := time.Since(started); elapsed < 60*time.Millisecond || elapsed > time.Second {
-		t.Fatalf("总期限未生效: %v", elapsed)
-	}
-	if skipped.Load() || stack.Close() != err {
-		t.Fatal("超时后继续关闭或重复调用改变了结果")
-	}
-	finish()
-	<-finished
-	if stack.Close() != err {
-		t.Fatal("迟到回调覆盖了已发布的超时结果")
-	}
 }
 
 func TestNewCloseTimeout(t *testing.T) {

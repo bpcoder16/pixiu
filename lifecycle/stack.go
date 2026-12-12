@@ -93,6 +93,7 @@ func (s *Stack) Close() (err error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	deadline, _ := ctx.Deadline()
 
 	var errs []error
 	var firstPanic any
@@ -115,11 +116,15 @@ func (s *Stack) Close() (err error) {
 	// 收到结果后才启动下一个回调；一个缓冲位足以让超时后返回的回调完成发送。
 	completed := make(chan result, 1)
 	for _, closer := range slices.Backward(closers) {
-		if ctx.Err() != nil {
-			errs = append(errs, ErrCloseTimeout, ctx.Err())
-			return nil
+		// 超时通知可能晚于实际截止时间，派发前直接检查总期限。
+		if !time.Now().Before(deadline) {
+			break
 		}
 		go func() {
+			// 若排队期间已到期，交由 ctx.Done() 结束等待，不再调用关闭函数。
+			if !time.Now().Before(deadline) {
+				return
+			}
 			closeErr, recovered := callCloser(closer)
 			completed <- result{
 				err:        closeErr,
@@ -143,8 +148,9 @@ func (s *Stack) Close() (err error) {
 			errs = append(errs, closeErr)
 		}
 	}
-	if ctx.Err() != nil {
-		errs = append(errs, ErrCloseTimeout, ctx.Err())
+	// 最后一项也可能恰好耗尽期限，此时 ctx.Err() 仍可能为 nil。
+	if !time.Now().Before(deadline) {
+		errs = append(errs, ErrCloseTimeout, context.DeadlineExceeded)
 	}
 	return nil
 }
