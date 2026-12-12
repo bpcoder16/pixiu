@@ -2,7 +2,10 @@
 
 package logit
 
-import "syscall"
+import (
+	"runtime"
+	"syscall"
+)
 
 // dupToFd 把 w 的文件描述符复制到进程标准 fd(1/2),实现输出劫持。
 func dupToFd(w Writer, fd int) error {
@@ -13,7 +16,10 @@ func dupToFd(w Writer, fd int) error {
 	if !ok {
 		return errNoFd
 	}
-	return dupFd(int(fw.Fd()), fd)
+	err := dupFd(int(fw.Fd()), fd)
+	// uintptr 不持有源文件，防止复制完成前 GC 提前关闭文件描述符。
+	runtime.KeepAlive(w)
+	return err
 }
 
 // saveFd 备份当前 fd,用于测试恢复。

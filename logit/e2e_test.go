@@ -1,6 +1,7 @@
 package logit
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +12,58 @@ import (
 
 	"github.com/bpcoder16/pixiu/rotatefile"
 )
+
+func TestE2EFieldPanicIsolation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		enc  Encoder
+		want string
+	}{
+		{"text", DefaultTextEncoder, "lazy=[<panic in field>] data=[<panic in field>] data=[<panic in field>] tail=[ok]"},
+		{"json", DefaultJSONEncoder, `"lazy":"<panic in field>","data":"<panic in field>","data":"<panic in field>","tail":"ok"`},
+	} {
+		for _, op := range []string{"Info", "InfoDuration", "Fatal"} {
+			t.Run(tc.name+"/"+op, func(t *testing.T) {
+				w := &fatalSyncWriter{key: NewWriterKey()}
+				l := MustNew(OptWriter(w), OptEncoder(tc.enc))
+				exited := false
+				l.(*coreLogger).exit = func(code int) {
+					if code != 1 || w.syncCount != 1 || w.buf.Len() == 0 {
+						t.Fatal("Fatal 未在完整写入并同步后退出")
+					}
+					exited = true
+				}
+				ctx := NewRequestScope(t.Context())
+				AddMeta(ctx, Defer("lazy", func() Field { panic("求值失败") }))
+				AddField(ctx, Any("data", brokenPanicField{}))
+				log := l.Info
+				switch op {
+				case "InfoDuration":
+					old := Default()
+					SetDefault(l)
+					defer SetDefault(old)
+					log = InfoDuration
+				case "Fatal":
+					log = l.Fatal
+				}
+				log(ctx, "done", Defer("data", func() Field {
+					return Any("ignored", brokenPanicField{})
+				}), Str("tail", "ok"))
+
+				line := w.buf.String()
+				if !strings.Contains(line, tc.want) || !strings.Contains(line, "done") || strings.Count(line, "\n") != 1 {
+					t.Fatalf("异常字段破坏了日志顺序或内容: %q", line)
+				}
+				if tc.name == "json" && !json.Valid(w.buf.Bytes()) {
+					t.Fatalf("无效 JSON: %s", line)
+				}
+				if exited != (op == "Fatal") || strings.Contains(line, "total_duration_ms") != (op == "InfoDuration") {
+					t.Fatalf("退出或计时语义异常: exited=%t, line=%q", exited, line)
+				}
+			})
+		}
+	}
+}
 
 // readAll 只读取实际文件，避免通过稳定软链重复读取活动文件。
 func readAll(t *testing.T, dir, prefix string) (string, int) {

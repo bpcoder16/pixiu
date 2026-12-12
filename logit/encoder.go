@@ -107,13 +107,22 @@ func appendFieldValue(buf []byte, f Field) []byte {
 	case timeType:
 		return f.val.(time.Time).AppendFormat(buf, timestampLayout)
 	case reflectType:
-		b, err := json.Marshal(f.val)
-		if err != nil {
-			return appendTextString(buf, err.Error())
-		}
-		return appendTextString(buf, string(b))
+		return appendTextReflectValue(buf, f.val)
 	}
 	return append(buf, "<?>"...)
+}
+
+func appendTextReflectValue(buf []byte, value any) (out []byte) {
+	defer func() {
+		if recover() != nil {
+			out = appendTextString(buf, fieldPanicValue)
+		}
+	}()
+	b, err := json.Marshal(value)
+	if err != nil {
+		return appendTextString(buf, err.Error())
+	}
+	return appendTextString(buf, string(b))
 }
 
 const textHexDigits = "0123456789abcdef"

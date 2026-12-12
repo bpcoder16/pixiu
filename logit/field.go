@@ -91,13 +91,17 @@ func Time(key string, v time.Time) Field {
 	return Field{Key: key, typ: timeType, val: v}
 }
 
+const fieldPanicValue = "<panic in field>"
+
 // Any 构造任意类型字段,编码时走反射序列化(冷路径,慎用于热路径)。
+// 内置编码器遇到序列化 panic 时只将当前字段的值替换为 <panic in field>。
 func Any(key string, v any) Field {
 	return Field{Key: key, typ: reflectType, val: v}
 }
 
 // Defer 构造惰性字段:只有当日志行级别检查通过、真正编码时才调用 fn 求值。
-// fn 应返回一个不含 deferType 的普通字段；nil 回调在构造时 panic。
+// fn 应返回普通字段；nil 回调在构造时 panic。内置 Logger 在 fn 发生 panic 时
+// 以 <panic in field> 代替该字段值，继续记录后续字段。
 func Defer(key string, fn func() Field) Field {
 	if fn == nil {
 		panic("logit: nil defer callback")

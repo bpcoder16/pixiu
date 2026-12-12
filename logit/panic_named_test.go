@@ -134,25 +134,32 @@ func TestReportPanicUsesLocalTimezoneForProcessStart(t *testing.T) {
 	}
 }
 
-func TestReportPanicDeepStack(t *testing.T) {
-	buf := &bytes.Buffer{}
-	SetPanicLogger(NewWriter(buf))
-	t.Cleanup(func() { panicLoggerPtr.Store(nil) })
-
-	var report func(int)
-	report = func(depth int) {
-		if depth == 0 {
-			if err := ReportPanic(context.Background(), "deep"); err != nil {
-				t.Fatal(err)
-			}
-			return
-		}
-		report(depth - 1)
+func reportDeepPanic(depth int) error {
+	if depth == 0 {
+		return ReportPanic(context.Background(), "deep")
 	}
-	report(200)
+	return reportDeepPanic(depth - 1)
+}
 
-	if !strings.Contains(buf.String(), "testing.tRunner") {
-		t.Fatalf("深调用栈被截断，缺少底部的 testing.tRunner；日志长度=%d", buf.Len())
+func TestReportPanicDeepStack(t *testing.T) {
+	buf := capturePanicLogger(t)
+	const depth = 200
+	if err := reportDeepPanic(depth); err != nil {
+		t.Fatal(err)
+	}
+
+	out := buf.String()
+	// runtime.Stack 省略中间帧时仍会保留栈底，须核对递归帧数。
+	if got := strings.Count(out, "logit.reportDeepPanic("); got != depth+1 {
+		t.Fatalf("递归帧数 = %d，期望 %d", got, depth+1)
+	}
+	if strings.Contains(out, "frames elided") || strings.Count(out, "panic_named_test.go:") < depth+1 {
+		t.Fatal("调用栈丢失中间帧或文件行号")
+	}
+	for _, want := range []string{"stack=[\ngoroutine ", "logit.ReportPanic(", "testing.tRunner"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("深调用栈缺少 %q", want)
+		}
 	}
 }
 

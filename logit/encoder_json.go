@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math"
 	"strconv"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -114,10 +115,12 @@ func appendJSONValue(buf []byte, f Field) []byte {
 }
 
 // appendJSONReflectValue 将 RawMessage 校验并压缩到现有行缓冲，避免格式化 JSON
-// 破坏单行日志。无效输入回退 json.Marshal，保持既有的错误字符串语义。
+// 破坏单行日志。无效输入回退标准库编码，保持既有的错误字符串语义。
 func appendJSONReflectValue(buf []byte, value any) []byte {
 	var raw []byte
 	switch v := value.(type) {
+	case string:
+		return appendJSONString(buf, v)
 	case json.RawMessage:
 		raw = v
 	case *json.RawMessage:
@@ -131,11 +134,37 @@ func appendJSONReflectValue(buf []byte, value any) []byte {
 			return dst.Bytes()
 		}
 	}
-	b, err := json.Marshal(value)
-	if err != nil {
+	return appendEncodedJSON(buf, value)
+}
+
+// 复用标准库编码器及其转义设置，每次仅借用当前日志的行缓冲。
+type jsonFieldEncoder struct {
+	dst bytes.Buffer
+	enc *json.Encoder
+}
+
+var jsonFieldEncoders = sync.Pool{New: func() any {
+	e := new(jsonFieldEncoder)
+	e.enc = json.NewEncoder(&e.dst)
+	e.enc.SetEscapeHTML(false)
+	return e
+}}
+
+func appendEncodedJSON(buf []byte, value any) (out []byte) {
+	e := jsonFieldEncoders.Get().(*jsonFieldEncoder)
+	// 自定义序列化或错误格式化发生 panic 时从字段值起点重写。
+	defer func() {
+		e.dst = bytes.Buffer{} // 归还前解除对行缓冲的引用。
+		jsonFieldEncoders.Put(e)
+		if recover() != nil {
+			out = appendJSONString(buf, fieldPanicValue)
+		}
+	}()
+	e.dst = *bytes.NewBuffer(buf)
+	if err := e.enc.Encode(value); err != nil {
 		return appendJSONString(buf, err.Error())
 	}
-	return append(buf, b...)
+	return e.dst.Bytes()[:e.dst.Len()-1] // Encode 末尾的换行由整条日志统一添加。
 }
 
 // jsonNeedsEscape 标记需要转义的 ASCII 字节:控制字符(<0x20)、'"'、'\\'。

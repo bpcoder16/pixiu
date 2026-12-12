@@ -262,12 +262,22 @@ func (l *coreLogger) encodeFields(ls *lineState, fields []Field) {
 			}
 		}
 		if f.typ == deferType {
-			resolved := f.val.(func() Field)()
+			resolved := resolveDeferred(f.val.(func() Field))
 			resolved.Key = f.Key // 以 Defer 构造时的字段名为准。
 			f = resolved
 		}
 		ls.buf = l.encoder.AppendField(ls.buf, f)
 	}
+}
+
+// 只隔离当前回调，保留自定义 Encoder 和 Writer 自身的异常语义。
+func resolveDeferred(fn func() Field) (resolved Field) {
+	defer func() {
+		if recover() != nil {
+			resolved = Str("", fieldPanicValue)
+		}
+	}()
+	return fn()
 }
 
 func (l *coreLogger) recordWriteResult(n, want int, err error) {

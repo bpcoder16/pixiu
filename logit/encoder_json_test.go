@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -130,6 +132,49 @@ func TestJSONEncoderFieldValues(t *testing.T) {
 			t.Errorf("%s: %s, want %s", tt.desc, got, tt.want)
 		}
 	}
+}
+
+func TestJSONAnyEscapingMatchesStdlib(t *testing.T) {
+	const value = "<a>&\"\n\u2028\xff"
+	details := map[string]any{"url": value, "nested": []string{value}}
+	for _, tc := range []struct {
+		field Field
+		value any
+	}{
+		{Any("string", value), value},
+		{Any("nested", details), details},
+		{DownstreamFields("http", "test", time.Millisecond, details)[3], details},
+	} {
+		var ref bytes.Buffer
+		enc := json.NewEncoder(&ref)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(tc.value); err != nil {
+			t.Fatal(err)
+		}
+		want := jsonRefString(t, tc.field.Key) + ":" + strings.TrimSuffix(ref.String(), "\n") + ","
+		if got := string(DefaultJSONEncoder.AppendField(nil, tc.field)); got != want {
+			t.Errorf("Any 转义 = %q，期望 %q", got, want)
+		}
+	}
+}
+
+func TestJSONAnyConcurrentRecovery(t *testing.T) {
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			value := map[string]int{"id": i}
+			want := `"payload":{"id":` + strconv.Itoa(i) + `},`
+			for range 50 {
+				buf := DefaultJSONEncoder.AppendField(nil, Any("bad", brokenPanicField{}))
+				buf = DefaultJSONEncoder.AppendField(buf, Any("payload", value))
+				if string(buf) != `"bad":"<panic in field>",`+want {
+					t.Errorf("字段异常后并发编码内容有误: %s", buf)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func TestJSONEncoderRawMessageFallbackMatchesStdlib(t *testing.T) {

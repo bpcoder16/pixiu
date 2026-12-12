@@ -75,6 +75,15 @@ func TestLoggerLevelFilter(t *testing.T) {
 	}
 }
 
+type failingMessageEncoder struct{ TextEncoder }
+
+func (e failingMessageEncoder) AppendMessage(buf []byte, msg string) []byte {
+	if msg == "record" {
+		panic("encode failed")
+	}
+	return e.TextEncoder.AppendMessage(buf, msg)
+}
+
 func TestLoggerReleasesPooledFieldReferences(t *testing.T) {
 	for _, test := range []struct {
 		duration bool
@@ -87,6 +96,10 @@ func TestLoggerReleasesPooledFieldReferences(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("duration=%t/panic=%t", test.duration, test.panics), func(t *testing.T) {
 			l, _ := newTestLogger(t)
+			if test.panics {
+				// 字段异常由内置编码器隔离，自定义编码器的 panic 仍须清理暂存字段。
+				l, _ = newTestLogger(t, OptEncoder(failingMessageEncoder{}))
+			}
 			var states []*lineState
 			// 捕获实际分配的记录，避免依赖 sync.Pool 必须返回同一个对象。
 			l.(*coreLogger).pool.New = func() any {
@@ -114,9 +127,6 @@ func TestLoggerReleasesPooledFieldReferences(t *testing.T) {
 					}
 				}()
 				log(ctx, "record", Defer("lazy", func() Field {
-					if test.panics {
-						panic("encode failed")
-					}
 					return Str("lazy", "resolved")
 				}))
 			}()

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -19,15 +20,7 @@ var ErrPanicLoggerNotConfigured = errors.New("logit: panic logger not configured
 // 其他业务字段继续转义，避免同名自定义字段注入额外日志行。
 type panicTextEncoder struct{ TextEncoder }
 
-func (panicTextEncoder) AppendField(buf []byte, f Field) (out []byte) {
-	if f.typ == reflectType {
-		// 自定义 MarshalJSON 可能再次 panic，丢弃本字段已追加的内容后重写。
-		defer func() {
-			if recover() != nil {
-				out = DefaultTextEncoder.AppendField(buf, Str(f.Key, "<panic in field>"))
-			}
-		}()
-	}
+func (panicTextEncoder) AppendField(buf []byte, f Field) []byte {
 	if f.typ != panicStackType {
 		return DefaultTextEncoder.AppendField(buf, f)
 	}
@@ -35,21 +28,6 @@ func (panicTextEncoder) AppendField(buf []byte, f Field) (out []byte) {
 	buf = append(buf, "=[\n"...)
 	buf = append(buf, f.str...)
 	return append(buf, "] "...)
-}
-
-// 保留惰性求值，让核心 Logger 先应用脱敏规则，且不在字段存储锁内执行回调。
-func protectPanicField(f Field) Field {
-	if f.typ != deferType {
-		return f
-	}
-	return Defer(f.Key, func() (resolved Field) {
-		defer func() {
-			if recover() != nil {
-				resolved = Str(f.Key, "<panic in field>")
-			}
-		}()
-		return f.val.(func() Field)()
-	})
 }
 
 // PanicLogger 返回 panic 专用 Logger；未调用 SetPanicLogger 时返回 nil。
@@ -99,22 +77,48 @@ func ReportPanic(ctx context.Context, recovered any, fields ...Field) error {
 		stack = make([]byte, len(stack)*2)
 	}
 
-	all := make([]Field, 0, len(fields)+4)
-	eachVisible(ctx, FatalLevel, func(f Field) {
-		all = append(all, protectPanicField(f))
-	})
-	for _, f := range fields {
-		all = append(all, protectPanicField(f))
-	}
-	all = append(all,
+	// 让核心 Logger 统一处理上下文字段、脱敏和异常隔离，不改写调用方的切片。
+	all := append(fields[:len(fields):len(fields)],
 		Int("pid", os.Getpid()),
 		Str("processStart", processStart.Local().Format("2006-01-02 15:04:05")),
 		Str("panic", fmt.Sprint(recovered)),
-		Field{Key: "stack", typ: panicStackType, str: string(stack)},
+		Field{Key: "stack", typ: panicStackType, str: panicStackText(string(stack))},
 	)
-	// 已按原顺序收集上下文字段，避免 Output 重复读取和求值。
-	l.Output(nil, FatalLevel, 1, "panic", all...)
+	l.Output(ctx, FatalLevel, 1, "panic", all...)
 	return nil
+}
+
+// runtime.Stack 的缓冲足够时仍会省略深栈的中间帧。仅此时重建调用帧，
+// 保留运行时提供的 goroutine 头和创建者信息。
+func panicStackText(stack string) string {
+	if !strings.Contains(stack, " frames elided...\n") {
+		return stack
+	}
+	pcs := make([]uintptr, 128)
+	for {
+		n := runtime.Callers(2, pcs) // 跳过 Callers 和本函数，从 ReportPanic 开始。
+		if n < len(pcs) {
+			pcs = pcs[:n]
+			break
+		}
+		pcs = make([]uintptr, len(pcs)*2)
+	}
+
+	var out strings.Builder
+	out.Grow(len(stack))
+	out.WriteString(stack[:strings.IndexByte(stack, '\n')+1])
+	frames := runtime.CallersFrames(pcs)
+	for {
+		frame, more := frames.Next()
+		fmt.Fprintf(&out, "%s()\n\t%s:%d\n", frame.Function, frame.File, frame.Line)
+		if !more {
+			break
+		}
+	}
+	if i := strings.Index(stack, "\ncreated by "); i >= 0 {
+		out.WriteString(stack[i+1:])
+	}
+	return out.String()
 }
 
 // RecoverAndReport 是 defer 用的便捷 recover 处理器:
