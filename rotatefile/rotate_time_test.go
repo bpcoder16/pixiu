@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -97,31 +98,35 @@ func TestRotateRestartOpensCurrentPeriodWithoutBackfill(t *testing.T) {
 }
 
 func TestRotateRestartWithinPeriodAppends(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "app.log")
-	first, err := New(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := first.Write([]byte("first\n")); err != nil {
-		t.Fatal(err)
-	}
-	if err := first.Close(); err != nil {
-		t.Fatal(err)
-	}
-	second, err := New(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := second.Write([]byte("second\n")); err != nil {
-		t.Fatal(err)
-	}
-	if err := second.Close(); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil || string(data) != "first\nsecond\n" {
-		t.Fatalf("same period: data=%q, err=%v", data, err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "app.log")
+		first, err := New(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer first.Close()
+		if _, err := first.Write([]byte("first\n")); err != nil {
+			t.Fatal(err)
+		}
+		if err := first.Close(); err != nil {
+			t.Fatal(err)
+		}
+		second, err := New(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer second.Close()
+		if _, err := second.Write([]byte("second\n")); err != nil {
+			t.Fatal(err)
+		}
+		if err := second.Close(); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || string(data) != "first\nsecond\n" {
+			t.Fatalf("same period: data=%q, err=%v", data, err)
+		}
+	})
 }
 
 func TestRotateMaxFilesCountsCurrentPhysicalFile(t *testing.T) {

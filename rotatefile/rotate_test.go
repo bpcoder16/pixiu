@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -46,33 +47,35 @@ func assertLink(t *testing.T, path, target string) {
 }
 
 func TestRotateCreatesPeriodFileAndStableLink(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "app.log")
-	w, err := New(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := w
-	want := path + "." + periodStart(time.Now(), time.Hour).Format(hourlyLayout)
-	assertLink(t, path, want)
-	if _, err := w.Write([]byte("hello\n")); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.Sync(); !errors.Is(err, os.ErrClosed) {
-		t.Fatalf("关闭后 Sync 应返回 ErrClosed: %v", err)
-	}
-	if err := w.Close(); !errors.Is(err, os.ErrClosed) {
-		t.Fatalf("重复 Close 应返回 ErrClosed: %v", err)
-	}
-	data, err := os.ReadFile(want)
-	if err != nil || string(data) != "hello\n" {
-		t.Fatalf("period file: data=%q, err=%v", data, err)
-	}
-	if _, err := w.Write([]byte("after close")); err == nil {
-		t.Fatal("Write after Close succeeded")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "app.log")
+		w, err := New(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		want := path + "." + periodStart(time.Now(), time.Hour).Format(hourlyLayout)
+		assertLink(t, path, want)
+		if _, err := w.Write([]byte("hello\n")); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Sync(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("关闭后 Sync 应返回 ErrClosed: %v", err)
+		}
+		if err := w.Close(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("重复 Close 应返回 ErrClosed: %v", err)
+		}
+		data, err := os.ReadFile(want)
+		if err != nil || string(data) != "hello\n" {
+			t.Fatalf("period file: data=%q, err=%v", data, err)
+		}
+		if _, err := w.Write([]byte("after close")); err == nil {
+			t.Fatal("Write after Close succeeded")
+		}
+	})
 }
 
 func TestRotateConcurrent(t *testing.T) {

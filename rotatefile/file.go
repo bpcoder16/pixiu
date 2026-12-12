@@ -156,11 +156,16 @@ func (r *File) Sync() error {
 }
 
 // Fd 返回当前底层文件的借用描述符，调用方不得直接关闭。
+// Close 标记关闭后，Fd 返回无效描述符 ^uintptr(0)。
 // 下一次轮转或 Close 可能使其失效，使用期间应避免并发轮转或关闭。
 // 已完成的 fd 复制或重定向仍绑定原文件，不随软链切换。
 func (r *File) Fd() uintptr {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// Close 在锁外关闭当前文件，标记关闭后不能再读取底层描述符。
+	if r.closed {
+		return ^uintptr(0)
+	}
 	return r.f.Fd()
 }
 

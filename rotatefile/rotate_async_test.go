@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -111,32 +112,67 @@ func TestE2ERotateMaintenanceDoesNotBlockWrites(t *testing.T) {
 	}
 }
 
-func TestRotateWriteErrorStatsOwnedByLogger(t *testing.T) {
+func TestRotateFdDuringClose(t *testing.T) {
+	captureRotateStderr(t)
 	path := filepath.Join(t.TempDir(), "app.log")
 	r, err := openFile(path, defaultConfig(), time.Now().Add(-time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = r.Close() })
-	if err := os.Mkdir(r.periodPath(periodStart(time.Now(), time.Hour)), 0o755); err != nil {
+	unblock := holdRotateOldFile(t, r)
+	if _, err := r.Write([]byte("current\n")); err != nil {
 		t.Fatal(err)
 	}
-	callbacks := 0
-	l := logit.MustNew(logit.OptWriter(logit.NewWriter(r)), logit.OptOnWriteError(func(error) { callbacks++ }))
-	l.Info(context.Background(), "cannot open current period")
-	if _, ok := any(r).(logit.WriteErrorStats); ok {
-		t.Fatal("轮转 Writer 不应独立暴露错误统计")
+	if got, want := r.Fd(), r.f.Fd(); got != want {
+		t.Fatalf("轮转后 Fd = %d，期望 %d", got, want)
 	}
-	stats := l.(logit.WriteErrorStats)
-	if callbacks != 1 || stats.WriteErrors() != 1 || stats.LastWriteError() == nil {
-		t.Fatal("轮转 Writer 的同步错误必须由 Logger 统计并触发回调")
-	}
-	if err := r.Close(); err != nil {
+
+	// 阻塞旧文件收尾，确保 Close 已停止接收写入，当前文件仍未物理关闭。
+	done := make(chan error, 1)
+	go func() { done <- r.Close() }()
+	<-r.cleanupStop
+	during := r.Fd()
+	unblock()
+	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Write([]byte("closed\n")); !errors.Is(err, os.ErrClosed) || stats.WriteErrors() != 1 {
-		t.Fatalf("直接写入错误不应计入 Logger 统计: %v", err)
+	if during != ^uintptr(0) {
+		t.Errorf("关闭期间仍返回了文件描述符 %d", during)
 	}
+	if got := r.Fd(); got != ^uintptr(0) {
+		t.Errorf("关闭后仍返回了文件描述符 %d", got)
+	}
+}
+
+func TestRotateWriteErrorStatsOwnedByLogger(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "app.log")
+		r, err := openFile(path, defaultConfig(), time.Now().Add(-time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		if err := os.Mkdir(r.periodPath(periodStart(time.Now(), time.Hour)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		callbacks := 0
+		l := logit.MustNew(logit.OptWriter(logit.NewWriter(r)), logit.OptOnWriteError(func(error) { callbacks++ }))
+		l.Info(context.Background(), "cannot open current period")
+		if _, ok := any(r).(logit.WriteErrorStats); ok {
+			t.Fatal("轮转 Writer 不应独立暴露错误统计")
+		}
+		stats := l.(logit.WriteErrorStats)
+		if callbacks != 1 || stats.WriteErrors() != 1 || stats.LastWriteError() == nil {
+			t.Fatal("轮转 Writer 的同步错误必须由 Logger 统计并触发回调")
+		}
+		if err := r.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Write([]byte("closed\n")); !errors.Is(err, os.ErrClosed) || stats.WriteErrors() != 1 {
+			t.Fatalf("直接写入错误不应计入 Logger 统计: %v", err)
+		}
+	})
 }
 
 func TestRotateCleanupPreservesCurrentPath(t *testing.T) {
