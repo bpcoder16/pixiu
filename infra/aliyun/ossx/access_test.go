@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -70,6 +71,76 @@ func TestDeleteObjectServiceError(t *testing.T) {
 			serviceErr, ok := errors.AsType[*oss.ServiceError](err)
 			if !ok || serviceErr.Code != tc.code || serviceErr.StatusCode != tc.status || errors.Is(err, ErrObjectNotFound) {
 				t.Fatalf("应保留 OSS 删除错误 %s: %v", tc.code, err)
+			}
+		})
+	}
+}
+
+func TestObjectJSONServiceError(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		method string
+		status int
+		body   string
+		code   string
+	}{
+		{"删除返回空值", http.MethodDelete, 403, "  null\n", "BadErrorResponse"},
+		{"上传返回空错误", http.MethodPut, 503, `{"Error": null, "Message":"secret-marker"}`, "BadErrorResponse"},
+		{"错误字段重复", http.MethodDelete, 403, `{"Error":{},"error":null}`, "BadErrorResponse"},
+		{"HEAD错误头为空值", http.MethodHead, 403, `{"Error":null}`, "BadErrorResponse"},
+		{"保留正常嵌套错误", http.MethodPut, 403, `{"Error":{"Code":"AccessDenied","Message":"secret-marker","EC":null}}`, "AccessDenied"},
+		{"保留正常顶层错误", http.MethodDelete, 403, `{"Code":"AccessDenied","Message":"secret-marker"}`, "AccessDenied"},
+		{"保留含其他空字段的错误码", http.MethodDelete, 403, `{"Code":"AccessDenied","error":null}`, "AccessDenied"},
+		{"保留HEAD错误头", http.MethodHead, 404, `{"Error":{"Code":"NoSuchBucket"}}`, "NoSuchBucket"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Oss-Request-Id", "json-request")
+				if r.Method == http.MethodHead {
+					w.Header().Set("X-Oss-Err", base64.StdEncoding.EncodeToString([]byte(tc.body)))
+				}
+				w.WriteHeader(tc.status)
+				if r.Method != http.MethodHead {
+					_, _ = io.WriteString(w, tc.body)
+				}
+			}))
+			defer server.Close()
+			logs := captureLogs(t)
+			c := newTestClient(t, testConfig(server.URL), OptLogRequests(true))
+			var err error
+			switch tc.method {
+			case http.MethodDelete:
+				err = c.DeleteObject(t.Context(), "object")
+			case http.MethodPut:
+				_, err = c.PutObject(t.Context(), PutObjectRequest{
+					Key:  "object",
+					Body: strings.NewReader("payload"),
+				})
+			case http.MethodHead:
+				_, err = c.HeadObject(t.Context(), "object")
+			}
+			serviceErr, ok := errors.AsType[*oss.ServiceError](err)
+			if !ok || serviceErr == nil || serviceErr.StatusCode != tc.status || serviceErr.RequestID != "json-request" ||
+				serviceErr.Code != tc.code || errors.Is(err, ErrObjectNotFound) {
+				t.Fatalf("JSON 错误应保留服务错误及响应元数据: %v", err)
+			}
+			if _, ok := errors.AsType[*oss.OperationError](err); !ok {
+				t.Fatalf("丢失 SDK 操作错误: %v", err)
+			}
+			var record map[string]any
+			if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
+				t.Fatal(err)
+			}
+			level := "WARN"
+			if tc.status >= 500 {
+				level = "ERROR"
+			}
+			details := record[logit.DownstreamDetailsKey].(map[string]any)
+			if record["level"] != level || details["status"] != float64(tc.status) || details["request_id"] != "json-request" ||
+				details["error_code"] != tc.code || strings.Contains(logs.String(), "secret-marker") {
+				t.Fatalf("异常响应的日志元数据或脱敏错误: %v", record)
 			}
 		})
 	}

@@ -48,6 +48,55 @@ func TestEmptyAndMalformedInventory(t *testing.T) {
 	}
 }
 
+func TestListSynonymsDictsTotalCount(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		body      string
+		wantCount int
+		wantErr   bool
+	}{
+		{
+			name:      "完整清单",
+			body:      `{"RequestId":"rid","Headers":{"X-Total-Count":1},"Result":[{"name":"a.txt"}]}`,
+			wantCount: 1,
+		},
+		{
+			name:      "正文未声明总数",
+			body:      `{"RequestId":"rid","Result":[{"name":"a.txt"}]}`,
+			wantCount: 1,
+		},
+		{
+			name: "空清单",
+			body: `{"RequestId":"rid","Headers":{"X-Total-Count":0},"Result":[]}`,
+		},
+		{
+			name:    "正文总数大于清单",
+			body:    `{"RequestId":"rid","Headers":{"X-Total-Count":2},"Result":[{"name":"a.txt"}]}`,
+			wantErr: true,
+		},
+		{
+			name:    "正文总数小于清单",
+			body:    `{"RequestId":"rid","Headers":{"X-Total-Count":0},"Result":[{"name":"a.txt"}]}`,
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				// 同名 HTTP 响应头不应影响正文清单的校验。
+				w.Header().Set("X-Total-Count", "99")
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer s.Close()
+			c := newTestClient(t, testConfig(s.URL))
+			list, err := c.ListSynonymsDicts(t.Context())
+			if (err != nil) != tc.wantErr || list.RequestID != "rid" || len(list.Dicts) != tc.wantCount {
+				t.Fatalf("词典清单校验结果不符合预期: %+v, %v", list, err)
+			}
+		})
+	}
+}
+
 func TestRejectedOperationsHaveNoDuration(t *testing.T) {
 	buf := captureLogs(t)
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("rejected operation reached server") }))

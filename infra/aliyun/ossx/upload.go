@@ -10,20 +10,7 @@ import (
 	"sync/atomic"
 )
 
-// 每次上传单独保存响应信息，复用实例的 HTTP 客户端和连接池。
-type uploadHTTPClient struct {
-	client    *http.Client
-	status    int
-	requestID string
-}
-
-func (c *uploadHTTPClient) Do(req *http.Request) (*http.Response, error) {
-	// SDK 已在请求体的 Read 内更新 CRC64，必须在这一层之外同步。
-	body := &uploadBody{
-		ReadCloser: req.Body,
-		remaining:  req.ContentLength,
-	}
-	req.Body = body
+func prepareUpload(req *http.Request) (*http.Request, *uploadBody) {
 	written := make(chan error, 1)
 	trace := &httptrace.ClientTrace{
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
@@ -34,31 +21,29 @@ func (c *uploadHTTPClient) Do(req *http.Request) (*http.Response, error) {
 			}
 		},
 	}
-	resp, err := c.client.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
-	if resp != nil {
-		c.status = resp.StatusCode
-		c.requestID = resp.Header.Get("X-Oss-Request-Id")
+	// SDK 已在请求体的 Read 内更新 CRC64，必须在这一层之外同步。
+	body := &uploadBody{
+		ReadCloser: req.Body,
+		remaining:  req.ContentLength,
+		written:    written,
 	}
-	// 非 2xx 仍交给 SDK 解析，保留原始服务错误及请求标识。
-	success := err == nil && c.status/100 == 2
-	if writeErr := body.finish(req.Context(), written, success); success && writeErr != nil {
-		_ = resp.Body.Close()
-		return nil, writeErr
-	}
-	return resp, err
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	req.Body = body
+	return req, body
 }
 
 type uploadBody struct {
 	io.ReadCloser
+	written   <-chan error
 	mu        sync.Mutex
 	stopped   atomic.Bool
 	remaining int64
 	complete  bool
 }
 
-func (b *uploadBody) finish(ctx context.Context, written <-chan error, success bool) error {
+func (b *uploadBody) finish(ctx context.Context, success bool) error {
 	select {
-	case err := <-written:
+	case err := <-b.written:
 		return err
 	default:
 	}
@@ -77,7 +62,7 @@ func (b *uploadBody) finish(ctx context.Context, written <-chan error, success b
 	}
 	// 数据已交给 Transport，但它可能仍在检查 EOF 或写最后一批数据。
 	select {
-	case err := <-written:
+	case err := <-b.written:
 		return err
 	case <-ctx.Done():
 		return ctx.Err()

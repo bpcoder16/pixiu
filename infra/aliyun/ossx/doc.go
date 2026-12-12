@@ -10,13 +10,15 @@
 // 上传返回后可复用 Reader；若请求体尚未写完就收到 2xx，上传返回错误。
 // 普通 PUT 遵循 OSS 单对象上传限制，不提供分片上传；Key 原样传递，不改变对象 ACL。
 // Key 由 SDK 校验；PutFile 的路径由 os.Open 校验，错误链保留 SDK 参数错误和文件错误。
-// PutObject 的 Body 非 nil 及签名有效期 1 秒至 7 天仍由本包检查。
+// PutObject 的 Body 不能为 nil。
 // HeadObject 返回大小、MIME 和 ETag，对象缺失用 errors.Is(err, ErrObjectNotFound) 识别；桶错误原样保留。
 // 仅映射 NoSuchKey 或带 OSS RequestID 的 404 BadErrorResponse，来源不明的裸 404 保留 SDK 错误。
 // DeleteObject 按 Key 删除单个对象，对象已不存在时也返回成功。开启版本控制时，OSS 创建删除标记。
-// PresignGetObject 本地签发 GET URL，有效期还受所用临时凭据的剩余期限限制。
+// PresignGetObject 获取凭据后计算 GET URL 的有效期，最短 1 秒，长期密钥最长 7 天，
+// STS 临时凭据最长 12 小时，实际可用时间还受凭据的剩余期限限制。
 // STS 临时凭据由独立的 stsx.AssumeRole 签发。上传策略、文件校验、Key 生成、记录保存和响应格式由上层负责。
 // SDK 错误可用 errors.As 识别；失败时保留 context 取消或超时原因供 errors.Is 判定，超时不代表远端没有写入。
+// 非 2xx 的 JSON 服务错误为 null 或 Error 字段为 null 时，返回 BadErrorResponse 服务错误。
 //
 // OptLogRequests(true) 开启脱敏结果日志，默认关闭；不提供正文日志。
 // ctx 启用请求级计时后，自动登记下游耗时，不受结果日志开关影响。

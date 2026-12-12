@@ -47,6 +47,10 @@ func TestSDKErrorLogMetadata(t *testing.T) {
 
 func TestMalformedResponseLogging(t *testing.T) {
 	for _, operation := range []string{"ListSynonymsDicts", "UpdateSynonymsDicts", "DescribeInstance"} {
+		redirectBody := dictResponse
+		if operation == "DescribeInstance" {
+			redirectBody = `{"RequestId":"describe-id","Result":{"instanceId":"es-test","status":"active","esVersion":"8.17"}}`
+		}
 		for _, tc := range []struct {
 			name        string
 			status      int
@@ -54,6 +58,13 @@ func TestMalformedResponseLogging(t *testing.T) {
 			body        string
 			level       string
 		}{
+			{
+				name:        "redirect",
+				status:      http.StatusFound,
+				contentType: "application/json",
+				body:        redirectBody,
+				level:       "ERROR",
+			},
 			{
 				name:        "html",
 				status:      http.StatusForbidden,
@@ -81,6 +92,9 @@ func TestMalformedResponseLogging(t *testing.T) {
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					_, _ = io.Copy(io.Discard, r.Body)
 					w.Header().Set("Content-Type", tc.contentType)
+					if tc.status == http.StatusFound {
+						w.Header().Set("Location", "/redirect")
+					}
 					w.WriteHeader(tc.status)
 					_, _ = io.WriteString(w, tc.body)
 				}))
@@ -99,7 +113,7 @@ func TestMalformedResponseLogging(t *testing.T) {
 					_, err = client.DescribeInstance(context.Background())
 				}
 				if err == nil {
-					t.Fatal("异常正文应返回错误")
+					t.Fatal("异常响应应返回错误")
 				}
 				var record map[string]any
 				if err := json.Unmarshal(buf.Bytes(), &record); err != nil {
@@ -109,7 +123,7 @@ func TestMalformedResponseLogging(t *testing.T) {
 				if details["status"] != float64(tc.status) || record["level"] != tc.level || details["operation"] != operation || details["error_code"] != "client_error" {
 					t.Errorf("解析失败时应保留 HTTP 状态并正确分级: %v", record)
 				}
-				if strings.Contains(buf.String(), "secret-response") {
+				if strings.Contains(buf.String(), "secret") {
 					t.Error("异常正文不得进入日志")
 				}
 			})

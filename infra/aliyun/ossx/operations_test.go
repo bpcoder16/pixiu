@@ -267,6 +267,9 @@ func TestErrorResponseBodyTimeoutPreservesErrorChain(t *testing.T) {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.Header().Set("x-oss-request-id", "timeout-id")
+		if strings.HasSuffix(r.URL.Path, ".json") {
+			w.Header().Set("Content-Type", "application/json")
+		}
 		w.Header().Set("Content-Length", "100")
 		w.WriteHeader(http.StatusForbidden)
 		// 先发送错误响应头，再阻塞正文，覆盖 SDK 已开始解析服务错误的超时路径。
@@ -290,6 +293,9 @@ func TestErrorResponseBodyTimeoutPreservesErrorChain(t *testing.T) {
 		}},
 		{"DeleteObject", func(ctx context.Context) error {
 			return c.DeleteObject(ctx, "test.txt")
+		}},
+		{"DeleteObjectJSON", func(ctx context.Context) error {
+			return c.DeleteObject(ctx, "test.json")
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

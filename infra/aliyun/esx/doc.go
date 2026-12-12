@@ -8,7 +8,9 @@
 // RequestTimeout 默认 60 秒，SlowThreshold 默认 200 毫秒；更短的 ctx 期限优先。
 // Endpoint 可选，须为不含凭据、查询或非根路径的 HTTP(S) URL。
 // 禁用自动重试和重定向；官方凭据获取接口无 ctx，不能保证立即取消正在刷新的凭据。
+// 非 2xx 响应均返回错误，即使响应正文具有完整的成功字段。
 //
+// ListSynonymsDicts 在响应正文提供 Headers.X-Total-Count 时核对词典数量，不符时返回错误。
 // UpdateSynonymsDicts 接收完整目标清单，遗漏已有文件会删除它；本包拒绝空清单。
 // KeepSynonymsDict 保留已有文件，SynonymsDictFromOSS 新增或替换同名文件。
 // 文件名仅允许字母、数字、下划线和 .txt 后缀，总长最多 30；构造器只组装，调用时校验。

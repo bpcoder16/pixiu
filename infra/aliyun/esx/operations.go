@@ -11,6 +11,7 @@ import (
 
 	essdk "github.com/alibabacloud-go/elasticsearch-20170613/v6/client"
 	"github.com/alibabacloud-go/tea/dara"
+	"github.com/bpcoder16/pixiu/infra/aliyun/internal/sdk"
 )
 
 // DictInfo 是管理端词典元数据，不能据此推断节点已加载该版本。
@@ -176,14 +177,19 @@ func (c *Client) ListSynonymsDicts(ctx context.Context) (result ListSynonymsDict
 		c.finish(ctx, "ListSynonymsDicts", result.RequestID, status, err, time.Since(start))
 	}()
 	response, callErr := c.sdk.ListDictsWithContext(callCtx, new(c.instanceID), &essdk.ListDictsRequest{AnalyzerType: new("SYNONYMS")}, nil, &dara.RuntimeOptions{})
-	if callErr != nil {
+	if callErr = sdk.TeaOperationError(callCtx, status, callErr); callErr != nil {
 		return result, fmt.Errorf("esx: ListSynonymsDicts: %w", callErr)
 	}
 	if response == nil || response.Body == nil || dara.StringValue(response.Body.RequestId) == "" || response.Body.Result == nil {
 		return result, errors.New("esx: incomplete ListSynonymsDicts response")
 	}
 	result.RequestID = dara.StringValue(response.Body.RequestId)
-	result.Dicts = make([]DictInfo, 0, len(response.Body.Result))
+	// 更新会删除遗漏的文件，先核对正文声明的总数，避免调用方复用部分清单。
+	count := len(response.Body.Result)
+	if h := response.Body.Headers; h != nil && h.XTotalCount != nil && int(*h.XTotalCount) != count {
+		return result, errors.New("esx: dictionary count does not match body X-Total-Count")
+	}
+	result.Dicts = make([]DictInfo, 0, count)
 	for _, dict := range response.Body.Result {
 		if dict == nil || dara.StringValue(dict.Name) == "" {
 			return result, errors.New("esx: incomplete dictionary metadata")
@@ -221,7 +227,7 @@ func (c *Client) UpdateSynonymsDicts(ctx context.Context, req UpdateSynonymsDict
 		Body:        new(body),
 		ClientToken: new(req.ClientToken),
 	}, nil, &dara.RuntimeOptions{})
-	if callErr != nil {
+	if callErr = sdk.TeaOperationError(callCtx, status, callErr); callErr != nil {
 		return result, fmt.Errorf("esx: UpdateSynonymsDicts: %w", callErr)
 	}
 	if response == nil || response.Body == nil || dara.StringValue(response.Body.RequestId) == "" || response.Body.Result == nil {
@@ -257,7 +263,7 @@ func (c *Client) DescribeInstance(ctx context.Context) (result DescribeInstanceR
 		c.finish(ctx, "DescribeInstance", result.RequestID, status, err, time.Since(start))
 	}()
 	response, callErr := c.sdk.DescribeInstanceWithContext(callCtx, new(c.instanceID), nil, &dara.RuntimeOptions{})
-	if callErr != nil {
+	if callErr = sdk.TeaOperationError(callCtx, status, callErr); callErr != nil {
 		return result, fmt.Errorf("esx: DescribeInstance: %w", callErr)
 	}
 	if response == nil || response.Body == nil || response.Body.Result == nil {

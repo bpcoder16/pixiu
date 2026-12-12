@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
+	"github.com/bpcoder16/pixiu/infra/aliyun/internal/sdk"
 	"github.com/bpcoder16/pixiu/logit"
 )
 
@@ -70,7 +71,7 @@ func (c *Client) put(ctx context.Context, operation string, req PutObjectRequest
 	start := time.Now()
 	callCtx, cancel := context.WithTimeout(ctx, c.requestTimeout)
 	defer cancel()
-	upload := &uploadHTTPClient{client: c.httpClient}
+	httpCall := &objectHTTPClient{client: c.httpClient}
 	defer func() {
 		// 先关闭自有文件，再输出最终结果；上传错误与收尾错误都保留。
 		if file != nil {
@@ -78,7 +79,7 @@ func (c *Client) put(ctx context.Context, operation string, req PutObjectRequest
 				err = errors.Join(err, fmt.Errorf("ossx: close file: %w", closeErr))
 			}
 		}
-		c.finish(ctx, operation, req.Key, upload.requestID, upload.status, err, time.Since(start))
+		c.finish(ctx, operation, req.Key, httpCall.requestID, httpCall.status, err, time.Since(start))
 	}()
 	sdkReq := &oss.PutObjectRequest{
 		Bucket: new(c.bucket),
@@ -88,12 +89,13 @@ func (c *Client) put(ctx context.Context, operation string, req PutObjectRequest
 	if req.ContentType != "" {
 		sdkReq.ContentType = new(req.ContentType)
 	}
-	response, err := c.sdk.PutObject(callCtx, sdkReq, func(opts *oss.Options) {
-		opts.HttpClient = upload
-	})
+	response, err := c.sdk.PutObject(callCtx, sdkReq, httpCall.configure)
+	if httpCall.rejectedUpload != nil {
+		_ = httpCall.rejectedUpload.finish(callCtx, false)
+	}
 	if response != nil {
 		result = PutObjectResult{
-			RequestID: upload.requestID,
+			RequestID: httpCall.requestID,
 			ETag:      oss.ToString(response.ETag),
 			VersionID: oss.ToString(response.VersionId),
 		}
@@ -116,21 +118,19 @@ func (c *Client) HeadObject(ctx context.Context, key string) (result ObjectInfo,
 	callCtx, cancel := context.WithTimeout(ctx, c.requestTimeout)
 	defer cancel()
 	start := time.Now()
-	status := 0
-	requestID := ""
+	httpCall := &objectHTTPClient{client: c.httpClient}
 	defer func() {
-		c.finish(ctx, "HeadObject", key, requestID, status, err, time.Since(start))
+		c.finish(ctx, "HeadObject", key, httpCall.requestID, httpCall.status, err, time.Since(start))
 	}()
 	response, err := c.sdk.HeadObject(callCtx, &oss.HeadObjectRequest{
 		Bucket: new(c.bucket),
 		Key:    new(key),
-	}, captureResponse(&status, &requestID))
+	}, httpCall.configure)
 	if err != nil {
 		if serviceErr, ok := errors.AsType[*oss.ServiceError](err); ok {
-			status = serviceErr.StatusCode
 			// HEAD 无错误体时 SDK 使用 BadErrorResponse。缺少 OSS 请求标识的 404 也可能来自网关。
 			if serviceErr.Code == "NoSuchKey" ||
-				(status == http.StatusNotFound && serviceErr.Code == "BadErrorResponse" && serviceErr.RequestID != "") {
+				(serviceErr.StatusCode == http.StatusNotFound && serviceErr.Code == "BadErrorResponse" && serviceErr.RequestID != "") {
 				err = errors.Join(ErrObjectNotFound, err)
 			}
 		}
@@ -152,19 +152,18 @@ func (c *Client) DeleteObject(ctx context.Context, key string) error {
 	callCtx, cancel := context.WithTimeout(ctx, c.requestTimeout)
 	defer cancel()
 	start := time.Now()
-	status := 0
-	requestID := ""
+	httpCall := &objectHTTPClient{client: c.httpClient}
 	_, err := c.sdk.DeleteObject(callCtx, &oss.DeleteObjectRequest{
 		Bucket: new(c.bucket),
 		Key:    new(key),
-	}, captureResponse(&status, &requestID))
+	}, httpCall.configure)
 	err = operationError(callCtx, "DeleteObject", err)
-	c.finish(ctx, "DeleteObject", key, requestID, status, err, time.Since(start))
+	c.finish(ctx, "DeleteObject", key, httpCall.requestID, httpCall.status, err, time.Since(start))
 	return err
 }
 
 // PresignGetObject 本地签发 GET URL；调用方不得将签名 URL 写入日志。
-// URL 有效期也受动态凭据自身的剩余有效期限制。
+// 有效期最短 1 秒，长期密钥最长 7 天，STS 临时凭据最长 12 小时且受凭据剩余期限限制。
 func (c *Client) PresignGetObject(ctx context.Context, key string, expires time.Duration) (string, error) {
 	if err := c.check(ctx); err != nil {
 		return "", err
@@ -174,36 +173,26 @@ func (c *Client) PresignGetObject(ctx context.Context, key string, expires time.
 	}
 	callCtx, cancel := context.WithTimeout(ctx, c.requestTimeout)
 	defer cancel()
+	callCtx = context.WithValue(callCtx, presignExpiryKey{}, expires)
 	result, err := c.sdk.Presign(callCtx, &oss.GetObjectRequest{
 		Bucket: new(c.bucket),
 		Key:    new(key),
 	}, oss.PresignExpires(expires))
 	if err != nil {
-		return "", fmt.Errorf("ossx: PresignGetObject: %w", err)
+		return "", operationError(callCtx, "PresignGetObject", err)
+	}
+	// 签名精度为秒，防止签名期间跨过截止秒后返回已失效的 URL。
+	if result.Expiration.Unix() <= time.Now().Unix() {
+		return "", errors.New("ossx: PresignGetObject: signature already expired")
 	}
 	return result.URL, nil
-}
-
-// SDK 校验或解析响应失败时可能返回空结果，先保存本次请求的状态和标识供结果日志使用。
-func captureResponse(status *int, requestID *string) func(*oss.Options) {
-	return func(opts *oss.Options) {
-		opts.ResponseHandlers = append(opts.ResponseHandlers, func(r *http.Response) error {
-			*status = r.StatusCode
-			*requestID = r.Header.Get("x-oss-request-id")
-			return nil
-		})
-	}
 }
 
 func operationError(ctx context.Context, operation string, err error) error {
 	if err == nil {
 		return nil
 	}
-	// SDK 解析错误响应正文时可能只保留取消原因的文本，补充原因但不丢弃 SDK 错误链。
-	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
-		err = errors.Join(err, ctxErr)
-	}
-	return fmt.Errorf("ossx: %s: %w", operation, err)
+	return fmt.Errorf("ossx: %s: %w", operation, sdk.WithContextError(ctx, err))
 }
 
 func (c *Client) finish(ctx context.Context, operation, key, requestID string, status int, err error, duration time.Duration) {

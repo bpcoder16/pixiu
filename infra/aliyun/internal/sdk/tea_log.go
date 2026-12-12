@@ -3,11 +3,14 @@ package sdk
 import (
 	"encoding/json"
 	"errors"
+	"regexp"
 	"time"
 
 	"github.com/alibabacloud-go/tea/tea"
 	"github.com/bpcoder16/pixiu/logit"
 )
+
+var teaErrorCode = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
 // TeaLogResult 包含 ES 和 STS 写结果日志时使用的公共字段和级别。
 type TeaLogResult struct {
@@ -34,13 +37,17 @@ func ClassifyTeaResult(status int, requestID string, err error, duration, slowTh
 		if result.Status == 0 {
 			result.Status = tea.IntValue(sdkErr.StatusCode)
 		}
-		result.ErrorCode = tea.StringValue(sdkErr.Code)
-		// Data 可含敏感信息；沿用 SDK 的 RequestId，解析失败时保留响应提供的 ID。
+		// Tea 会把缺失的错误码、对象和数组转成文本。核对原始类型，避免把正文写入日志。
 		var data struct {
-			RequestID string `json:"RequestId"`
+			RequestID string          `json:"RequestId"`
+			Code      json.RawMessage `json:"Code"`
 		}
 		if json.Unmarshal([]byte(tea.StringValue(sdkErr.Data)), &data) == nil {
 			result.RequestID = data.RequestID
+		}
+		code := tea.StringValue(sdkErr.Code)
+		if (len(data.Code) == 0 || data.Code[0] == '"') && teaErrorCode.MatchString(code) {
+			result.ErrorCode = code
 		}
 	}
 	if result.ErrorCode == "" {

@@ -95,7 +95,6 @@ func TestPutObjectEarlyResponse(t *testing.T) {
 				done:    make(chan struct{}),
 			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				defer close(reader.flushed)
 				ctrl := http.NewResponseController(w)
 				if err := ctrl.EnableFullDuplex(); err != nil {
 					t.Error(err)
@@ -115,17 +114,24 @@ func TestPutObjectEarlyResponse(t *testing.T) {
 					w.Header().Set("Content-Length", "0")
 				}
 				w.WriteHeader(status)
-				if status == http.StatusForbidden {
-					_, _ = io.WriteString(w, denied)
-				}
 				if err := ctrl.Flush(); err != nil {
 					t.Error(err)
+				}
+				close(reader.flushed)
+				if status == http.StatusForbidden {
+					// 响应头先到，等客户端有机会发起下一次 Read 后再发错误正文。
+					<-reader.done
+					time.Sleep(30 * time.Millisecond)
+					_, _ = io.WriteString(w, denied)
 				}
 			}))
 			defer server.Close()
 			logs := captureLogs(t)
 			client := newTestClient(t, testConfig(server.URL), OptLogRequests(true))
 			body := &borrowedReader{Reader: reader}
+			if status == http.StatusForbidden {
+				body.Reader = io.MultiReader(reader, strings.NewReader("more"))
+			}
 			_, err := client.PutObject(t.Context(), PutObjectRequest{
 				Key:  "early.txt",
 				Body: body,

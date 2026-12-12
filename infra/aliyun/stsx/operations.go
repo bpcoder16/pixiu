@@ -11,6 +11,7 @@ import (
 
 	stssdk "github.com/alibabacloud-go/sts-20150401/v2/client"
 	"github.com/alibabacloud-go/tea/dara"
+	"github.com/bpcoder16/pixiu/infra/aliyun/internal/sdk"
 )
 
 var sessionNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_.@-]{2,64}$`)
@@ -73,10 +74,7 @@ func (c *Client) AssumeRole(ctx context.Context, req AssumeRoleRequest) (result 
 	// SDK 会读取并清空自身的 Headers 字段。每次调用使用独立副本，继续复用 HTTP 连接池和凭据提供者。
 	client := *c.sdk
 	response, err := client.AssumeRoleWithContext(callCtx, request, &dara.RuntimeOptions{Autoretry: new(false)})
-	if err != nil {
-		if callCtx.Err() != nil {
-			err = errors.Join(err, callCtx.Err())
-		}
+	if err = sdk.TeaOperationError(callCtx, status, err); err != nil {
 		return result, fmt.Errorf("stsx: AssumeRole: %w", err)
 	}
 	if response == nil || response.Body == nil {

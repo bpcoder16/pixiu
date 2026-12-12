@@ -130,6 +130,45 @@ func TestAssumeRoleConcurrentSessions(t *testing.T) {
 	calls.Wait()
 }
 
+func TestAssumeRoleLogErrorCode(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"缺失", `{"RequestId":"req"}`, "client_error"},
+		{"空值", `{"RequestId":"req","Code":null}`, "client_error"},
+		{"对象", `{"RequestId":"req","Code":{"Policy":"secret-marker"}}`, "client_error"},
+		{"数组", `{"RequestId":"req","code":["secret-marker"]}`, "client_error"},
+		{"数字", `{"RequestId":"req","Code":42}`, "client_error"},
+		{"异常文本", `{"RequestId":"req","Code":"Error: secret-marker"}`, "client_error"},
+		{"正常错误码", `{"RequestId":"req","code":"Forbidden.RAM"}`, "Forbidden.RAM"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+			c := newTestClient(t, testConfig(server.URL), OptLogRequests(true))
+			_, err := c.AssumeRole(t.Context(), testRequest())
+			if _, ok := errors.AsType[*tea.SDKError](err); !ok {
+				t.Fatalf("应保留 SDK 错误: %v", err)
+			}
+			var record map[string]any
+			if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
+				t.Fatal(err)
+			}
+			details := record[logit.DownstreamDetailsKey].(map[string]any)
+			if details["error_code"] != tc.want || details["request_id"] != "req" || strings.Contains(logs.String(), "secret-marker") {
+				t.Fatalf("错误码或脱敏不符合预期: %v", record)
+			}
+		})
+	}
+}
+
 func TestAssumeRoleFailureLogs(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -138,6 +177,7 @@ func TestAssumeRoleFailureLogs(t *testing.T) {
 		level   string
 	}{
 		{"disabled", 403, false, ""}, {"denied", 403, true, "WARN"}, {"unavailable", 503, true, "ERROR"}, {"success", 200, true, "INFO"},
+		{"redirect", http.StatusFound, true, "ERROR"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := captureLogs(t)
@@ -145,8 +185,11 @@ func TestAssumeRoleFailureLogs(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				w.Header().Set("Content-Type", "application/json")
+				if tc.status == http.StatusFound {
+					w.Header().Set("Location", "/redirect")
+				}
 				w.WriteHeader(tc.status)
-				if tc.status == 200 {
+				if tc.status == 200 || tc.status == http.StatusFound {
 					_, _ = io.WriteString(w, successResponse)
 					return
 				}
@@ -155,11 +198,15 @@ func TestAssumeRoleFailureLogs(t *testing.T) {
 			defer server.Close()
 			c := newTestClient(t, testConfig(server.URL), OptLogRequests(tc.enabled))
 			ctx := logit.NewRequestScope(context.Background())
-			_, err := c.AssumeRole(ctx, testRequest())
+			got, err := c.AssumeRole(ctx, testRequest())
 			if tc.status >= 400 {
 				sdkErr, ok := errors.AsType[*tea.SDKError](err)
 				if !ok || tea.StringValue(sdkErr.Code) != "AccessDenied" {
 					t.Fatalf("lost SDK error: %v", err)
+				}
+			} else if tc.status == http.StatusFound {
+				if err == nil || got != (Credentials{}) {
+					t.Fatal("重定向响应不得作为有效凭据返回")
 				}
 			} else if err != nil {
 				t.Fatal(err)
@@ -179,6 +226,8 @@ func TestAssumeRoleFailureLogs(t *testing.T) {
 				code, rid := "AccessDenied", "review-sts-id"
 				if tc.status == 200 {
 					code, rid = "", "sts-request"
+				} else if tc.status == http.StatusFound {
+					code, rid = "client_error", ""
 				}
 				if details["error_code"] != code || details["request_id"] != rid || details["status"] != float64(tc.status) || record["level"] != tc.level || record["msg"] != "AliyunSTS" {
 					t.Errorf("incorrect metadata: %v", record)

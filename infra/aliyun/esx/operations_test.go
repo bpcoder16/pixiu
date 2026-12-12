@@ -210,16 +210,20 @@ func TestCancellationAndTimeout(t *testing.T) {
 			cfg := testConfig(s.URL)
 			cfg.RequestTimeout = 40 * time.Millisecond
 			ctx := context.Background()
+			cause := errors.New("调用方超时")
 			if callerTimeout {
 				cfg.RequestTimeout = time.Hour
 				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, 40*time.Millisecond)
+				ctx, cancel = context.WithTimeoutCause(ctx, 40*time.Millisecond, cause)
 				defer cancel()
 			}
 			c := newTestClient(t, cfg)
 			_, err := c.DescribeInstance(ctx)
 			if !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("lost deadline: %v", err)
+			}
+			if callerTimeout && !errors.Is(err, cause) {
+				t.Fatalf("丢失调用方超时原因: %v", err)
 			}
 		})
 	}
@@ -252,8 +256,9 @@ func TestResponseBodyCancellation(t *testing.T) {
 					defer close(release)
 					cfg := testConfig(s.URL)
 					cfg.RequestTimeout = 100 * time.Millisecond
-					ctx, cancel := context.WithCancel(context.Background())
-					defer cancel()
+					ctx, cancel := context.WithCancelCause(t.Context())
+					defer cancel(nil)
+					cause := errors.New("调用方取消")
 					want := context.DeadlineExceeded
 					if callerCancel {
 						cfg.RequestTimeout = time.Second
@@ -261,7 +266,7 @@ func TestResponseBodyCancellation(t *testing.T) {
 						go func() {
 							select {
 							case <-started:
-								cancel()
+								cancel(cause)
 							case <-ctx.Done():
 							}
 						}()
@@ -286,6 +291,9 @@ func TestResponseBodyCancellation(t *testing.T) {
 					}
 					if !errors.Is(err, want) {
 						t.Fatalf("读取响应体时丢失取消原因: %v", err)
+					}
+					if callerCancel && !errors.Is(err, cause) {
+						t.Fatalf("读取响应体时丢失自定义取消原因: %v", err)
 					}
 				})
 			}

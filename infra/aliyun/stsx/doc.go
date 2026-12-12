@@ -9,11 +9,38 @@
 // New 只构造，不联网验活；Endpoint 留空使用 https://sts.<region>.aliyuncs.com，
 // 自定义地址须为不含凭据、查询或非根路径的 HTTP(S) URL。
 // RequestTimeout 默认 60 秒，SlowThreshold 默认 500 毫秒；不自动重试或跟随重定向。
+// 非 2xx 响应均返回错误，不从中返回临时凭据。
 //
 // AssumeRoleRequest.RoleARN 必填；SessionName 留空默认为 sts-session。
 // Duration 必须为 15 分钟至 12 小时的整秒时长，实际允许的上限还受角色配置限制。
 // Policy 为可选 JSON，最多 2048 字节；留空继承角色权限，非空时取与角色权限的交集。
 // 调用者须有目标角色的 sts:AssumeRole 权限，目标角色的信任策略须允许调用者扮演。
+//
+// 以下示例从部署配置取得 accessKeyID、accessKeySecret 和 roleARN。
+// 应用启动时创建客户端，在多个请求间复用，退出时关闭。
+//
+//	client, err := stsx.New(stsx.Config{
+//		Name:            "upload",
+//		Region:          "cn-hangzhou",
+//		AccessKeyID:     accessKeyID,
+//		AccessKeySecret: accessKeySecret,
+//	})
+//	if err != nil {
+//		return err
+//	}
+//	defer client.Close()
+//
+// 每次签发时传入当前请求的 ctx 和业务生成的 JSON 策略 policy。
+//
+//	creds, err := client.AssumeRole(ctx, stsx.AssumeRoleRequest{
+//		RoleARN:  roleARN,
+//		Duration: 15 * time.Minute,
+//		Policy:   policy,
+//	})
+//	if err != nil {
+//		return err
+//	}
+//	_ = creds.Expiration
 //
 // 用于 OSS 上传时，调用方可构造只允许对指定对象执行 oss:PutObject 的策略，再调用 AssumeRole。
 // 返回的 Credentials 与 ossx.Info 由应用组合成响应。资源 Key 不应包含 RAM 通配符，
