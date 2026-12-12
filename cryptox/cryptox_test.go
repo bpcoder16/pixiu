@@ -21,15 +21,16 @@ func TestHMACSHA256(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 首次签名前修改构造输入，避免池中已初始化的状态掩盖密钥未复制的问题。
+	key[0] ^= 1
 	message := []byte("Test Using Larger Than Block-Size Key - Hash Key First")
 	signature, err := s.Sign(message)
-	// RFC 4231 第 6 个测试向量也验证超过 SHA-256 block 长度的密钥。
+	// RFC 4231 第 6 个测试向量使用修改前的 131 字节密钥。
 	if err != nil || hex.EncodeToString(signature) != "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54" {
-		t.Fatalf("RFC 4231: %x, %v", signature, err)
+		t.Fatalf("修改构造输入后签名与 RFC 4231 不符: %x, %v", signature, err)
 	}
-	key[0] ^= 1
 	if !s.Verify(message, signature) {
-		t.Fatal("修改构造输入影响了实例")
+		t.Fatal("修改构造输入后验签失败")
 	}
 	saved := bytes.Clone(signature)
 	for range 16 {

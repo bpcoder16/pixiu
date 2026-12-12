@@ -39,8 +39,6 @@ func TestSignedRequestBindingAndReplay(t *testing.T) {
 		{"body", "POST", req.URL.String(), []byte(`{"job":"43"}`), timestamp, nonce},
 		{"timestamp", "POST", req.URL.String(), body, "1800000001", nonce},
 		{"nonce", "POST", req.URL.String(), body, timestamp, nonce + "x"},
-		{"duplicate", "POST", "https://internal.example/jobs?a=1&a=2", body, timestamp, nonce},
-		{"bad_query", "POST", "https://internal.example/jobs?a=%XX", body, timestamp, nonce},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			changed, err := http.NewRequest(tc.method, tc.address, nil)
@@ -48,8 +46,29 @@ func TestSignedRequestBindingAndReplay(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, err := requestMessage(changed, tc.body, tc.timestamp, tc.nonce)
-			if err == nil && signer.Verify(got, signature) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if signer.Verify(got, signature) {
 				t.Fatal("请求篡改通过验证")
+			}
+		})
+	}
+	// 非法查询必须在构造签名消息时被拒绝，仅验签失败不能证明解析已拒绝输入。
+	for _, tc := range []struct {
+		name  string
+		query string
+	}{
+		{"duplicate", "a=1&a=2"},
+		{"bad_query", "a=%XX"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changed, err := http.NewRequest(req.Method, "https://internal.example/jobs?"+tc.query, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := requestMessage(changed, body, timestamp, nonce); err == nil {
+				t.Fatalf("未拒绝非法查询参数 %q", tc.query)
 			}
 		})
 	}
