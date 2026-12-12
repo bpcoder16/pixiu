@@ -3,6 +3,8 @@ package moneyx_test
 import (
 	"errors"
 	"math"
+	"math/big"
+	"strings"
 	"testing"
 
 	"github.com/bpcoder16/pixiu/moneyx"
@@ -134,6 +136,55 @@ func TestCentToYuan(t *testing.T) {
 			}
 		})
 	}
+}
+
+func FuzzYuanToCent(f *testing.F) {
+	for _, yuan := range []string{
+		"0", "-0.00", "12", "-00012.3", "00000000000000000000.01",
+		"92233720368547758.07", "92233720368547758.08",
+		"-92233720368547758.08", "-92233720368547758.09",
+		"100000000000000000", "00092233720368547758.08",
+		"", "-", ".5", "1.", "1..", "1.2.3", "+1", "--1", "1e2",
+		"1.é", "1.１", "1.\xff", "1\x00", "922337203685477580x", "92233720368547759.x00",
+	} {
+		f.Add(yuan)
+	}
+	f.Fuzz(func(t *testing.T, yuan string) {
+		want, wantErr := referenceYuanToCent(t, yuan)
+		got, err := moneyx.YuanToCent(yuan)
+		if got != want || !errors.Is(err, wantErr) {
+			t.Fatalf("YuanToCent(%q) = (%d, %v), want (%d, %v)", yuan, got, err, want, wantErr)
+		}
+	})
+}
+
+func referenceYuanToCent(t *testing.T, yuan string) (int64, error) {
+	t.Helper()
+	// 按契约先检查小数部分的字节数，再检查字符，避免非 ASCII 输入被错误分类。
+	whole, fraction, hasDot := strings.Cut(strings.TrimPrefix(yuan, "-"), ".")
+	if whole == "" || (hasDot && (len(fraction) < 1 || len(fraction) > 2)) {
+		return 0, moneyx.ErrInvalidFormat
+	}
+	const digits = "0123456789"
+	if strings.Trim(whole, digits) != "" || strings.Trim(fraction, digits) != "" {
+		return 0, moneyx.ErrInvalidCharacter
+	}
+	// 避免为明显越界的超长输入构造大整数，其余用精确有理数独立计算分金额。
+	if len(strings.TrimLeft(whole, "0")) > len("92233720368547758") {
+		return 0, moneyx.ErrOverflow
+	}
+	amount, ok := new(big.Rat).SetString(yuan)
+	if !ok {
+		t.Fatalf("无法用有理数解析合法金额 %q", yuan)
+	}
+	amount.Mul(amount, big.NewRat(100, 1))
+	if !amount.IsInt() {
+		t.Fatalf("金额 %q 无法精确换算成整数分", yuan)
+	}
+	if !amount.Num().IsInt64() {
+		return 0, moneyx.ErrOverflow
+	}
+	return amount.Num().Int64(), nil
 }
 
 func FuzzCentToYuanRoundTrip(f *testing.F) {
