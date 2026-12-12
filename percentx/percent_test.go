@@ -3,6 +3,9 @@ package percentx_test
 import (
 	"errors"
 	"math"
+	"math/big"
+	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/bpcoder16/pixiu/percentx"
@@ -124,6 +127,53 @@ func TestParseInvalid(t *testing.T) {
 			}
 		})
 	}
+}
+
+func FuzzParse(f *testing.F) {
+	for _, value := range []string{
+		"0%", "-0.00%", "12%", "-00012.3%", "00000000000000000000.01%",
+		"92233720368547758.07%", "92233720368547758.08%",
+		"-92233720368547758.08%", "-92233720368547758.09%",
+		"00092233720368547758.07%", "999999999999999999999999%",
+		"", "%", "1", "1%%", "+1%", ".5%", "1.%", "1.000%", "1e2%", "1%\n",
+		"１０%", "10％", "1.\xff%", "1\x00%", "922337203685477580000x%",
+	} {
+		f.Add(value)
+	}
+	f.Fuzz(func(t *testing.T, value string) {
+		want, wantErr := referenceParse(t, value)
+		got, err := percentx.Parse(value)
+		if got != want || !errors.Is(err, wantErr) {
+			t.Fatalf("Parse(%q) = (%d, %v), want (%d, %v)", value, got, err, want, wantErr)
+		}
+	})
+}
+
+var percentPattern = regexp.MustCompile(`^-?[0-9]+(\.[0-9]{1,2})?%$`)
+
+func referenceParse(t *testing.T, value string) (int64, error) {
+	t.Helper()
+	if !percentPattern.MatchString(value) {
+		return 0, percentx.ErrInvalidPercent
+	}
+	// 先排除去掉符号和前导零后仍超过最长合法文本的输入，避免构造超大有理数。
+	number := strings.TrimSuffix(value, "%")
+	if len(strings.TrimLeft(number, "-0")) > len("92233720368547758.08") {
+		return 0, percentx.ErrPercentOverflow
+	}
+	// 用精确有理数独立换算，避免与 Parse 共用小数补位逻辑。
+	amount, ok := new(big.Rat).SetString(number)
+	if !ok {
+		t.Fatalf("无法用有理数解析合法百分比 %q", value)
+	}
+	amount.Mul(amount, big.NewRat(100, 1))
+	if !amount.IsInt() {
+		t.Fatalf("百分比 %q 无法精确换算成万分之一整数", value)
+	}
+	if !amount.Num().IsInt64() {
+		return 0, percentx.ErrPercentOverflow
+	}
+	return amount.Num().Int64(), nil
 }
 
 func FuzzPercentRoundTrip(f *testing.F) {
