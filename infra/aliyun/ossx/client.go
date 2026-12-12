@@ -52,7 +52,7 @@ type Client struct {
 	endpoint       string
 	bucket         string
 	sdk            *oss.Client
-	transport      *http.Transport
+	httpClient     *http.Client
 	requestTimeout time.Duration
 	slowThreshold  time.Duration
 	logRequests    bool
@@ -97,7 +97,7 @@ func New(cfg Config, opts ...Option) (*Client, error) {
 	if cfg.SlowThreshold == 0 {
 		cfg.SlowThreshold = 500 * time.Millisecond
 	}
-	httpClient, transport, err := sdk.NewHTTPClient()
+	httpClient, _, err := sdk.NewHTTPClient()
 	if err != nil {
 		return nil, fmt.Errorf("ossx: %w", err)
 	}
@@ -106,7 +106,7 @@ func New(cfg Config, opts ...Option) (*Client, error) {
 		region:         cfg.Region,
 		endpoint:       strings.TrimRight(cfg.Endpoint, "/"),
 		bucket:         cfg.Bucket,
-		transport:      transport,
+		httpClient:     httpClient,
 		requestTimeout: cfg.RequestTimeout,
 		slowThreshold:  cfg.SlowThreshold,
 	}
@@ -137,7 +137,7 @@ func (c *Client) check(ctx context.Context) error {
 // 应用须先停止并等待使用方，最后关闭日志。
 func (c *Client) Close() error {
 	if c.closed.CompareAndSwap(false, true) {
-		c.transport.CloseIdleConnections()
+		c.httpClient.CloseIdleConnections()
 	}
 	return nil
 }

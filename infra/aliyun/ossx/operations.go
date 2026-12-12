@@ -70,8 +70,7 @@ func (c *Client) put(ctx context.Context, operation string, req PutObjectRequest
 	start := time.Now()
 	callCtx, cancel := context.WithTimeout(ctx, c.requestTimeout)
 	defer cancel()
-	status := 0
-	requestID := ""
+	upload := &uploadHTTPClient{client: c.httpClient}
 	defer func() {
 		// 先关闭自有文件，再输出最终结果；上传错误与收尾错误都保留。
 		if file != nil {
@@ -79,7 +78,7 @@ func (c *Client) put(ctx context.Context, operation string, req PutObjectRequest
 				err = errors.Join(err, fmt.Errorf("ossx: close file: %w", closeErr))
 			}
 		}
-		c.finish(ctx, operation, req.Key, requestID, status, err, time.Since(start))
+		c.finish(ctx, operation, req.Key, upload.requestID, upload.status, err, time.Since(start))
 	}()
 	sdkReq := &oss.PutObjectRequest{
 		Bucket: new(c.bucket),
@@ -89,10 +88,12 @@ func (c *Client) put(ctx context.Context, operation string, req PutObjectRequest
 	if req.ContentType != "" {
 		sdkReq.ContentType = new(req.ContentType)
 	}
-	response, err := c.sdk.PutObject(callCtx, sdkReq, captureResponse(&status, &requestID))
+	response, err := c.sdk.PutObject(callCtx, sdkReq, func(opts *oss.Options) {
+		opts.HttpClient = upload
+	})
 	if response != nil {
 		result = PutObjectResult{
-			RequestID: requestID,
+			RequestID: upload.requestID,
 			ETag:      oss.ToString(response.ETag),
 			VersionID: oss.ToString(response.VersionId),
 		}
