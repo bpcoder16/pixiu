@@ -304,6 +304,36 @@ func TestCallbackDeadlineClassification(t *testing.T) {
 	}
 }
 
+func TestCancelWinsBeforeCallbackTerminatesSession(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code int
+	}{
+		{"message", websocket.CloseInternalServerErr},
+		{"revalidate", websocket.ClosePolicyViolation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, err := New(Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// 让回调先于读写循环处理取消，避免关闭码取决于协程调度顺序。
+			s := newSession(e, nil, "callback", Identity{})
+			_, err = s.invoke(time.Now().Add(time.Second), tc.code, func(ctx context.Context) error {
+				e.Cancel()
+				return ctx.Err()
+			})
+			await(t, e.Done())
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("回调应保留取消原因: %v", err)
+			}
+			if s.closeCode != websocket.CloseGoingAway || s.closeCause != nil {
+				t.Errorf("主动取消被误报为回调故障: code=%d err=%v", s.closeCode, s.closeCause)
+			}
+		})
+	}
+}
+
 func TestNormalCloseCallbackDrainResult(t *testing.T) {
 	for _, kind := range []EventKind{EventOpened, EventHandled, EventRevalidated} {
 		for _, mode := range []string{"success", "callback-error", "endpoint-cancel", "late-return"} {

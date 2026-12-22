@@ -37,7 +37,20 @@
 // 原始传输默认允许匿名，生产应用可配置 Authenticate 校验凭据并返回不可变 Identity。
 // AllowedOrigins 默认为完整 scheme/host/port 同源匹配；缺失 Origin 的非浏览器客户端默认允许。
 // HTTP 的 80、HTTPS 的 443 默认端口省略与显式填写等价；非默认端口仍须匹配。
-// 代理后的外部 Origin 应显式配置，组件不信任 X-Forwarded-*。
+// 代理后的外部 Origin 应显式配置，Origin 校验不使用转发头。
+// Session.RemoteAddr() 保留直连对端地址和端口，Session.ClientIP() 返回不含端口的 IP。
+// 默认忽略转发头。设置 TrustedProxies 后，只有可信对端的 X-Forwarded-For 才会从右向左解析，
+// 仅在缺少该头时使用单个 X-Real-IP。代理应覆盖 X-Forwarded-For 或在其末尾追加实际对端 IP。
+// 若代理只设置 X-Real-IP，必须清除外部传入的 X-Forwarded-For，避免优先采信客户端伪造的地址。
+// 装配层可在 New 之后、发布 Endpoint 和开始处理请求之前串行调用 SetTrustedProxies。
+// 所有入口共用替换后的代理列表。传入 TrustedProxies{} 关闭代理信任，不支持运行时修改。
+//
+//	proxies, err := websocketx.ParseTrustedProxies([]string{"192.0.2.10"})
+//	if err != nil {
+//		return err
+//	}
+//	endpoint.SetTrustedProxies(proxies)
+//
 // RequireSubprotocol 要求至少一个配置子协议被客户端提供，握手失败不会执行业务消息回调。
 //
 // # 与 ginx、httpserver 共用端口
@@ -142,6 +155,7 @@
 // 单独使用 StopInput 必须受有限的整体关闭期限约束：上层排空后调用 Stop/Wait，超时或失败时 Cancel。
 // 与 apprun 一致，各阶段共用关闭期限；Endpoint 不另设停收定时器，也不保证每个阶段都能在 Cancel 前完成。
 // Wait 只等待真实收尾，超时不取消业务；调用方需要显式 Cancel。
+// Cancel 阻止尚未派发的 OnOpen 和 OnMessage，队列中剩余的消息计入 DrainError.ReceiveDropped。
 // Cancel 不等待网络、业务或观察器；忽略取消的回调继续占用资源，Done 只在其实际返回后关闭。
 // 收尾期间的已知过期、丢弃、写入和回调失败通过 DrainError 汇总；历史失败不污染当前关闭结果。
 //
@@ -154,6 +168,7 @@
 // 组件日志/观察仅含元信息，回调错误和 panic 值不会原样进入组件日志。
 // OnOpen、OnMessage 和 Revalidate 返回的错误在分类时触发 panic，也按回调 panic 处理。
 // 关闭观察区分正常停机、传输断开、读取超时及协议错误；1006 仅作本地异常断开状态，不发送到网络。
+// 强制取消先于会话终止时，EventClosed 使用 1001。已确定的关闭码和原因不受后续 Cancel 影响。
 // 回调自身超时保留 context.DeadlineExceeded，先发生的主动取消保留 context.Canceled。
 // 1000 正常关闭后按时返回 nil 的回调仍算成功；Endpoint.Cancel、关闭故障及实际队列丢弃仍按失败处理。
 //

@@ -20,6 +20,7 @@ import (
 // 实现 http.Handler，使用 New 构造；不监听端口，也不关闭应用借用的资源。
 type Endpoint struct {
 	config         Config                  // 初始化后固定的配置。
+	trustedProxies TrustedProxies          // 初始化阶段设置，握手期间只读。
 	upgrader       websocket.Upgrader      // 将 HTTP 请求升级为 WebSocket 连接。
 	mu             sync.RWMutex            // 保护连接登记、计数和接纳状态。
 	sessions       map[string]*Session     // 可查找和路由的活跃会话，关闭时立即摘除。
@@ -55,10 +56,16 @@ func New(cfg Config) (*Endpoint, error) {
 	if err != nil {
 		return nil, err
 	}
+	proxies, err := ParseTrustedProxies(cfg.TrustedProxies)
+	if err != nil {
+		return nil, err
+	}
+	cfg.TrustedProxies = nil // 只保留解析后的网段，避免持有调用方的切片。
 	inputCtx, stopInput := context.WithCancel(context.Background())
 	sessionCtx, cancelSessions := context.WithCancel(context.Background())
 	e := &Endpoint{
 		config:         cfg,
+		trustedProxies: proxies,
 		sessions:       make(map[string]*Session),
 		all:            make(map[string]*Session),
 		handshakes:     make(map[*handshake]struct{}),
@@ -108,6 +115,12 @@ func (e *Endpoint) checkOrigin(r *http.Request) bool {
 	}
 	requestOrigin, err := originKey(scheme + "://" + r.Host)
 	return err == nil && origin == requestOrigin
+}
+
+// SetTrustedProxies 替换整个 Endpoint 的可信代理列表，零值关闭代理信任。
+// 仅供初始化使用，须在发布 Endpoint 和处理请求前串行调用，不得与 ServeHTTP 并发。
+func (e *Endpoint) SetTrustedProxies(proxies TrustedProxies) {
+	e.trustedProxies = proxies
 }
 
 // ServeHTTP 的握手同步执行，返回后不再保存或使用 HTTP/Gin 请求对象。
@@ -290,6 +303,8 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 当前 Go 版本的 crypto/rand.Read 保证填满缓冲区，正常返回时不会产生错误。
 	_, _ = rand.Read(random[:])
 	id := base64.RawURLEncoding.EncodeToString(random[:])
+	// 信任判断基于实际连接对端，不使用可能已被中间件改写的 r.RemoteAddr。
+	clientIP := e.trustedProxies.clientIP(conn.RemoteAddr().String(), r.Header)
 	if !ready() {
 		eventErr = ErrClosed
 		return
@@ -301,6 +316,7 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	session = newSession(e, conn, id, identity)
+	session.clientIP = clientIP
 	e.sessions[id] = session
 	e.all[id] = session
 	h.conn = nil // 同一锁下交接，握手取消从此不能关闭正式 Session。

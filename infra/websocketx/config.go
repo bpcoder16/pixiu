@@ -113,6 +113,8 @@ type Config struct {
 	RevalidateInterval time.Duration
 	// RevalidateTimeout 是单次资格复核期限，默认 5 秒。
 	RevalidateTimeout time.Duration
+	// TrustedProxies 指定可为 Session.ClientIP 提供转发地址的代理 IP 或 CIDR，默认不信任任何代理。
+	TrustedProxies []string
 	// AllowedOrigins 是允许的完整 Origin 列表，空列表默认按 scheme/host/port 校验同源。
 	// HTTP 的 80、HTTPS 的 443 默认端口可省略，非默认端口须匹配。
 	AllowedOrigins []string

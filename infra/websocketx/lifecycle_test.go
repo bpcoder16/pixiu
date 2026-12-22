@@ -103,6 +103,72 @@ func TestAuthenticationCancellationKeepsRealOwnership(t *testing.T) {
 	}
 }
 
+func TestCancelStopsDispatchBeforeDetach(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		beforeOpen bool
+		wantCalls  int
+	}{
+		{"before-open", true, 0},
+		{"between-messages", false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opened, handled int
+			var e *Endpoint
+			e, err := New(Config{
+				OnOpen: func(context.Context, *Session) error {
+					opened++
+					return nil
+				},
+				OnMessage: func(context.Context, *Session, Message) error {
+					handled++
+					return nil
+				},
+				Observe: func(_ context.Context, event Event) {
+					if event.Kind == EventHandled {
+						e.Cancel()
+					}
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// 单独运行派发循环，固定在 Cancel 已返回、读写循环尚未摘除会话的窗口。
+			s := newSession(e, nil, "dispatch", Identity{})
+			for range 2 {
+				data, err := s.readData(strings.NewReader("x"), make([]byte, 1))
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.receive.push(incoming{
+					message: Message{
+						Type: Text,
+						Data: data,
+					},
+					accepted: time.Now(),
+				}, e.config.ReceiveQueueSize)
+			}
+			e.work.Add(1)
+			if tc.beforeOpen {
+				e.Cancel()
+			}
+			s.dispatchLoop()
+			e.work.Done()
+			await(t, e.Done())
+			if opened != tc.wantCalls || handled != tc.wantCalls {
+				t.Errorf("取消后仍启动回调: opened=%d handled=%d", opened, handled)
+			}
+			var failures *DrainError
+			if err := e.Wait(t.Context()); !errors.As(err, &failures) || failures.ReceiveDropped != uint64(2-tc.wantCalls) || failures.CallbackErrors != 0 {
+				t.Errorf("未派发消息应计为丢弃: %v", err)
+			}
+			if s.Usage() != (Usage{}) || e.Budget().Usage() != (Usage{}) {
+				t.Errorf("取消后预算未释放: session=%+v budget=%+v", s.Usage(), e.Budget().Usage())
+			}
+		})
+	}
+}
+
 func TestHandlerTimeoutKeepsBudgetAndStopsNextMessage(t *testing.T) {
 	entered := make(chan *Session, 1)
 	release := make(chan struct{})

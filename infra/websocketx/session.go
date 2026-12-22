@@ -16,6 +16,7 @@ type Session struct {
 	endpoint       *Endpoint          // 所属的 WebSocket 服务入口。
 	conn           *websocket.Conn    // 底层 WebSocket 网络连接。
 	id             string             // 当前连接的标识，创建后固定。
+	clientIP       string             // 升级时解析的客户端 IP，不保留请求头。
 	identity       Identity           // 握手认证得到的身份快照，创建后不变。
 	ctx            context.Context    // 会话生命周期上下文，发起关闭时取消。
 	cancel         context.CancelFunc // 取消会话上下文及其派生业务上下文。
@@ -80,6 +81,10 @@ func (s *Session) Context() context.Context  { return s.ctx }
 func (s *Session) Detached() <-chan struct{} { return s.detached }
 func (s *Session) Done() <-chan struct{}     { return s.done }
 
+// ClientIP 返回握手时确定的客户端 IP，不含端口。无法识别连接对端 IP 时返回空字符串。
+// 仅当直连对端可信时才解析转发头，RemoteAddr 始终返回原始连接地址。
+func (s *Session) ClientIP() string { return s.clientIP }
+
 func (s *Session) Usage() Usage {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -118,6 +123,12 @@ func (s *Session) terminateWithError(code int, reason string, cause error) bool 
 		s.mu.Unlock()
 		e.mu.Unlock()
 		return false
+	}
+	// Cancel 与首次终止共用 Endpoint 锁。取消先发生时，回调和读写循环都按主动停机归因。
+	if e.canceled.Load() {
+		code = websocket.CloseGoingAway
+		reason = "canceled"
+		cause = nil
 	}
 	s.closed = true
 	s.closeCode = code
@@ -269,7 +280,7 @@ func (s *Session) dispatchLoop() {
 	defer close(s.dispatchDone)
 	defer s.discardReceive()
 	e := s.endpoint
-	if isClosed(s.detached) {
+	if isClosed(s.detached) || e.canceled.Load() {
 		return
 	}
 	if e.config.OnOpen != nil {
@@ -294,7 +305,8 @@ func (s *Session) dispatchLoop() {
 	for {
 		e.mu.RLock()
 		s.mu.Lock()
-		if s.closed {
+		// StopInput 仍排空存量，Cancel 则立即停止取消息，剩余队列由 discardReceive 释放。
+		if s.closed || e.canceled.Load() {
 			s.mu.Unlock()
 			e.mu.RUnlock()
 			return
