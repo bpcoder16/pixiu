@@ -24,7 +24,7 @@ func TestHijackedHandshakeSharesDeadlineAndCancelCloses(t *testing.T) {
 	var opens atomic.Int32
 	e, server := newTestEndpoint(t, Config{
 		HandshakeTimeout: 500 * time.Millisecond,
-		Authenticate: func(ctx context.Context, _ *http.Request) (Identity, error) {
+		Authenticate: func(ctx context.Context, _ *http.Request, _ string) (Identity, error) {
 			until, _ := ctx.Deadline()
 			deadline <- until
 			time.Sleep(30 * time.Millisecond)
@@ -147,7 +147,7 @@ func TestCallbackPanicIsolatedAndLogsRedacted(t *testing.T) {
 	observed := make(chan Event, 16)
 	e, server := newTestEndpoint(t, Config{
 		Logger: logger,
-		Authenticate: func(context.Context, *http.Request) (Identity, error) {
+		Authenticate: func(context.Context, *http.Request, string) (Identity, error) {
 			return Identity{Subject: "PRIVATE_SUBJECT"}, nil
 		},
 		OnMessage: func(context.Context, *Session, Message) error {
@@ -383,7 +383,7 @@ func TestPanicWhileReportingHandshakePanicStillCleansUp(t *testing.T) {
 	var authCtx context.Context
 	observed := make(chan Event, 1)
 	e, _ := newTestEndpoint(t, Config{
-		Authenticate: func(ctx context.Context, _ *http.Request) (Identity, error) {
+		Authenticate: func(ctx context.Context, _ *http.Request, _ string) (Identity, error) {
 			authCtx = ctx
 			panic("authentication panic")
 		},
@@ -505,7 +505,7 @@ func TestOriginAndNegotiatedSubprotocol(t *testing.T) {
 		{"missing", Config{RejectMissingOrigin: true}, func(string) string { return "" }, 403},
 		{"any", Config{AllowAnyOrigin: true}, func(string) string { return "https://other.example" }, 101},
 		{"not-ready", Config{CheckReady: func() bool { return false }}, func(string) string { return "" }, 503},
-		{"auth-panic", Config{Authenticate: func(context.Context, *http.Request) (Identity, error) { panic("private") }}, func(string) string { return "" }, 500},
+		{"auth-panic", Config{Authenticate: func(context.Context, *http.Request, string) (Identity, error) { panic("private") }}, func(string) string { return "" }, 500},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opened := make(chan *Session, 1)
@@ -568,7 +568,7 @@ func TestOriginDefaultPorts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var authenticated bool
 			cfg := Config{
-				Authenticate: func(context.Context, *http.Request) (Identity, error) {
+				Authenticate: func(context.Context, *http.Request, string) (Identity, error) {
 					authenticated = true
 					return Identity{}, errors.New("stop before upgrade")
 				},

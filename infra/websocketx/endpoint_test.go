@@ -173,7 +173,7 @@ func TestConnectionLimitDefaultAndOverride(t *testing.T) {
 func TestRawMessagesAndIndependentSession(t *testing.T) {
 	opened := make(chan *Session, 1)
 	e, server := newTestEndpoint(t, Config{
-		Authenticate: func(ctx context.Context, r *http.Request) (Identity, error) {
+		Authenticate: func(ctx context.Context, r *http.Request, _ string) (Identity, error) {
 			return Identity{Subject: "alice"}, nil
 		},
 		OnOpen: func(ctx context.Context, s *Session) error {

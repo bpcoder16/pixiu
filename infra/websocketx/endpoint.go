@@ -124,6 +124,7 @@ func (e *Endpoint) SetTrustedProxies(proxies TrustedProxies) {
 }
 
 // ServeHTTP 的握手同步执行，返回后不再保存或使用 HTTP/Gin 请求对象。
+// 调用方和前置中间件不得改写 r.RemoteAddr，判断代理是否可信依赖 HTTP Server 填写的直连地址。
 func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(scope(r.Context()), e.config.HandshakeTimeout)
@@ -266,10 +267,12 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// 认证前确定客户端 IP，避免认证回调修改请求后改变会话地址。
+	clientIP := e.trustedProxies.clientIP(r.RemoteAddr, r.Header)
 	var identity Identity
 	if e.config.Authenticate != nil {
 		var err error
-		identity, err = e.config.Authenticate(ctx, r)
+		identity, err = e.config.Authenticate(ctx, r, clientIP)
 		if err != nil {
 			reject(http.StatusUnauthorized, ErrCallback)
 			return
@@ -303,8 +306,6 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 当前 Go 版本的 crypto/rand.Read 保证填满缓冲区，正常返回时不会产生错误。
 	_, _ = rand.Read(random[:])
 	id := base64.RawURLEncoding.EncodeToString(random[:])
-	// 信任判断基于实际连接对端，不使用可能已被中间件改写的 r.RemoteAddr。
-	clientIP := e.trustedProxies.clientIP(conn.RemoteAddr().String(), r.Header)
 	if !ready() {
 		eventErr = ErrClosed
 		return

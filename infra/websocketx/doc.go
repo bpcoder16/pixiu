@@ -8,6 +8,10 @@
 //
 //	endpoint, err := websocketx.New(websocketx.Config{
 //		MaxConnections: 1000,
+//		Authenticate: func(ctx context.Context, r *http.Request, clientIP string) (websocketx.Identity, error) {
+//			// 示例允许匿名连接，业务可根据 clientIP 和凭据决定是否接受握手。
+//			return websocketx.Identity{}, nil
+//		},
 //		OnMessage: func(ctx context.Context, session *websocketx.Session, message websocketx.Message) error {
 //			// Text 和 Binary 均完整回送，不修改空白、换行或二进制字节。
 //			return session.Send(ctx, message)
@@ -35,6 +39,10 @@
 //	return errors.Join(httpErr, wsErr)
 //
 // 原始传输默认允许匿名，生产应用可配置 Authenticate 校验凭据并返回不可变 Identity。
+// Authenticate 新增第三个参数 clientIP，旧回调无需使用时可写为 _ string。
+// 调用方和前置中间件必须保留 HTTP Server 填写的 Request.RemoteAddr（直连 IP 和端口），
+// 不得按转发头改写，否则可能误判代理是否可信。认证和 Session 共用认证前解析的客户端 IP。
+// 无法识别对端时 clientIP 为空，依赖 IP 的认证应拒绝此类请求。
 // AllowedOrigins 默认为完整 scheme/host/port 同源匹配；缺失 Origin 的非浏览器客户端默认允许。
 // HTTP 的 80、HTTPS 的 443 默认端口省略与显式填写等价；非默认端口仍须匹配。
 // 代理后的外部 Origin 应显式配置，Origin 校验不使用转发头。

@@ -21,7 +21,7 @@ func TestHandshakeValidationBeforeAuthentication(t *testing.T) {
 		AllowedOrigins:     origins,
 		Subprotocols:       protocols,
 		RequireSubprotocol: true,
-		Authenticate: func(context.Context, *http.Request) (Identity, error) {
+		Authenticate: func(context.Context, *http.Request, string) (Identity, error) {
 			calls.Add(1)
 			return Identity{}, errors.New("secret token")
 		},
@@ -59,7 +59,7 @@ func TestAuthenticationCancellationKeepsRealOwnership(t *testing.T) {
 	e, server := newTestEndpoint(t, Config{
 		MaxPendingHandshakes: 1,
 		MaxConnections:       1,
-		Authenticate: func(ctx context.Context, _ *http.Request) (Identity, error) {
+		Authenticate: func(ctx context.Context, _ *http.Request, _ string) (Identity, error) {
 			entered <- ctx
 			<-release
 			return Identity{}, nil

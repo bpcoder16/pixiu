@@ -2,6 +2,7 @@ package websocketx
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -80,11 +81,11 @@ func TestSetTrustedProxies(t *testing.T) {
 			opened := make(chan *Session, 1)
 			endpoint, err := New(Config{
 				TrustedProxies: tc.initial,
-				Authenticate: func(_ context.Context, r *http.Request) (Identity, error) {
-					// 认证改写请求上下文和地址后，仍须按初始化配置校验实际连接对端。
-					*r = *r.WithContext(context.Background())
+				Authenticate: func(_ context.Context, r *http.Request, clientIP string) (Identity, error) {
+					// 已解析的地址不能因认证回调修改请求而变化。
 					r.RemoteAddr = "192.0.2.10:8080"
-					return Identity{}, nil
+					r.Header.Set("X-Forwarded-For", "192.0.2.99")
+					return Identity{Value: clientIP}, nil
 				},
 				OnOpen: func(_ context.Context, s *Session) error {
 					opened <- s
@@ -108,7 +109,7 @@ func TestSetTrustedProxies(t *testing.T) {
 			}
 			endpoint.SetTrustedProxies(proxies)
 
-			// 同一 Endpoint 的所有 ServeHTTP 入口都使用初始化时确定的规则。
+			// 同一个 Endpoint 直接挂载到不同入口时，认证和会话应使用相同的代理规则。
 			for range 2 {
 				server := httptest.NewServer(endpoint)
 				defer server.Close()
@@ -122,12 +123,38 @@ func TestSetTrustedProxies(t *testing.T) {
 					t.Error("未在原 Endpoint 中找到会话")
 				}
 				_ = conn.Close()
+				if got := session.Identity().Value; got != tc.want {
+					t.Errorf("Authenticate 收到 %q，期望 %q", got, tc.want)
+				}
 				if got := session.ClientIP(); got != tc.want {
 					t.Errorf("ClientIP() = %q, want %q", got, tc.want)
 				}
 			}
 		})
 	}
+}
+
+func TestAuthenticateRejectsClientIP(t *testing.T) {
+	const blocked = "192.0.2.42"
+	_, server := newTestEndpoint(t, Config{
+		TrustedProxies: []string{"127.0.0.1", "10.0.0.0/8"},
+		Authenticate: func(_ context.Context, _ *http.Request, clientIP string) (Identity, error) {
+			if clientIP == blocked {
+				return Identity{}, errors.New("拒绝此地址")
+			}
+			return Identity{}, nil
+		},
+	})
+	header := http.Header{"X-Forwarded-For": {"198.51.100.1, " + blocked, "10.0.0.1"}}
+	conn, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), header)
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("认证拒绝的 IP 完成了升级")
+	}
+	if resp == nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("期望 HTTP 401，实际响应 %v，错误 %v", resp, err)
+	}
+	_ = resp.Body.Close()
 }
 
 func TestInvalidTrustedProxies(t *testing.T) {

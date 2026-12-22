@@ -72,7 +72,7 @@ func (p TrustedProxies) clientIP(remote string, header http.Header) string {
 				return peer.String()
 			}
 			ip = ip.Unmap()
-			if !p.contains(ip) || (i == 0 && comma < 0) {
+			if (i == 0 && comma < 0) || !p.contains(ip) {
 				return ip.String()
 			}
 			if comma < 0 {

@@ -12,6 +12,8 @@ Pixiu 是一个按包使用的 Go 后端基础库。可以从一条结构化日�
 
 **v1.0.0 是 Pixiu 的首个正式版本。从 v1.0.0 起，后续版本将对所有已发布的公开功能保持向下兼容。** 兼容范围包括公开 API、配置项及其默认行为，以及文档约定的输入、输出和错误语义。已有应用可以继续使用原有的导入路径、调用方式和配置。
 
+**WebSocket 握手认证的兼容性例外**　从 v1.0.8 或更早版本升级时，已配置的 `websocketx.Config.Authenticate` 回调须新增第三个参数 `clientIP string`，不用时可写成 `_ string`。[`Endpoint.ServeHTTP`](infra/websocketx/doc.go) 在认证前直接使用 `Request.RemoteAddr` 判断代理是否可信。调用方和前置中间件必须保留 HTTP Server 填写的原始对端地址，不得改写。
+
 所有公开包共用一个 Go 模块 `github.com/bpcoder16/pixiu`。顶层包彼此独立，生产代码只依赖 Go 标准库。`infra/` 提供可以组合使用的客户端、服务和中间件。应用负责选择组件、传入配置和管理资源生命周期。
 
 ## 快速开始

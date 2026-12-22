@@ -113,7 +113,7 @@ type Config struct {
 	RevalidateInterval time.Duration
 	// RevalidateTimeout 是单次资格复核期限，默认 5 秒。
 	RevalidateTimeout time.Duration
-	// TrustedProxies 指定可为 Session.ClientIP 提供转发地址的代理 IP 或 CIDR，默认不信任任何代理。
+	// TrustedProxies 指定可为认证和会话提供转发地址的代理 IP 或 CIDR，默认不信任任何代理。
 	TrustedProxies []string
 	// AllowedOrigins 是允许的完整 Origin 列表，空列表默认按 scheme/host/port 校验同源。
 	// HTTP 的 80、HTTPS 的 443 默认端口可省略，非默认端口须匹配。
@@ -136,8 +136,9 @@ type Config struct {
 	CompressionLevel int
 	// CheckReady 是可选的快速只读接纳门，在锁外调用；false 返回 HTTP 503。
 	CheckReady func() bool
-	// Authenticate 在握手时认证并生成身份；nil 时允许匿名连接。
-	Authenticate func(context.Context, *http.Request) (Identity, error)
+	// Authenticate 在升级前认证并生成身份，nil 时允许匿名连接。
+	// clientIP 根据原始 Request.RemoteAddr 和可信代理配置解析，无法识别对端时为空。
+	Authenticate func(ctx context.Context, r *http.Request, clientIP string) (Identity, error)
 	// OnOpen 在认证和 WebSocket 升级成功后、该连接的消息派发前执行。
 	// 与 OnMessage 同连接串行；返回错误时关闭连接，不再派发该连接的消息。
 	// 单连接回调时序（省略未配置的回调）：
@@ -167,6 +168,7 @@ type Config struct {
 	// 超时或取消不能强制终止回调，实际返回前 Session.Done 不关闭。
 	OnClose func(context.Context, *Session)
 	// Revalidate 可与消息处理并发，返回错误时关闭连接；nil 时不启用复核。
+	// 通过 Session.ClientIP 获取握手时确定的客户端 IP。
 	Revalidate func(context.Context, *Session) error
 	// Observe 同步、并发安全且应快速返回；事件不携带正文或凭据。
 	Observe func(context.Context, Event)
