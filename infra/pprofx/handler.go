@@ -180,13 +180,15 @@ func parameter(name, raw string) (int, bool) {
 }
 
 // setCaptureWriteDeadline 限制采集和写入的总时长，避免慢客户端长期占用唯一的采集名额。
+// ResponseController 无法读取连接上已有的写入期限。宿主若要求更早截止，
+// 应通过请求 Context 的 Deadline 传入，否则中间件单独设置的写入期限可能被覆盖。
 func setCaptureWriteDeadline(w http.ResponseWriter, r *http.Request, timeout time.Duration) error {
 	now := time.Now()
 	deadline := now.Add(timeout)
 	if d, ok := r.Context().Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
-	// 标准 HTTP 服务已设置更短的写入超时时，保留原期限。
+	// WriteTimeout 是配置时长，无法反映已用时间。配置时长不超过剩余时间时保留原期限。
 	srv, _ := r.Context().Value(http.ServerContextKey).(*http.Server)
 	if srv != nil && srv.WriteTimeout > 0 && srv.WriteTimeout <= deadline.Sub(now) {
 		return nil

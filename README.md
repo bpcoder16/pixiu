@@ -226,7 +226,17 @@ go tool trace trace.out
 | `profile` | 1～30 秒，默认 30 秒 | 请求时长加 3 秒，供生成、压缩和写出样本 | `profile?seconds=10` 采样 10 秒，写入期限为 13 秒 |
 | `trace` | 1～5 秒，默认 1 秒 | 请求时长加 1 秒，供写完剩余数据 | `trace?seconds=3` 跟踪 3 秒，写入期限为 4 秒 |
 
-宿主写入超时或请求截止时间更早时，沿用较早期限。超时可能导致文件不完整，请丢弃后重新采集。包装 `http.ResponseWriter` 时应提供 `Unwrap` 或 `SetWriteDeadline`，否则只能依赖宿主设置的写入超时。
+宿主若有更严格的写入超时要求，应通过请求 Context 的 Deadline 传递绝对截止时间。`profile` 和 `trace` 会采用更早的请求截止时间。`http.Server.WriteTimeout` 只表示配置时长，`pprofx` 无法读取连接的实际剩余时间，可能覆盖中间件单独调用 `SetWriteDeadline` 设置的期限。
+
+在中间件中沿用宿主已确定的 `deadline`，把前置处理耗时也计入超时。下面的 `h` 是 `pprofx.New()` 返回的诊断 Handler。
+
+```go
+ctx, cancel := context.WithDeadline(r.Context(), deadline)
+defer cancel()
+h.ServeHTTP(w, r.WithContext(ctx))
+```
+
+包装 `http.ResponseWriter` 时应提供 `Unwrap` 或 `SetWriteDeadline`，否则只能依赖宿主设置的写入超时。超时可能导致文件不完整，请丢弃后重新采集。
 
 排查协程堆积时优先使用 `go tool pprof` 读取默认二进制快照。需要逐个查看堆栈时再使用 `goroutine?debug=2`。该模式会暂停业务协程，缓冲区扩容时可能多次暂停并增加临时内存开销。Go 1.27 会截断超过 64 MiB 的输出。
 
