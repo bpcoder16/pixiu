@@ -106,6 +106,7 @@ func testRegisterOpenAPI(t *testing.T) {
 			if tc.path == "/docs" {
 				body := r.Body.String()
 				for _, want := range []string{
+					`<link rel="icon" href="data:,"`,
 					`data-document-url="` + prefix + `/openapi/doc.json"`,
 					`src="` + prefix + `/docs/assets/web-components.min.js"`,
 					`src="` + prefix + `/docs/assets/openapi.js"`,

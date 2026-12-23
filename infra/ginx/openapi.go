@@ -130,6 +130,7 @@ const elementsHTML = `<!doctype html>
     <title>%s</title>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:," />
     <link rel="stylesheet" href="%s" />
     <script src="%s" defer></script>
     <script src="%s" defer></script>

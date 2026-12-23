@@ -67,6 +67,11 @@ func TestRegisterOpenAPIModules(t *testing.T) {
 				if output.Len() != 0 || observations != 0 {
 					t.Fatalf("模块文档路由未自动忽略: path=%s%s, Observe=%d", prefix, tc.path, observations)
 				}
+				if tc.path == "/docs" || tc.path == "/docs/app" || tc.path == "/docs/admin" {
+					if !strings.Contains(response.Body.String(), `<link rel="icon" href="data:,"`) {
+						t.Fatalf("文档页面 %s%s 缺少内联图标", prefix, tc.path)
+					}
+				}
 				if tc.path == "/docs/admin" {
 					for _, want := range []string{
 						`href="` + prefix + `/docs/app"`,
@@ -81,6 +86,7 @@ func TestRegisterOpenAPIModules(t *testing.T) {
 				}
 			}
 			for _, path := range []string{
+				"/favicon.ico",
 				"/docs/missing", "/openapi/missing.json", "/openapi/doc.json",
 				"/elements", "/elements/app", "/elements/admin",
 				"/elements/assets/web-components.min.js", "/elements/assets/styles.min.css", "/elements/assets/openapi.js",
@@ -100,6 +106,7 @@ func TestRegisterOpenAPIModules(t *testing.T) {
 			}
 		}
 		for _, tc := range []struct{ method, path string }{
+			{http.MethodGet, "/favicon.ico"},
 			{http.MethodPost, "/docs"},
 			{http.MethodGet, "/docs/probe"},
 			{http.MethodGet, "/openapi/missing.json"},

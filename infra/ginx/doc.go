@@ -47,6 +47,8 @@
 // 正式请求、普通 OPTIONS 和超出规则路径的预检仍执行校验。RegisterOpenAPI 注册的文档请求可省略日志 ID。
 // 每个请求从进入 ginx 开始独立计时，父 context 和其他请求的下游耗时分别汇总。
 // 访问日志统一使用 logit.InfoDuration,不随状态码改变 Info 级别。
+// route 为路由模板，未匹配时为 unmatched。path 记录进入观察中间件时的 URL.EscapedPath()，
+// 不含查询串，关闭详情时仍记录。路径参数不自动脱敏，请避免通过路径传递凭证。
 // LogRequestInfo、LogResponseInfo 默认关闭,分别追加 request_info、response_info 详情;
 // DisableAccessLog 为 true 时两者均不生效,Observe 回调和独立 panic 错误日志不受影响。
 // 进入观察中间件时请求 Logger 未启用 Info,本次访问日志及详情采集均关闭,中途开启不补记。
@@ -91,6 +93,7 @@
 // 模块名非空且只允许 ASCII 字母、数字、下划线和连字符，名称重复时返回错误。
 // Title 为空时使用 Name；页面文字和链接均按 HTML 转义。
 // Elements 资源及加载脚本位于 /docs/assets/ 下的 web-components.min.js、styles.min.css 和 openapi.js。
+// 文档页面使用内联图标，不占用宿主的 /favicon.ico 路由。
 // 不注册旧 /elements 路径，也不提供重定向。
 // Elements 使用 hash 导航，刷新详情页不需要服务端路径回退。
 // 也可传 router.Group("/internal")，文档与资源 URL 随组前缀调整；组中间件负责访问控制。

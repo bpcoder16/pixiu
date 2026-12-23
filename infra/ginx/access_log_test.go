@@ -109,6 +109,7 @@ func TestAccessLogDetailSwitches(t *testing.T) {
 								t.Errorf("业务读取正文变化: %q %v", got, err)
 							}
 						}
+						c.Request.URL.Path = "/rewritten"
 						c.Request.Header.Set("Authorization", "业务修改")
 						c.Header("X-Reply", "secret-response")
 						c.Status(http.StatusCreated)
@@ -139,6 +140,9 @@ func TestAccessLogDetailSwitches(t *testing.T) {
 						t.Fatalf("日志条数: %d", len(records))
 					}
 					record := records[0]
+					if record["route"] != "/items/:id" || record["path"] != "/items/42" {
+						t.Fatalf("访问日志应保留路由模板和入口路径，排除查询串: %v", record)
+					}
 					request, hasRequest := record["request_info"].(map[string]any)
 					response, hasResponse := record["response_info"].(map[string]any)
 					if hasRequest != requestInfo || hasResponse != responseInfo {
@@ -171,6 +175,38 @@ func TestAccessLogDetailSwitches(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+func TestAccessLogUnmatchedPath(t *testing.T) {
+	output := captureAccessLogs(t)
+	router, err := New(Config{RequireLogID: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path   string
+		logID  string
+		status int
+	}{
+		{"/favicon.ico", "", http.StatusBadRequest},
+		{"/missing/a%2Fb", "request-id", http.StatusNotFound},
+	} {
+		output.Reset()
+		req := httptest.NewRequest(http.MethodGet, tc.path+"?token=secret", nil)
+		if tc.logID != "" {
+			req.Header.Set(TraceHeader, tc.logID)
+		}
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+		records := accessLogRecords(t, output)
+		if response.Code != tc.status || len(records) != 1 {
+			t.Fatalf("GET %s 响应或日志条数错误: status=%d logs=%v", tc.path, response.Code, records)
+		}
+		record := records[0]
+		if record["route"] != "unmatched" || record["path"] != tc.path || record["status"] != float64(tc.status) {
+			t.Errorf("GET %s 未保留转义后的请求路径或状态码: %v", tc.path, record)
 		}
 	}
 }

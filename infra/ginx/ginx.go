@@ -186,10 +186,13 @@ func observe(cfg Config) gin.HandlerFunc {
 		started := time.Now()
 		initialStatus := c.Writer.Status()
 		writer := &responseWriter{ResponseWriter: c.Writer}
+		var requestPath string
 		var request *requestInfo
 		// 按入口状态控制本次访问日志,中途启用 Info 不补记。
 		accessLogEnabled := !cfg.DisableAccessLog && logit.InfoEnabled(c.Request.Context())
 		if accessLogEnabled {
+			// 在业务中间件可能改写 URL 前保留转义路径，不记录查询串。
+			requestPath = c.Request.URL.EscapedPath()
 			if cfg.LogRequestInfo {
 				request = captureRequestInfo(c.Request)
 			}
@@ -223,7 +226,7 @@ func observe(cfg Config) gin.HandlerFunc {
 			}
 			ctx := c.Request.Context()
 			if accessLogEnabled {
-				logResult(ctx, result, request, writer)
+				logResult(ctx, result, requestPath, request, writer)
 			}
 			if cfg.Observe != nil {
 				callObserver(ctx, cfg.Observe, result)
@@ -248,11 +251,12 @@ func observe(cfg Config) gin.HandlerFunc {
 	}
 }
 
-func logResult(ctx context.Context, result RequestResult, request *requestInfo, writer *responseWriter) {
+func logResult(ctx context.Context, result RequestResult, requestPath string, request *requestInfo, writer *responseWriter) {
 	fields := make([]logit.Field, 0, 10)
 	fields = append(fields,
 		logit.Str("method", result.Method),
 		logit.Str("route", result.Route),
+		logit.Str("path", requestPath),
 		logit.Int("status", result.Status),
 		logit.Int("bytes", result.Bytes),
 		logit.Str("client_ip", result.ClientIP),
