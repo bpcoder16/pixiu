@@ -92,6 +92,7 @@ func main() {
 | 包 | 用途 |
 | --- | --- |
 | [`infra/httpserver`](infra/httpserver/doc.go) | 为标准 `http.Handler` 配置监听地址、超时和优雅关闭 |
+| [`infra/pprofx`](infra/pprofx/doc.go) | 按需采集 CPU、堆、内存分配、协程样本和执行跟踪，可选锁竞争和阻塞分析 |
 | [`infra/ginx`](infra/ginx/doc.go) | 创建 Gin 引擎，记录访问日志、恢复 panic，按需启用 CORS 和 OpenAPI 文档页 |
 | [`infra/httpcall`](infra/httpcall/doc.go) | 复用 HTTP 连接池，记录调用结果和耗时，按需启用多节点轮询及故障切换 |
 | [`infra/websocketx`](infra/websocketx/doc.go) | 管理 WebSocket 握手、认证回调、心跳和有界收发队列 |
@@ -201,6 +202,35 @@ func checkHealth() error {
 - 普通 HTTP 客户端默认只尝试一次。集群模式下，各 HTTP 方法都可能换节点重试一次。非幂等写入请使用配置了 `DisableRetry: true` 的独立客户端。不要额外配置 Resty 重试策略。
 - 先检查 Go 错误，再按最终 HTTP 状态码判断结果。Resty v2.17.2 在重试时可能复用 `SetError` 目标，导致 `resp.Error()` 保留前一次响应的字段。需要准确的错误内容时，请将最终的 JSON 错误正文 `resp.Body()` 解码到新对象，并检查解码错误。[重试与响应处理](infra/httpcall/doc.go)
 - HTTP 详情日志可能包含原始请求头和正文。Redis 慢调用和错误日志默认包含命令参数，可用 `OmitLogArgs: true` 省略。文件日志使用绝对路径，可将 `rotatefile.New` 创建的文件交给 `logit.NewWriter`。
+
+### 运行时诊断
+
+在独立的回环端口上使用 `pprofx.New()`，例如将它作为 `httpserver.New` 的 Handler，监听 `127.0.0.1:6060`，将 `WriteTimeout` 设为 `45 * time.Second`。诊断结果可能包含业务堆栈，避免将端口暴露到公网或通过业务网关转发。
+
+```sh
+curl -fsS http://127.0.0.1:6060/debug/pprof/
+go tool pprof 'http://127.0.0.1:6060/debug/pprof/profile?seconds=10'
+go tool pprof http://127.0.0.1:6060/debug/pprof/heap
+go tool pprof http://127.0.0.1:6060/debug/pprof/goroutine
+curl -fsS 'http://127.0.0.1:6060/debug/pprof/goroutine?debug=2'
+curl -fsS -o trace.out 'http://127.0.0.1:6060/debug/pprof/trace?seconds=3'
+go tool trace trace.out
+```
+
+默认开放 `profile`、`heap`、`allocs`、`goroutine` 和 `trace`。采集前跳过已取消的请求。CPU 采样和执行跟踪按请求启动，取消请求会提前结束计时。需要关闭跟踪端点时使用 `pprofx.NewWithConfig(pprofx.Config{DisableTrace: true})`。链接堆分析能力可能让 Go 保留内存分配采样，关闭端点不会改变 `runtime.MemProfileRate`。
+
+为避免慢客户端长时间占用采集名额，`profile` 和 `trace` 在采集前统一设置响应写入期限。额外预留的时间只用于收尾，不延长采集计时。
+
+| 端点 | 请求时长 | 写入期限 | 示例 |
+|---|---|---|---|
+| `profile` | 1～30 秒，默认 30 秒 | 请求时长加 3 秒，供生成、压缩和写出样本 | `profile?seconds=10` 采样 10 秒，写入期限为 13 秒 |
+| `trace` | 1～5 秒，默认 1 秒 | 请求时长加 1 秒，供写完剩余数据 | `trace?seconds=3` 跟踪 3 秒，写入期限为 4 秒 |
+
+宿主写入超时或请求截止时间更早时，沿用较早期限。超时可能导致文件不完整，请丢弃后重新采集。包装 `http.ResponseWriter` 时应提供 `Unwrap` 或 `SetWriteDeadline`，否则只能依赖宿主设置的写入超时。
+
+排查协程堆积时优先使用 `go tool pprof` 读取默认二进制快照。需要逐个查看堆栈时再使用 `goroutine?debug=2`。该模式会暂停业务协程，缓冲区扩容时可能多次暂停并增加临时内存开销。Go 1.27 会截断超过 64 MiB 的输出。
+
+仅锁竞争和阻塞分析默认关闭。排查时按[采样开关和退出清理示例](infra/pprofx/doc.go)启用对应项，完成后恢复配置并重启。
 
 ### OpenAPI 文档页
 
