@@ -11,6 +11,7 @@ import (
 )
 
 func TestShutdownDeadlineWithSlowErrorFormatting(t *testing.T) {
+	useShutdownLogger(t)
 	for _, tc := range []struct {
 		name        string
 		operation   string
@@ -188,6 +189,43 @@ func TestSharedDeadlineCancelsUnfinishedServices(t *testing.T) {
 			for range 2 {
 				await(t, canceled)
 			}
+		})
+	}
+}
+
+func TestStopAfterShutdownTimeoutSkipsWait(t *testing.T) {
+	for _, outcome := range []string{"return", "panic"} {
+		t.Run(outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var m Manager
+				release := make(chan struct{})
+				canceled := 0
+				register(t, &m, Service{
+					Name: "worker",
+					Run:  func() error { return nil },
+					Stop: func() error {
+						<-release
+						if outcome == "panic" {
+							panic("停收异常")
+						}
+						return nil
+					},
+					Wait: func(context.Context) error {
+						t.Error("停机超时返回后仍调用 Wait")
+						return nil
+					},
+					Cancel: func() { canceled++ },
+				})
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				err := m.Run(ctx)
+				// 宿主此时可能已回收资源，迟到的 Stop 不应启动新的等待回调。
+				close(release)
+				synctest.Wait()
+				if !errors.Is(err, ErrShutdownTimeout) || canceled != 1 {
+					t.Fatalf("停机结果异常: err=%v, Cancel 调用 %d 次", err, canceled)
+				}
+			})
 		})
 	}
 }

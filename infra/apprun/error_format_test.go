@@ -1,7 +1,6 @@
 package apprun
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,8 +8,6 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
-
-	"github.com/bpcoder16/pixiu/logit"
 )
 
 type panickingCallbackError struct{ message string }
@@ -18,15 +15,7 @@ type panickingCallbackError struct{ message string }
 func (e *panickingCallbackError) Error() string { panic(e.message) }
 
 func TestShutdownLogHandlesPanickingError(t *testing.T) {
-	var output bytes.Buffer
-	logger, err := logit.New(logit.OptWriter(logit.NewWriter(&output)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	previous := logit.Default()
-	logit.SetDefault(logger)
-	t.Cleanup(func() { logit.SetDefault(previous) })
-
+	output := useShutdownLogger(t)
 	var manager Manager
 	waitErr := &panickingCallbackError{message: "等待错误无法格式化"}
 	stopErr := errors.New("停收失败")
@@ -40,7 +29,7 @@ func TestShutdownLogHandlesPanickingError(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err = manager.Run(ctx)
+	err := manager.Run(ctx)
 	var original *panickingCallbackError
 	if !errors.As(err, &original) || original != waitErr || !errors.Is(err, stopErr) {
 		t.Fatal("停机结果未保留原始等待和停收错误")
@@ -50,12 +39,13 @@ func TestShutdownLogHandlesPanickingError(t *testing.T) {
 	}
 	for _, want := range []string{"AppServiceStopped", stopErr.Error(), "panic in Error()"} {
 		if !strings.Contains(output.String(), want) {
-			t.Errorf("停机日志缺少 %q: %s", want, &output)
+			t.Errorf("停机日志缺少 %q: %s", want, output)
 		}
 	}
 }
 
 func TestErrorFormattingDoesNotBlockShutdown(t *testing.T) {
+	useShutdownLogger(t)
 	for _, operation := range []string{"stop", "wait", "run"} {
 		for _, method := range []string{"Error", "Format"} {
 			t.Run(operation+"/"+method, func(t *testing.T) {
@@ -159,6 +149,59 @@ func TestErrorFormattingDoesNotBlockShutdown(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+// 日志调用 Error 时阻塞，宿主打印返回错误时可独立调用 Format。
+type sharedShutdownError struct {
+	entered context.CancelFunc
+	release <-chan struct{}
+}
+
+func (e *sharedShutdownError) Error() string {
+	e.entered()
+	<-e.release
+	return "停收失败"
+}
+
+func (*sharedShutdownError) Format(s fmt.State, _ rune) {
+	_, _ = fmt.Fprint(s, "原始停收错误")
+}
+
+func TestShutdownTimeoutAllowsConcurrentErrorFormatting(t *testing.T) {
+	useShutdownLogger(t)
+	m, err := New(100 * time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered, signal := context.WithCancel(t.Context())
+	defer signal()
+	release := make(chan struct{})
+	defer close(release)
+	failure := &sharedShutdownError{
+		entered: signal,
+		release: release,
+	}
+	register(t, m, Service{
+		Name:   "worker",
+		Run:    func() error { return nil },
+		Stop:   func() error { return failure },
+		Wait:   func(context.Context) error { return nil },
+		Cancel: func() {},
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	done := run(m, ctx)
+	await(t, entered.Done())
+	err = await(t, done)
+	if !errors.Is(err, ErrShutdownTimeout) || !errors.Is(err, failure) {
+		t.Fatal("日志阻塞期间应按期返回超时和原始停收错误")
+	}
+
+	printed := make(chan string, 1)
+	go func() { printed <- err.Error() }()
+	if text := await(t, printed); !strings.Contains(text, `apprun: service "worker" stop: 原始停收错误`) {
+		t.Fatalf("返回错误未保留原有格式: %s", text)
 	}
 }
 

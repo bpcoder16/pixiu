@@ -27,9 +27,13 @@ var (
 const defaultShutdownTimeout = 30 * time.Second
 
 // Service 描述常驻服务，全部回调必填。Stop 只封闭入口并启动排空，Wait 等待实际工作结束。
-// Wait 返回 nil 才确认排空；错误或 panic 保留，管理器返回前仍会调用 Cancel 兜底。
+// Stop 结束时若已超时则跳过 Wait。Wait 返回 nil 才确认排空，错误或 panic 会立即触发该服务的 Cancel。
 // Cancel 只发出协作取消通知，必须立即返回；超时不保证任意 Go 任务已经终止。
+// 关闭期限到达时，Cancel 可能先于 Stop 调用或与其并发执行。
+// Cancel 不得等待 Stop 完成，也不得依赖 Stop 初始化取消所需的状态。
+// 若 Cancel 也调用 Stop，须保证重复或并发调用 Stop 时只启动一次排空。
 // Stop/Cancel 可先于或并发于 Run，停收后 Run 不得重新启动。Run 不得只启动后台任务就返回。
+// 回调返回的错误（含包装链）和 panic 值须支持并发格式化，超时后停机日志和宿主可能同时读取它们。
 type Service struct {
 	Name   string
 	Run    func() error
@@ -61,7 +65,7 @@ func New(shutdownTimeout time.Duration) (*Manager, error) {
 	return &Manager{shutdownTimeout: shutdownTimeout}, nil
 }
 
-// PanicError 保存运行或关闭回调的 panic；保留堆栈并通过返回错误交给调用方。
+// PanicError 保存运行或关闭回调以及停机日志（Operation 为 "log"）的 panic 和堆栈。
 type PanicError struct {
 	Service   string
 	Operation string
@@ -114,15 +118,28 @@ type serviceRun struct {
 	service  Service
 	stopping atomic.Bool
 	done     chan struct{}
-	drained  chan struct{}
 	err      error // 仅在 done 关闭后读取。
+	// 只有管理器收集结果时更新关闭阶段和取消状态。pending 为空表示关闭流程已结束。
+	pending    string
+	cancelSent bool
+}
+
+func (s *serviceRun) wrapError(operation string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &serviceError{
+		name:      s.service.Name,
+		operation: operation,
+		err:       err,
+	}
 }
 
 type shutdownResult struct {
-	name      string
+	state     *serviceRun
 	operation string
 	err       error
-	finished  bool
+	late      bool
 }
 
 func (m *Manager) run(ctx context.Context, onStop func()) error {
@@ -153,7 +170,6 @@ func (m *Manager) run(ctx context.Context, onStop func()) error {
 		state := &serviceRun{
 			service: service,
 			done:    make(chan struct{}),
-			drained: make(chan struct{}),
 		}
 		runs[i] = state
 		if ctx.Err() != nil {
@@ -183,24 +199,30 @@ func (m *Manager) run(ctx context.Context, onStop func()) error {
 	// 先标记全部服务，再发停收，避免先停服务引起其他 Run 返回被误判为意外退出。
 	for _, state := range runs {
 		state.stopping.Store(true)
+		state.pending = "stop"
 	}
 	results := make(chan shutdownResult, 3*len(runs))
-	pending := make(map[string]string, len(runs))
 	for _, state := range runs {
-		pending[state.service.Name] = "stop"
 		go func() {
+			// 迟到错误仍可被收集，但不能推进阶段。超时后宿主可能已开始回收资源。
+			report := func(operation string, err error) bool {
+				result := shutdownResult{
+					state:     state,
+					operation: operation,
+					err:       state.wrapError(operation, err),
+					late:      !time.Now().Before(deadline),
+				}
+				results <- result
+				return !result.late
+			}
 			started := time.Now()
 			stopErr := call(state.service.Name, "stop", state.service.Stop)
-			results <- shutdownResult{
-				name:      state.service.Name,
-				operation: "stop",
-				err:       stopErr,
+			if !report("stop", stopErr) {
+				return
 			}
 			waitErr := call(state.service.Name, "wait", func() error { return state.service.Wait(drainCtx) })
-			results <- shutdownResult{
-				name:      state.service.Name,
-				operation: "wait",
-				err:       waitErr,
+			if !report("wait", waitErr) {
+				return
 			}
 			// Run 的返回和实际业务排空分别确认，不能用监听器退出代替 Handler 完成。
 			select {
@@ -211,44 +233,52 @@ func (m *Manager) run(ctx context.Context, onStop func()) error {
 			if drainCtx.Err() != nil {
 				return
 			}
-			logit.Info(ctx, "AppServiceStopped",
-				logit.Str("service", state.service.Name),
-				logit.Dur("duration", time.Since(started)),
-				shutdownErrorField(stopErr, waitErr, state.err),
-			)
+			logErr := state.logStopped(ctx, started, stopErr, waitErr)
 			// 只发布期限内完成的结果，避免日志超时后的迟到结果掩盖真正的超时。
 			if !time.Now().Before(deadline) {
 				return
 			}
-			// Wait 失败不能证明业务已结束，返回前仍需发出取消通知。
-			if waitErr == nil {
-				close(state.drained)
-			}
 			results <- shutdownResult{
-				name:     state.service.Name,
-				finished: true,
+				state:     state,
+				operation: "log",
+				err:       logErr,
 			}
 		}()
 	}
 	var errs []error
+	cancelService := func(state *serviceRun) {
+		if state.cancelSent {
+			return
+		}
+		// Wait 失败后 Run 仍可能超时。即使 Cancel panic，也不重复调用。
+		state.cancelSent = true
+		if err := call(state.service.Name, "cancel", func() error {
+			state.service.Cancel()
+			return nil
+		}); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	remaining := len(runs)
 	collect := func(result shutdownResult) {
 		if result.err != nil {
-			errs = append(errs, &serviceError{
-				name:      result.name,
-				operation: result.operation,
-				err:       result.err,
-			})
+			errs = append(errs, result.err)
 		}
-		// 只由收集协程根据已发布的结果更新进度，避免读取回调中的未同步状态。
+		if result.late {
+			return
+		}
+		state := result.state
 		switch result.operation {
 		case "stop":
-			pending[result.name] = "wait"
+			state.pending = "wait"
 		case "wait":
-			pending[result.name] = "run"
-		}
-		if result.finished {
-			delete(pending, result.name)
+			state.pending = "run"
+			// Run 可能依赖取消通知才能退出，不能等到共享期限耗尽再取消。
+			if result.err != nil {
+				cancelService(state)
+			}
+		case "log":
+			state.pending = ""
 			remaining--
 		}
 	}
@@ -267,34 +297,17 @@ func (m *Manager) run(ctx context.Context, onStop func()) error {
 	if remaining > 0 && drainCtx.Err() != nil {
 		errs = append(errs, ErrShutdownTimeout, drainCtx.Err())
 		for _, state := range runs {
-			if operation, ok := pending[state.service.Name]; ok {
-				errs = append(errs, fmt.Errorf("apprun: service %q %s: %w", state.service.Name, operation, drainCtx.Err()))
+			if state.pending != "" {
+				errs = append(errs, fmt.Errorf("apprun: service %q %s: %w", state.service.Name, state.pending, drainCtx.Err()))
+				cancelService(state)
 			}
-		}
-	}
-	for _, state := range runs {
-		select {
-		case <-state.drained:
-			continue
-		default:
-		}
-		// 超时或 Wait 失败均需取消兜底；panic 转为错误，继续取消其余组件。
-		if err := call(state.service.Name, "cancel", func() error {
-			state.service.Cancel()
-			return nil
-		}); err != nil {
-			errs = append(errs, err)
 		}
 	}
 	for _, state := range runs {
 		select {
 		case <-state.done:
 			if state.err != nil {
-				errs = append(errs, &serviceError{
-					name:      state.service.Name,
-					operation: "run",
-					err:       state.err,
-				})
+				errs = append(errs, state.wrapError("run", state.err))
 			}
 		default:
 		}
@@ -302,8 +315,21 @@ func (m *Manager) run(ctx context.Context, onStop func()) error {
 	return errors.Join(errs...)
 }
 
+// 日志异常随完成结果上报，排空状态仍由 Wait 决定。
+func (s *serviceRun) logStopped(ctx context.Context, started time.Time, stopErr, waitErr error) error {
+	return call(s.service.Name, "log", func() error {
+		logit.Info(ctx, "AppServiceStopped",
+			logit.Str("service", s.service.Name),
+			logit.Dur("duration", time.Since(started)),
+			logit.Defer("err", func() logit.Field {
+				return shutdownErrorField(stopErr, waitErr, s.err)
+			}),
+		)
+		return nil
+	})
+}
+
 // 逐项生成日志文本，一个错误的 Error 方法 panic 时仍能记录其余错误。
-// 返回给调用方的错误链由 run 单独汇总，保留各阶段的原始错误。
 func shutdownErrorField(errs ...error) logit.Field {
 	var messages []string
 	for _, err := range errs {

@@ -3,9 +3,11 @@ package apprun
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -199,23 +201,24 @@ func TestUnexpectedRunExit(t *testing.T) {
 func TestWaitFailureCancelsBeforeReturn(t *testing.T) {
 	for _, phase := range []string{"error", "panic"} {
 		t.Run(phase, func(t *testing.T) {
-			var m Manager
+			m, err := New(time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
 			failure := errors.New("未确认排空")
-			started, stopped := make(chan struct{}), make(chan struct{})
+			started := make(chan struct{})
 			workCtx, cancelWork := context.WithCancel(context.Background())
 			defer cancelWork()
 			var canceled atomic.Int32
-			register(t, &m, Service{
+			register(t, m, Service{
 				Name: "broken",
 				Run: func() error {
 					close(started)
-					<-stopped
+					// Stop 仅停收，Wait 失败后必须先通知 Cancel，Run 才能退出。
+					<-workCtx.Done()
 					return nil
 				},
-				Stop: func() error {
-					close(stopped)
-					return nil
-				},
+				Stop: func() error { return nil },
 				Wait: func(context.Context) error {
 					if phase == "panic" {
 						panic("未确认排空")
@@ -229,10 +232,10 @@ func TestWaitFailureCancelsBeforeReturn(t *testing.T) {
 			})
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			done := run(&m, ctx)
+			done := run(m, ctx)
 			await(t, started)
 			cancel()
-			err := await(t, done)
+			err = await(t, done)
 			if phase == "panic" {
 				var p *PanicError
 				if !errors.As(err, &p) || p.Operation != "wait" || len(p.Stack) == 0 {
@@ -249,6 +252,68 @@ func TestWaitFailureCancelsBeforeReturn(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWaitFailureCancelsOnceDespiteTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var m Manager
+		started, release := make(chan struct{}), make(chan struct{})
+		defer close(release)
+		waitErr := errors.New("排空失败")
+		start := time.Now()
+		cancels := 0
+		register(t, &m, Service{
+			Name: "worker",
+			Run: func() error {
+				close(started)
+				<-release
+				return nil
+			},
+			Stop: func() error { return nil },
+			Wait: func(context.Context) error { return waitErr },
+			Cancel: func() {
+				cancels++
+				if time.Since(start) != 0 {
+					t.Error("Wait 失败后未立即取消当前服务")
+				}
+				panic("取消异常")
+			},
+		})
+		// 另一服务仍在正常排空，只有共享期限耗尽后才需要取消。
+		otherCancels := 0
+		register(t, &m, Service{
+			Name: "other",
+			Run: func() error {
+				<-release
+				return nil
+			},
+			Stop: func() error { return nil },
+			Wait: func(ctx context.Context) error {
+				<-ctx.Done()
+				return nil
+			},
+			Cancel: func() {
+				otherCancels++
+				if time.Since(start) != defaultShutdownTimeout {
+					t.Error("其他服务未按共享期限取消")
+				}
+			},
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		done := run(&m, ctx)
+		<-started
+		cancel()
+		// Cancel 异常后 Run 仍未退出，超时兜底不能再次调用 Cancel。
+		err := <-done
+		var p *PanicError
+		if cancels != 1 || !errors.Is(err, waitErr) || !errors.Is(err, ErrShutdownTimeout) ||
+			!errors.As(err, &p) || p.Operation != "cancel" || p.Service != "worker" {
+			t.Fatalf("错误链或取消次数异常: err=%v, Cancel 调用 %d 次", err, cancels)
+		}
+		if otherCancels != 1 || !strings.Contains(err.Error(), `service "other" wait:`) {
+			t.Fatalf("另一服务应在 Wait 阶段超时并取消一次: err=%v, Cancel 调用 %d 次", err, otherCancels)
+		}
+	})
 }
 
 func TestConcurrentRunRejected(t *testing.T) {
