@@ -103,6 +103,35 @@ func TestAuthenticationCancellationKeepsRealOwnership(t *testing.T) {
 	}
 }
 
+func TestCancelDuringHandshakeRegistration(t *testing.T) {
+	e, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 模拟新握手已通过接纳检查、尚未在端点锁内完成工作登记。
+	e.mu.Lock()
+	unlock := sync.OnceFunc(e.mu.Unlock)
+	defer unlock()
+	canceled := make(chan struct{})
+	go func() {
+		e.Cancel()
+		close(canceled)
+	}()
+	await(t, canceled)
+	if e.inputCtx.Err() != context.Canceled || e.sessionCtx.Err() != context.Canceled || !isClosed(e.outputSealed) {
+		t.Fatal("Cancel 返回时未同步停收、封闭输出并取消会话")
+	}
+	e.work.Add(1)
+	unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if err := e.Wait(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("握手未完成时 Wait 提前返回: %v", err)
+	}
+	e.work.Done()
+	await(t, e.Done())
+}
+
 func TestCancelStopsDispatchBeforeDetach(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

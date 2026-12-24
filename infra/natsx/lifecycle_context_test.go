@@ -223,6 +223,47 @@ func TestCancelConsumersBeforeRegistration(t *testing.T) {
 	}
 }
 
+func TestCancelConsumersDoesNotWaitForStop(t *testing.T) {
+	for _, mode := range []string{"direct", "during-stop"} {
+		t.Run(mode, func(t *testing.T) {
+			c := registrationClient(t)
+			// 模拟正在登记消费句柄，停收必须等锁，取消通知仍须立即生效。
+			c.consumerMu.Lock()
+			if mode == "during-stop" {
+				go c.StopConsumers()
+				deadline := time.After(time.Second)
+				for !c.closing.Load() {
+					select {
+					case <-deadline:
+						c.consumerMu.Unlock()
+						t.Fatal("等待登记锁时未封闭新注册")
+					case <-time.After(time.Millisecond):
+					}
+				}
+			}
+			canceled := make(chan struct{})
+			go func() {
+				c.CancelConsumers()
+				close(canceled)
+			}()
+			select {
+			case <-canceled:
+				if !c.closing.Load() || !errors.Is(c.handlerCtx.Err(), context.Canceled) {
+					t.Error("取消返回时应已封闭注册并取消消息 context")
+				}
+			case <-time.After(time.Second):
+				t.Error("消费停收阻塞了取消通知")
+			}
+			c.consumerMu.Unlock()
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if err := c.WaitConsumers(ctx); err != nil {
+				t.Fatalf("释放登记锁后未完成排空: %v", err)
+			}
+		})
+	}
+}
+
 func TestExplicitCancelAllowsCloseBeforeHandlerReturns(t *testing.T) {
 	c, err := New(Config{
 		Name: "cancel-close",

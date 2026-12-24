@@ -75,7 +75,8 @@
 // Core 注册日志在停收锁外写入，成功和失败日志都纳入实际排空；慢日志不阻塞停收和取消。
 // 停收期间保留共享连接和发布/请求能力，不设独立消费排空期限；托管服务共享 30 秒。
 // 排空超时调用 CancelConsumers，然后继续资源栈回收。StopConsumers 与 Close 复用同一次停收状态。
-// CancelConsumers 也可直接或重复调用：先停收再取消业务，随后仍可通过 WaitConsumers 确认实际收尾。
+// CancelConsumers 可直接、重复或与 StopConsumers 并发调用，返回前封闭新注册并取消消息 context。
+// 取消不等待登记锁或 SDK Drain。首次由取消触发停收时在后台执行，仍可通过 WaitConsumers 确认实际收尾。
 // 显式 CancelConsumers 后 Close 不再等待未退出 Handler；断连引起的取消仍保留原有回调等待。
 // 注册表不保证多实例关闭顺序，各实例使用独立的 CloseTimeout，不支持关闭期跨实例依赖。
 //

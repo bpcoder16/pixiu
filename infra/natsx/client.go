@@ -390,8 +390,8 @@ func (c *Client) close() error {
 // 保留连接、发布和请求能力；可与资源 Close 并发，二者复用同一次消费停收。
 func (c *Client) StopConsumers() {
 	c.consumerStop.Do(func() {
-		c.consumerMu.Lock()
 		c.closing.Store(true)
+		c.consumerMu.Lock()
 		core := c.coreSubscriptions
 		pull := c.jetStreamConsumers
 		c.coreSubscriptions = nil
@@ -442,13 +442,17 @@ func (c *Client) WaitConsumers(ctx context.Context) error {
 	}
 }
 
-// CancelConsumers 先停收，再通知在途消费取消；不关闭共享连接。
+// CancelConsumers 封闭新注册并通知在途消费取消，不等待 StopConsumers 返回，不关闭共享连接。
 // Close 随后可关闭连接，不再等待无限运行的回调。
 func (c *Client) CancelConsumers() {
-	c.StopConsumers()
 	c.consumerCancel.Do(func() {
+		stopping := c.closing.Swap(true)
 		c.cancelHandlers()
 		close(c.consumerCanceled)
+		// 停收可能在等待登记锁或 SDK Drain，不能阻塞管理器取消其他服务。
+		if !stopping {
+			go c.StopConsumers()
+		}
 	})
 }
 

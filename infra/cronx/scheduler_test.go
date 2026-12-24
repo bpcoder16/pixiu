@@ -326,11 +326,7 @@ func TestLateLockDuringShutdownNeverRuns(t *testing.T) {
 	<-acquiring
 	result := make(chan error, 1)
 	go func() { result <- stopAndWait(s.Stop, s.Wait, s.Cancel) }()
-	waitFor(t, func() bool {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return s.closing
-	})
+	waitFor(t, s.closing.Load)
 	finish()
 	if err := <-result; err != nil {
 		t.Fatal(err)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bpcoder16/pixiu/logit"
@@ -58,10 +59,10 @@ type Scheduler struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	// 接纳任务及锁获取时先在 mu 下登记 work；关闭同一把门后才允许 Wait。
+	// mu 保护引擎启动和工作登记。停收独立于这把锁，避免 Cancel 等待启动。
 	mu       sync.Mutex
 	started  bool
-	closing  bool
+	closing  atomic.Bool
 	work     sync.WaitGroup
 	closeErr error
 	// closeDone 在停收时关闭，让 Run 退出；actualDone 等待任务、解锁及日志实际结束。
@@ -184,7 +185,7 @@ func prepareJob(job *Job, locked bool) (gocron.JobDefinition, error) {
 // Run 启动调度并阻塞到停收；实际任务结束由 Wait 确认。
 func (s *Scheduler) Run() error {
 	s.mu.Lock()
-	if s.closing {
+	if s.closing.Load() {
 		s.mu.Unlock()
 		return ErrClosed
 	}
@@ -193,7 +194,6 @@ func (s *Scheduler) Run() error {
 		return ErrStarted
 	}
 	s.started = true
-	// 与 Stop 串行完成启动交接，避免关闭后的引擎又被迟到的 Start 启动。
 	s.engine.Start()
 	// 启动日志纳入实际工作；独立写入使慢 Writer 不阻止 Run 按关闭预算返回。
 	s.work.Add(1)
@@ -209,7 +209,7 @@ func (s *Scheduler) Run() error {
 func (s *Scheduler) admit() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closing {
+	if s.closing.Load() {
 		return false
 	}
 	s.work.Add(1)
@@ -218,15 +218,14 @@ func (s *Scheduler) admit() bool {
 
 // Stop 立即封闭任务与获锁入口，并异步停止引擎；不取消业务 context。
 func (s *Scheduler) Stop() error {
-	s.mu.Lock()
-	if s.closing {
-		s.mu.Unlock()
+	if s.closing.Swap(true) {
 		return nil
 	}
-	s.closing = true
 	close(s.closeDone)
-	s.mu.Unlock()
 	go func() {
+		// 先等 Start 返回和已接纳的工作完成 Add，避免并发关闭引擎或提前结束 Wait。
+		s.mu.Lock()
+		s.mu.Unlock()
 		err := s.engine.ShutdownWithContext(context.Background())
 		<-s.engineStopped
 		s.work.Wait()
@@ -260,7 +259,7 @@ func (s *Scheduler) Wait(ctx context.Context) error {
 	}
 }
 
-// Cancel 先停收，再协作取消剩余业务；任务实际返回前仍不释放执行位置或锁。
+// Cancel 停收并通知剩余业务取消，不等待引擎启动或并发 Stop。任务实际返回前仍不释放执行位置或锁。
 func (s *Scheduler) Cancel() {
 	_ = s.Stop()
 	s.cancel()

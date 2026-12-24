@@ -124,7 +124,7 @@ func (s *Session) terminateWithError(code int, reason string, cause error) bool 
 		e.mu.Unlock()
 		return false
 	}
-	// Cancel 与首次终止共用 Endpoint 锁。取消先发生时，回调和读写循环都按主动停机归因。
+	// 首次终止时若已标记强制取消，回调和读写循环都按主动停机归因。
 	if e.canceled.Load() {
 		code = websocket.CloseGoingAway
 		reason = "canceled"

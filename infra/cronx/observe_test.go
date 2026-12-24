@@ -89,11 +89,7 @@ func TestOverlapSkipsWithoutLogging(t *testing.T) {
 	waitFor(t, func() bool { return ticks.Load() >= 4 })
 	closed := make(chan error, 1)
 	go func() { closed <- stopAndWait(s.Stop, s.Wait, s.Cancel) }()
-	waitFor(t, func() bool {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return s.closing
-	})
+	waitFor(t, s.closing.Load)
 	finish()
 	if err := <-closed; err != nil {
 		t.Fatal(err)
@@ -215,11 +211,7 @@ func TestTimeoutWarningAndUnlockFailure(t *testing.T) {
 	}
 	closed := make(chan error, 1)
 	go func() { closed <- stopAndWait(s.Stop, s.Wait, s.Cancel) }()
-	waitFor(t, func() bool {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return s.closing
-	})
+	waitFor(t, s.closing.Load)
 	finish()
 	if err := <-closed; err != nil {
 		t.Fatal(err)
@@ -375,11 +367,7 @@ func TestResultDurationExcludesTimeoutLogWait(t *testing.T) {
 	<-entered
 	closed := make(chan error, 1)
 	go func() { closed <- stopAndWait(s.Stop, s.Wait, s.Cancel) }()
-	waitFor(t, func() bool {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return s.closing
-	})
+	waitFor(t, s.closing.Load)
 	<-warning
 	finishJob()
 	<-returned

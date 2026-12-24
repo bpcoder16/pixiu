@@ -164,7 +164,8 @@
 // 与 apprun 一致，各阶段共用关闭期限；Endpoint 不另设停收定时器，也不保证每个阶段都能在 Cancel 前完成。
 // Wait 只等待真实收尾，超时不取消业务；调用方需要显式 Cancel。
 // Cancel 阻止尚未派发的 OnOpen 和 OnMessage，队列中剩余的消息计入 DrainError.ReceiveDropped。
-// Cancel 不等待网络、业务或观察器；忽略取消的回调继续占用资源，Done 只在其实际返回后关闭。
+// Cancel 可先于或并发于 Stop，不等待端点登记锁、网络、业务或观察器。
+// 忽略取消的回调继续占用资源，Done 只在其实际返回后关闭。
 // 收尾期间的已知过期、丢弃、写入和回调失败通过 DrainError 汇总；历史失败不污染当前关闭结果。
 //
 // Session.Close 发起单连接关闭并丢弃未写消息。Detached 表示连接已经不可路由，Done 表示全部收尾完成。

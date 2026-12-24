@@ -426,8 +426,12 @@ func (e *Endpoint) StopInput() error {
 // Stop 启动唯一收尾任务；不等待业务、网络或观察器。
 func (e *Endpoint) Stop() error {
 	_ = e.StopInput()
-	e.stopOnce.Do(func() { go e.drain() })
+	e.startDrain()
 	return nil
+}
+
+func (e *Endpoint) startDrain() {
+	e.stopOnce.Do(func() { go e.drain() })
 }
 
 func (e *Endpoint) drain() {
@@ -456,6 +460,7 @@ func (e *Endpoint) drain() {
 			_ = conn.Close()
 		}
 	}()
+	// Cancel 不等端点锁。取快照时与已通过接纳检查的握手、会话登记同步，之后才能等待 work。
 	e.mu.RLock()
 	snapshot := make([]*Session, 0, len(e.all))
 	for _, s := range e.all {
@@ -500,16 +505,17 @@ func (e *Endpoint) Wait(ctx context.Context) error {
 	}
 }
 
-// Cancel 同步封闭输出、通知取消，网络和回调收尾由已有工作负责。
+// Cancel 同步封闭输入和输出、通知取消，不等待并发 Stop 或端点登记锁。
 func (e *Endpoint) Cancel() {
-	_ = e.Stop()
 	e.cancelOnce.Do(func() {
-		e.mu.Lock()
+		// 先标记停收和取消，再唤醒各循环，保留丢弃统计和主动取消的关闭原因。
+		e.inputStopped.Store(true)
 		e.canceled.Store(true)
 		e.sealOnce.Do(func() { close(e.outputSealed) })
 		close(e.cancelCh)
-		e.mu.Unlock()
+		e.stopInput()
 		e.cancelSessions()
+		e.startDrain()
 	})
 }
 
