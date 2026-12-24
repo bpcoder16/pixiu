@@ -76,6 +76,7 @@ func main() {
 | [`moneyx`](moneyx/doc.go) · [`percentx`](percentx/doc.go) | 精确换算金额和百分比，例如 `YuanToCent("19.90")` 得到 1990 分，`Parse("10.01%")` 得到 1001 个万分之一 |
 | [`jsonx`](jsonx/doc.go) | 解码流中的首个 JSON 值，保留解码期间遇到的底层读取错误 |
 | [`cryptox`](cryptox/doc.go) | 使用 HMAC-SHA256、AES-GCM 和密码学安全随机数 |
+| [`httpobs`](httpobs/doc.go) | 在 HTTP 服务端与统计模块间共享请求结果和观察回调 |
 | [`netx`](netx/doc.go) · [`validx`](validx/doc.go) | 查询本机 IPv4、IPv6 地址，校验 IP、HTTP URL、邮箱和中国大陆手机号等格式 |
 
 ### 配置、服务和任务

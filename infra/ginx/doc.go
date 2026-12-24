@@ -51,6 +51,9 @@
 // 不含查询串，关闭详情时仍记录。路径参数不自动脱敏，请避免通过路径传递凭证。
 // LogRequestInfo、LogResponseInfo 默认关闭,分别追加 request_info、response_info 详情;
 // DisableAccessLog 为 true 时两者均不生效,Observe 回调和独立 panic 错误日志不受影响。
+// Config.Observe 可直接接收 httpobs.Observer。ginx.RequestResult 是 httpobs.RequestResult 的别名。
+// 未设置回调且在入口已确定不记录访问日志时，跳过响应 Writer 包装和结果采集，
+// 仍保留请求日志作用域和异常恢复。
 // 进入观察中间件时请求 Logger 未启用 Info,本次访问日志及详情采集均关闭,中途开启不补记。
 // 入口允许记录时,输出仍遵循请求结束时 Logger 的 Info 级别过滤。
 // 请求详情包含 method、Header、body;响应详情包含 Header、body。

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bpcoder16/pixiu/httpobs"
 	"github.com/bpcoder16/pixiu/logit"
 	"github.com/gin-gonic/gin"
 )
@@ -59,32 +60,8 @@ type Config struct {
 	Observe func(context.Context, RequestResult)
 }
 
-// RequestResult 提供一次普通 HTTP 请求的结果,Route 使用模板或 unmatched。
-type RequestResult struct {
-	// Method 是 HTTP 请求方法,如 GET、POST。
-	Method string
-
-	// Route 是匹配的路由模板,如 /items/:id;未匹配时为 unmatched。
-	Route string
-
-	// Status 是 Gin Writer 记录的 HTTP 状态码;因 http.ErrAbortHandler 中断且未写出响应时为 0。
-	Status int
-
-	// Bytes 是已写入的响应体字节数,不含响应头;未写入时为 0。
-	Bytes int
-
-	// ClientIP 是 Gin 根据连接对端和可信代理等配置解析的客户端 IP。
-	ClientIP string
-
-	// Duration 是从进入结果观察中间件到采集结果时的耗时,不含后续日志和 Observe 回调。
-	Duration time.Duration
-
-	// Panicked 表示内置 Recovery 捕获了普通 panic,不含 http.ErrAbortHandler。
-	Panicked bool
-
-	// Aborted 表示捕获到 http.ErrAbortHandler;普通 c.Abort() 不会设置此标记。
-	Aborted bool
-}
+// RequestResult 是 httpobs.RequestResult 的别名，保留原有的 Gin 观察回调签名。
+type RequestResult = httpobs.RequestResult
 
 type panicKey struct{}
 type abortKey struct{}
@@ -183,13 +160,19 @@ func observe(cfg Config) gin.HandlerFunc {
 			c.Next()
 			return
 		}
+		// 按入口状态控制本次访问日志,中途启用 Info 不补记。
+		accessLogEnabled := !cfg.DisableAccessLog && logit.InfoEnabled(c.Request.Context())
+		if !accessLogEnabled && cfg.Observe == nil {
+			// 无需统计响应大小，默认 404/405 由 Gin 在中间件退出后补写。
+			c.Next()
+			return
+		}
+
 		started := time.Now()
 		initialStatus := c.Writer.Status()
 		writer := &responseWriter{ResponseWriter: c.Writer}
 		var requestPath string
 		var request *requestInfo
-		// 按入口状态控制本次访问日志,中途启用 Info 不补记。
-		accessLogEnabled := !cfg.DisableAccessLog && logit.InfoEnabled(c.Request.Context())
 		if accessLogEnabled {
 			// 在业务中间件可能改写 URL 前保留转义路径，不记录查询串。
 			requestPath = c.Request.URL.EscapedPath()
