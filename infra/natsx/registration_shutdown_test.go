@@ -77,6 +77,71 @@ func TestCloseDeadlineIncludesDrainErrorLog(t *testing.T) {
 	}
 }
 
+func TestCloseDuringBlockedConsumerStop(t *testing.T) {
+	for _, mode := range []string{"direct", "during-stop", "after-cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			timeout := 50 * time.Millisecond
+			if mode == "after-cancel" {
+				timeout = 5 * time.Second // 显式取消后不应等到关闭期限。
+			}
+			c, err := New(Config{
+				Name:         "blocked-stop",
+				URLs:         []string{startServer(t)},
+				CloseTimeout: timeout,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = c.Close() })
+
+			// 模拟消费句柄仍在登记，直到 Close 返回才允许停收继续。
+			c.consumerMu.Lock()
+			unlock := sync.OnceFunc(c.consumerMu.Unlock)
+			defer unlock()
+			if mode != "direct" {
+				go c.StopConsumers()
+				deadline := time.After(time.Second)
+				for !c.closing.Load() {
+					select {
+					case <-deadline:
+						t.Fatal("未进入消费停收")
+					case <-time.After(time.Millisecond):
+					}
+				}
+			}
+			if mode == "after-cancel" {
+				c.CancelConsumers()
+			}
+			started := time.Now()
+			closed := make(chan error, 1)
+			go func() { closed <- c.Close() }()
+			select {
+			case err := <-closed:
+				if !errors.Is(err, ErrCloseTimeout) || !c.Conn().IsClosed() {
+					t.Fatalf("未按预期强制关闭连接: %v", err)
+				}
+				if mode != "after-cancel" && time.Since(started) < timeout {
+					t.Fatal("未到关闭期限就强制关闭连接")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("Close 被消费停收阻塞")
+			}
+
+			select {
+			case <-c.consumersDone:
+				t.Fatal("登记尚未结束就报告消费排空")
+			default:
+			}
+			unlock()
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if err := c.WaitConsumers(ctx); err != nil {
+				t.Fatalf("释放登记锁后未完成排空: %v", err)
+			}
+		})
+	}
+}
+
 func TestWaitConsumersIncludesRegistrationLogging(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

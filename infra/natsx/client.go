@@ -353,7 +353,10 @@ func (c *Client) close() error {
 	defer timer.Stop()
 	defer c.cancelHandlers()
 	defer c.publishClosed.Store(true)
-	c.StopConsumers()
+	// 同步封闭新注册，后台发起停收，避免等待登记锁或 SDK Drain 时错过超时和显式取消。
+	if !c.closing.Swap(true) {
+		go c.StopConsumers()
+	}
 	select {
 	case <-c.consumersDone:
 	case <-c.consumerCanceled:
