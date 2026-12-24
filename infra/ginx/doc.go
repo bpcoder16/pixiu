@@ -52,6 +52,8 @@
 // LogRequestInfo、LogResponseInfo 默认关闭,分别追加 request_info、response_info 详情;
 // DisableAccessLog 为 true 时两者均不生效,Observe 回调和独立 panic 错误日志不受影响。
 // Config.Observe 可直接接收 httpobs.Observer。ginx.RequestResult 是 httpobs.RequestResult 的别名。
+// 使用 Engine.HandleContext 内部转发会再次进入观察中间件，同一请求可能多次触发 Observe、
+// 重复记录访问日志和请求指标。若每个入站请求只应统计一次，建议由不同路由直接复用业务处理逻辑。
 // 未设置回调且在入口已确定不记录访问日志时，跳过响应 Writer 包装和结果采集，
 // 仍保留请求日志作用域和异常恢复。
 // 进入观察中间件时请求 Logger 未启用 Info,本次访问日志及详情采集均关闭,中途开启不补记。
