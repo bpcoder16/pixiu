@@ -13,9 +13,9 @@ Pixiu 采用 [Apache License 2.0](LICENSE)。本文列出 [Pixiu v1.0.0](README.
 
 ## Go 直接依赖
 
-以下 34 个模块与 [go.mod](go.mod) 中的直接依赖一一对应，包含测试直接使用的模块。每项列出模块根许可证、对应版本的署名来源和主要用途。个别源文件、数据和上游示例另有许可，详见[附加许可与署名](#附加许可与署名)。
+以下 35 个模块与 [go.mod](go.mod) 中的直接依赖一一对应，包含测试直接使用的模块。每项列出模块根许可证、对应版本的署名来源和主要用途。个别源文件、数据和上游示例另有许可，详见[附加许可与署名](#附加许可与署名)。
 
-### HTTP、WebSocket 和 JWT
+### HTTP、WebSocket、监控和 JWT
 
 | Go 模块 | 版本 | 根许可证及上游署名 | 在 Pixiu 中的用途 |
 | --- | --- | --- | --- |
@@ -23,6 +23,7 @@ Pixiu 采用 [Apache License 2.0](LICENSE)。本文列出 [Pixiu v1.0.0](README.
 | `github.com/go-resty/resty/v2` | `v2.17.2` | MIT · [2015–2024 Jeevanandam M.](https://github.com/go-resty/resty/blob/v2.17.2/LICENSE) | Resty HTTP 客户端 |
 | `github.com/golang-jwt/jwt/v5` | `v5.4.0` | MIT · [2012 Dave Grijalva、2021 golang-jwt maintainers](https://github.com/golang-jwt/jwt/blob/v5.4.0/LICENSE) | JWT 签发与验签 |
 | `github.com/gorilla/websocket` | `v1.5.3` | BSD-2-Clause · [2013 The Gorilla WebSocket Authors](https://github.com/gorilla/websocket/blob/v1.5.3/LICENSE) | WebSocket 握手与读写 |
+| `github.com/prometheus/client_golang` | `v1.25.0` | [Apache-2.0](https://github.com/prometheus/client_golang/blob/v1.25.0/LICENSE) · [2012–2015 The Prometheus Authors](https://github.com/prometheus/client_golang/blob/v1.25.0/NOTICE) | Prometheus 注册表、Go 和进程采集器、HTTP 指标导出 |
 | `github.com/swaggo/swag` | `v1.16.6` | MIT · [2017 Eason Lin](https://github.com/swaggo/swag/blob/v1.16.6/license) | `with_openapi` 构建中的文档注册与读取 |
 | `golang.org/x/net` | `v0.63.0` | BSD-3-Clause · [2009 The Go Authors](https://github.com/golang/net/blob/v0.63.0/LICENSE) | Gin CORS 中间件的 HTTP 头字段校验 |
 
@@ -122,6 +123,8 @@ Pixiu 采用 [Apache License 2.0](LICENSE)。本文列出 [Pixiu v1.0.0](README.
 - **GORM ClickHouse 驱动**。`gorm.io/driver/clickhouse` 随附两份 MIT 文本，`LICENCE` 署名 Daniel，`License` 署名 Jinzhu，分发材料应保留两份声明。
 
 ### HTTP、配置和网络
+
+- **Prometheus Go 客户端**。上游 [NOTICE](https://github.com/prometheus/client_golang/blob/v1.25.0/NOTICE) 还注明包含 SoundCloud Ltd. 开发的软件，列出 perks（2013–2015 Blake Mizerany、Björn Rabenstein）及 Go Protocol Buffers（2010 The Go Authors）的署名。
 
 - **Go 网络模块**。`golang.org/x/net` 根目录另附 Google 的专利授权 `PATENTS`。`idna` 在本项目的 Go 1.27 工具链下使用 Unicode 17.0.0 映射表，源数据署名 © 2025 Unicode®, Inc.，适用 Unicode-3.0。`publicsuffix` 内嵌表的数据来源见下方 MPL-2.0 源码清单。[专利授权](https://github.com/golang/net/blob/v0.63.0/PATENTS) · [IDNA 表](https://github.com/golang/net/blob/v0.63.0/idna/tables17.0.0.go) · [Unicode 源数据](https://www.unicode.org/Public/17.0.0/idna/IdnaMappingTable.txt) · [Unicode 许可](https://www.unicode.org/license.txt)
 

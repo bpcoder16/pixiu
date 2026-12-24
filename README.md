@@ -93,6 +93,7 @@ func main() {
 | --- | --- |
 | [`infra/httpserver`](infra/httpserver/doc.go) | 为标准 `http.Handler` 配置监听地址、超时和优雅关闭 |
 | [`infra/pprofx`](infra/pprofx/doc.go) | 按需采集 CPU、堆、内存分配、协程样本和执行跟踪，可选锁竞争和阻塞分析 |
+| [`infra/prometheusx`](infra/prometheusx/doc.go) | 在独立注册表中采集 Go 运行时、当前进程和自定义指标，通过标准 HTTP Handler 提供给 Prometheus |
 | [`infra/ginx`](infra/ginx/doc.go) | 创建 Gin 引擎，记录访问日志、恢复 panic，按需启用 CORS 和 OpenAPI 文档页 |
 | [`infra/httpcall`](infra/httpcall/doc.go) | 复用 HTTP 连接池，记录调用结果和耗时，按需启用多节点轮询及故障切换 |
 | [`infra/websocketx`](infra/websocketx/doc.go) | 管理 WebSocket 握手、认证回调、心跳和有界收发队列 |
@@ -241,6 +242,18 @@ h.ServeHTTP(w, r.WithContext(ctx))
 排查协程堆积时优先使用 `go tool pprof` 读取默认二进制快照。需要逐个查看堆栈时再使用 `goroutine?debug=2`。该模式会暂停业务协程，缓冲区扩容时可能多次暂停并增加临时内存开销。Go 1.27 会截断超过 64 MiB 的输出。
 
 仅锁竞争和阻塞分析默认关闭。排查时按[采样开关和退出清理示例](infra/pprofx/doc.go)启用对应项，完成后恢复配置并重启。
+
+### Prometheus 指标
+
+用 `prometheusx.New(prometheusx.Config{})` 创建独立注册表，调用 `Register` 登记业务采集器，再将 `Handler()` 挂载到仅供监控端访问的 `GET /metrics`。同一进程的多个模块可以共用一个实例。包内不启动监听，也不合并 Prometheus 默认注册表。[注册计数器与挂载示例](infra/prometheusx/doc.go)
+
+默认采集 Go 运行时和当前进程指标，可通过 `DisableGoRuntime`、`DisableProcess` 分别关闭。每个实例默认最多同时处理两次抓取，超限返回 HTTP 503。可按需调整 `MaxRequestsInFlight`。
+
+优先使用 Prometheus 原生指标。自定义采集器应支持并发，通过 `Describe` 提供完整描述符，采集失败时用 `prometheus.NewInvalidMetric` 报错。未提供描述符的采集器批量发送样本时，若同一注册表中的指标回调发生 panic，当前 Prometheus 客户端可能永久阻塞抓取。详见[自定义采集器约束](infra/prometheusx/doc.go)。
+
+采集失败时返回 HTTP 500 和固定文本 `metrics collection failed`，已开始写出的响应遇到错误时中断传输。建议由 Handler 协商压缩，避免外层中间件重复压缩。抓取前已取消的请求返回 HTTP 503，响应正文为空。正在执行的 `Collect` 无法被强制取消，建议直接读取已有计数或快照。
+
+Handler 通过请求上下文中的 `logit` 日志路由记录 Error 级别的 `PrometheusScrapeFailed`，其中 `err` 字段可能含内部信息或堆栈。自定义错误的 `Error()` 和宿主提供的日志回调不得 panic，否则本次日志可能缺失。
 
 ### OpenAPI 文档页
 
