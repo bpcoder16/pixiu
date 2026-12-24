@@ -193,6 +193,56 @@ func TestSharedDeadlineCancelsUnfinishedServices(t *testing.T) {
 	}
 }
 
+func TestWaitDeadlineReportedOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, _ := New(time.Second)
+		cancels := make(map[string]int)
+		register(t, m, Service{
+			Name: "early",
+			Run:  func() error { return nil },
+			Stop: func() error { return nil },
+			Wait: func(context.Context) error { return context.DeadlineExceeded },
+			Cancel: func() {
+				cancels["early"]++
+				// 用虚拟时间模拟管理器暂时未获调度，确保汇总前其他 Wait 已在期限后返回。
+				time.Sleep(2 * time.Second)
+			},
+		})
+		wrapped := fmt.Errorf("等待下游: %w", context.DeadlineExceeded)
+		failure := errors.New("排空失败")
+		for name, waitErr := range map[string]error{
+			"direct":  context.DeadlineExceeded,
+			"wrapped": wrapped,
+			"joined":  errors.Join(failure, context.DeadlineExceeded),
+		} {
+			register(t, m, Service{
+				Name: name,
+				Run:  func() error { return nil },
+				Stop: func() error { return nil },
+				Wait: func(ctx context.Context) error {
+					<-ctx.Done()
+					return waitErr
+				},
+				Cancel: func() { cancels[name]++ },
+			})
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		err := m.Run(ctx)
+		for _, target := range []error{ErrShutdownTimeout, context.DeadlineExceeded, wrapped, failure} {
+			if !errors.Is(err, target) {
+				t.Fatalf("丢失错误 %v: %v", target, err)
+			}
+		}
+		for _, name := range []string{"early", "direct", "wrapped", "joined"} {
+			want := fmt.Sprintf("apprun: service %q wait: context deadline exceeded", name)
+			if strings.Count(err.Error(), want) != 1 || cancels[name] != 1 {
+				t.Errorf("服务 %q 的等待超时或取消次数异常: err=%v, Cancel 调用 %d 次", name, err, cancels[name])
+			}
+		}
+	})
+}
+
 func TestStopAfterShutdownTimeoutSkipsWait(t *testing.T) {
 	for _, outcome := range []string{"return", "panic"} {
 		t.Run(outcome, func(t *testing.T) {

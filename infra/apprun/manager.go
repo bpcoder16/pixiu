@@ -206,14 +206,18 @@ func (m *Manager) run(ctx context.Context, onStop func()) error {
 		go func() {
 			// 迟到错误仍可被收集，但不能推进阶段。超时后宿主可能已开始回收资源。
 			report := func(operation string, err error) bool {
-				result := shutdownResult{
+				late := !time.Now().Before(deadline)
+				// 统一超时汇总会报告该服务的等待超时，包装或组合错误仍须保留。
+				if late && operation == "wait" && err == context.DeadlineExceeded {
+					return false
+				}
+				results <- shutdownResult{
 					state:     state,
 					operation: operation,
 					err:       state.wrapError(operation, err),
-					late:      !time.Now().Before(deadline),
+					late:      late,
 				}
-				results <- result
-				return !result.late
+				return !late
 			}
 			started := time.Now()
 			stopErr := call(state.service.Name, "stop", state.service.Stop)
