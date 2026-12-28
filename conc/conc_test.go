@@ -308,7 +308,7 @@ func TestRunTasksCanceledBeforeDispatchSkipsWorkerAllocation(t *testing.T) {
 		}
 	}
 	for _, deadline := range []time.Time{{}, time.Now().Add(time.Hour)} {
-		var results []Result
+		var results []taskState
 		allocs := testing.AllocsPerRun(3, func() {
 			results = runTasks(ctx, items, 0, deadline, nil)
 		})
@@ -731,17 +731,37 @@ func TestRunNamedTimeoutKeepsNilTask(t *testing.T) {
 	}
 }
 
+func TestRunStateSnapshotNoAllocation(t *testing.T) {
+	items := make([]namedTask, 64)
+	tasks := make([]taskState, len(items))
+	for _, deadline := range []time.Time{{}, time.Now().Add(-time.Second)} {
+		state := &runState{deadline: deadline}
+		allocs := testing.AllocsPerRun(3, func() {
+			state.tasks = tasks
+			state.snapshot(items)
+		})
+		if allocs != 0 {
+			t.Errorf("deadline=%v，快照额外分配 %.0f 次", deadline, allocs)
+		}
+	}
+}
+
 func TestRunStateSnapshotDistinguishesNilTaskFromTimeout(t *testing.T) {
 	// 模拟任务已经派发，但执行协程尚未登记结果就取得了超时快照。
 	items := []namedTask{
 		{name: "invalid"},
 		{name: "pending", fn: func(context.Context) (any, error) { return nil, nil }},
+		{name: "running", fn: func(context.Context) (any, error) { return nil, nil }},
 	}
 	state := &runState{
 		tasks:    make([]taskState, len(items)),
 		deadline: time.Now().Add(-time.Second),
 	}
-	report, err := collectResults(items, state.snapshot(items))
+	state.tasks[2].Started = true
+	snapshot := state.snapshot(items)
+	// 模拟任务在快照取出后、报告汇总前返回。
+	state.finish(2, Result{Started: true, Value: "迟到", Duration: time.Second})
+	report, err := collectResults(items, snapshot)
 	invalid := report.Results["invalid"]
 	if invalid.Err != ErrNilTask || invalid.Started || invalid.TimedOut || invalid.Duration != 0 {
 		t.Errorf("未登记的 nil 任务状态错误: %+v", invalid)
@@ -749,6 +769,10 @@ func TestRunStateSnapshotDistinguishesNilTaskFromTimeout(t *testing.T) {
 	pending := report.Results["pending"]
 	if pending.Err != context.DeadlineExceeded || pending.Started || !pending.TimedOut || pending.Duration != 0 {
 		t.Errorf("未启动的有效任务状态错误: %+v", pending)
+	}
+	running := report.Results["running"]
+	if running.Err != context.DeadlineExceeded || !running.Started || !running.TimedOut || running.Duration != 0 || running.Value != nil {
+		t.Errorf("迟到结果修改了快照: %+v", running)
 	}
 	if !errors.Is(err, ErrNilTask) || !strings.Contains(err.Error(), `"invalid"`) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("应同时保留具名的 nil 任务错误和整体超时: %v", err)
@@ -823,11 +847,11 @@ func TestRunTasksExpiredDeadlineSkipsWorkerAllocation(t *testing.T) {
 		}
 	}
 	deadline := time.Now().Add(-time.Second)
-	var results []Result
+	var results []taskState
 	allocs := testing.AllocsPerRun(3, func() {
 		results = runTasks(context.Background(), items, 0, deadline, nil)
 	})
-	// 允许状态和快照等批量分配，逐项创建协程则至少每项分配一次。
+	// 允许任务状态等批量分配，逐项创建协程则至少每项分配一次。
 	if allocs >= float64(len(items)) {
 		t.Fatalf("截止后仍有逐项调度开销，%d 个任务分配 %.0f 次", len(items), allocs)
 	}

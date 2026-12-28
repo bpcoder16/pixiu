@@ -35,7 +35,7 @@ type taskJob struct {
 }
 
 type taskState struct {
-	result   Result
+	Result
 	finished bool
 }
 
@@ -43,28 +43,27 @@ type runState struct {
 	sync.Mutex
 	tasks    []taskState
 	deadline time.Time
-	closed   bool
 }
 
 func (s *runState) start(index int) bool {
 	s.Lock()
 	defer s.Unlock()
-	if s.closed || !time.Now().Before(s.deadline) {
+	if s.tasks == nil || !time.Now().Before(s.deadline) {
 		return false
 	}
-	s.tasks[index].result.Started = true
+	s.tasks[index].Started = true
 	return true
 }
 
 func (s *runState) finish(index int, result Result) {
 	if s.deadline.IsZero() {
 		// 未设置整体超时时等待全部任务结束，每个任务只写自己的槽位。
-		s.tasks[index].result = result
+		s.tasks[index].Result = result
 		return
 	}
 	s.Lock()
-	if !s.closed {
-		s.tasks[index].result = result
+	if s.tasks != nil {
+		s.tasks[index].Result = result
 		s.tasks[index].finished = true
 	}
 	s.Unlock()
@@ -73,44 +72,36 @@ func (s *runState) finish(index int, result Result) {
 func (s *runState) skipRemaining(items []namedTask, from int, err error) {
 	// 未派发的槽位只由调度方写入，快照在调度结束后才会读取。
 	for i := from; i < len(items); i++ {
-		s.tasks[i].result.Err = err
+		s.tasks[i].Err = err
 		if items[i].fn == nil {
-			s.tasks[i].result.Err = ErrNilTask
+			s.tasks[i].Err = ErrNilTask
 		}
 		s.tasks[i].finished = true
 	}
 }
 
-func (s *runState) snapshot(items []namedTask) []Result {
+func (s *runState) snapshot(items []namedTask) []taskState {
 	if s.deadline.IsZero() {
-		results := make([]Result, len(s.tasks))
-		for index, task := range s.tasks {
-			results[index] = task.result
-		}
-		return results
+		return s.tasks
 	}
+	// 在锁内移交结果切片，迟到的任务无法再写入，超时标记可在锁外补齐。
 	s.Lock()
-	defer s.Unlock()
-	results := make([]Result, len(s.tasks))
-	for index, task := range s.tasks {
+	tasks := s.tasks
+	s.tasks = nil
+	s.Unlock()
+	for index := range tasks {
 		switch {
-		case task.finished:
-			results[index] = task.result
+		case tasks[index].finished:
+			continue
 		case items[index].fn == nil:
 			// 超时前未派发或尚未登记结果的 nil 任务也要保留 ErrNilTask。
-			results[index].Err = ErrNilTask
+			tasks[index].Err = ErrNilTask
 		default:
-			results[index] = Result{
-				Err:      context.DeadlineExceeded,
-				Started:  task.result.Started,
-				TimedOut: true,
-			}
+			tasks[index].Err = context.DeadlineExceeded
+			tasks[index].TimedOut = true
 		}
 	}
-	// 超时后尚未返回的任务不会修改快照，也不应让其值留在后台任务中。
-	s.closed = true
-	s.tasks = nil
-	return results
+	return tasks
 }
 
 func runTask(ctx context.Context, job taskJob, cancelOnError context.CancelFunc, state *runState) {
@@ -139,7 +130,7 @@ func runTask(ctx context.Context, job taskJob, cancelOnError context.CancelFunc,
 	}
 }
 
-func runTasks(ctx context.Context, items []namedTask, limit int, deadline time.Time, cancelOnError context.CancelFunc) []Result {
+func runTasks(ctx context.Context, items []namedTask, limit int, deadline time.Time, cancelOnError context.CancelFunc) []taskState {
 	state := &runState{tasks: make([]taskState, len(items)), deadline: deadline}
 	switch {
 	case limit == 1:
@@ -269,12 +260,12 @@ func collectSkipped(tasks map[string]Task, parentErr error, expired bool) (Repor
 	return report, errors.Join(taskErrors...)
 }
 
-func collectResults(items []namedTask, results []Result) (Report, error) {
+func collectResults(items []namedTask, results []taskState) (Report, error) {
 	report := Report{Results: make(map[string]Result, len(items))}
 	var taskErrors []error
 	timedOut := false
 	for index, item := range items {
-		result := results[index]
+		result := results[index].Result
 		report.Results[item.name] = result
 		if result.TimedOut {
 			timedOut = true
