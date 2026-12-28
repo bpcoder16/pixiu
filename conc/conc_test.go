@@ -518,6 +518,64 @@ func TestRunNamedTimeoutKeepsUnstartedNames(t *testing.T) {
 	}
 }
 
+func TestRunTaskOverallTimeoutBeforeStart(t *testing.T) {
+	// 模拟已派发的任务在执行前到期，分别覆盖 context 尚未通知和已通知两种情况。
+	deadline := time.Now().Add(-time.Second)
+	expired, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	fn := func(context.Context) (any, error) {
+		t.Error("整体超时后仍执行了任务")
+		return nil, nil
+	}
+	items := []namedTask{
+		{name: "beforeSignal", fn: fn},
+		{name: "afterSignal", fn: fn},
+	}
+	state := &runState{
+		tasks:    make([]taskState, len(items)),
+		deadline: deadline,
+	}
+	for i, ctx := range []context.Context{context.Background(), expired} {
+		runTask(ctx, taskJob{index: i, item: items[i]}, nil, state)
+	}
+	report, err := collectResults(items, state.snapshot())
+	for _, item := range items {
+		r := report.Results[item.name]
+		if r.Started || !r.TimedOut || r.Duration != 0 || r.Err != context.DeadlineExceeded {
+			t.Errorf("任务 %q 的超时状态错误: %+v", item.name, r)
+		}
+	}
+	joined, ok := err.(interface{ Unwrap() []error })
+	if !ok || len(joined.Unwrap()) != 1 || joined.Unwrap()[0] != context.DeadlineExceeded {
+		t.Fatalf("整体超时应只汇总一次: %v", err)
+	}
+}
+
+func TestRunNamedDeadlineExceededBeforeOverallTimeout(t *testing.T) {
+	parent, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	for _, tc := range []struct {
+		ctx         context.Context
+		wantStarted bool
+	}{
+		{parent, false},
+		{context.Background(), true},
+	} {
+		report, err := RunNamed(tc.ctx, map[string]Task{
+			"task": func(context.Context) (any, error) {
+				return nil, context.DeadlineExceeded
+			},
+		}, WithTimeout(time.Hour))
+		r := report.Results["task"]
+		if r.Started != tc.wantStarted || r.TimedOut || r.Err != context.DeadlineExceeded {
+			t.Errorf("整体时限未到，期望 Started=%t，得到 %+v", tc.wantStarted, r)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), `"task"`) {
+			t.Errorf("父级或任务自身超时应保留任务名和错误链: %v", err)
+		}
+	}
+}
+
 func TestRunTasksExpiredDeadlineSkipsWorkerAllocation(t *testing.T) {
 	// 直接传入已过期的截止时间，避免用机器负载敏感的短时限判断是否预建了全部协程。
 	items := make([]namedTask, 512)

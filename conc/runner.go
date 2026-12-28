@@ -99,10 +99,14 @@ func runTask(ctx context.Context, job taskJob, cancelOnError context.CancelFunc,
 	case job.item.fn == nil:
 		result.Err = ErrNilTask
 	case ctx.Err() != nil:
-		// 取消后保留任务名，但不调用尚未开始的函数。
 		result.Err = ctx.Err()
+		// 父级先超时仍保留具名错误。整体到期则留给快照统一标记未完成任务。
+		if result.Err == context.DeadlineExceeded && !state.deadline.IsZero() && !time.Now().Before(state.deadline) {
+			return
+		}
 	case !state.deadline.IsZero() && !state.start(job.index):
-		result.Err = context.DeadlineExceeded
+		// 截止时间可能先于 context 的超时通知到达。
+		return
 	default:
 		result = callTask(ctx, job.item)
 	}
