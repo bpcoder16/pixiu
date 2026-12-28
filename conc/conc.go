@@ -111,19 +111,27 @@ func RunNamed(ctx context.Context, tasks map[string]Task, opts ...Option) (repor
 	start := time.Now()
 	defer func() { report.Duration = time.Since(start) }()
 
+	if len(tasks) == 0 {
+		return Report{Results: make(map[string]Result)}, nil
+	}
+	// 整批跳过时直接生成报告，整体时限耗尽优先于父级取消。
+	var deadline time.Time
+	if o.timeoutSet {
+		deadline = start.Add(o.timeout)
+	}
+	parentErr := ctx.Err()
+	expired := o.timeoutSet && !time.Now().Before(deadline)
+	if parentErr != nil || expired {
+		return collectSkipped(tasks, parentErr, expired)
+	}
+
 	items := make([]namedTask, 0, len(tasks))
 	for name, fn := range tasks {
 		items = append(items, namedTask{name: name, fn: fn})
 	}
-	if len(items) == 0 {
-		report.Results = make(map[string]Result)
-		return report, nil
-	}
 	runCtx := ctx
-	var deadline time.Time
 	var cancelTimeout context.CancelFunc
 	if o.timeoutSet {
-		deadline = start.Add(o.timeout)
 		runCtx, cancelTimeout = context.WithDeadline(ctx, deadline)
 		defer cancelTimeout()
 	}

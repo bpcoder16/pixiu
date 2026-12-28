@@ -229,6 +229,154 @@ func TestRunNamedLimitsActiveTasks(t *testing.T) {
 	}
 }
 
+// 用虚拟时钟控制派发期间检查取消状态的时机。
+type delayedErrContext struct{ context.Context }
+
+func (c delayedErrContext) Err() error {
+	time.Sleep(time.Millisecond)
+	return c.Context.Err()
+}
+
+func TestRunNamedCanceledBeforeDispatch(t *testing.T) {
+	tasks := map[string]Task{
+		"invalid": nil,
+		"pending": func(context.Context) (any, error) {
+			t.Error("取消后仍执行了任务")
+			return nil, nil
+		},
+	}
+	for _, tc := range []struct {
+		timeout  time.Duration
+		wantErr  error
+		timedOut bool
+	}{
+		{time.Hour, context.Canceled, false},
+		{time.Millisecond, context.DeadlineExceeded, true},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			report, err := RunNamed(delayedErrContext{ctx}, tasks, WithTimeout(tc.timeout), WithCancelOnError())
+			pending, invalid := report.Results["pending"], report.Results["invalid"]
+			if len(report.Results) != len(tasks) || pending.Err != tc.wantErr || pending.TimedOut != tc.timedOut || pending.Started || pending.Duration != 0 {
+				t.Errorf("时限 %s，取消报告错误: %+v", tc.timeout, report)
+			}
+			if invalid.Err != ErrNilTask || invalid.Started || invalid.TimedOut || invalid.Duration != 0 {
+				t.Errorf("nil 任务状态错误: %+v", invalid)
+			}
+			if !errors.Is(err, tc.wantErr) || !errors.Is(err, ErrNilTask) || !strings.Contains(err.Error(), `"invalid"`) {
+				t.Fatalf("聚合错误丢失任务错误: %v", err)
+			}
+			if strings.Contains(err.Error(), `"pending"`) == tc.timedOut {
+				t.Errorf("只有父级取消应保留 pending 的具名错误: %v", err)
+			}
+		})
+	}
+}
+
+func TestRunTasksCanceledBeforeDispatchSkipsWorkerAllocation(t *testing.T) {
+	// 模拟入口校验后、派发前发生取消，避开公开入口构造具名错误的分配。
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	items := make([]namedTask, 512)
+	for i := range items {
+		items[i].fn = func(context.Context) (any, error) {
+			t.Error("取消后仍执行了任务")
+			return nil, nil
+		}
+	}
+	for _, deadline := range []time.Time{{}, time.Now().Add(time.Hour)} {
+		var results []Result
+		allocs := testing.AllocsPerRun(3, func() {
+			results = runTasks(ctx, items, 0, deadline, nil)
+		})
+		if allocs >= float64(len(items)) {
+			t.Errorf("取消后仍有逐项调度开销，%d 项分配 %.0f 次", len(items), allocs)
+		}
+		if len(results) != len(items) {
+			t.Fatalf("结果数量 = %d，期望 %d", len(results), len(items))
+		}
+		for _, r := range results {
+			if r.Err != context.Canceled || r.Started || r.TimedOut || r.Duration != 0 {
+				t.Fatalf("取消后的结果错误: %+v", r)
+			}
+		}
+	}
+}
+
+func TestRunTasksCancelDuringDirectDispatch(t *testing.T) {
+	for _, withTimeout := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			items := make([]namedTask, 32)
+			items[0].fn = func(context.Context) (any, error) {
+				cancel()
+				time.Sleep(5 * time.Millisecond)
+				return "已完成", nil
+			}
+			for i := 1; i < len(items); i++ {
+				items[i].fn = func(context.Context) (any, error) {
+					t.Error("取消后仍启动了其他任务")
+					return nil, nil
+				}
+			}
+			start := time.Now()
+			var deadline time.Time
+			if withTimeout {
+				deadline = start.Add(time.Second)
+			}
+			results := runTasks(delayedErrContext{ctx}, items, 0, deadline, nil)
+			if results[0].Value != "已完成" || results[0].Err != nil || results[0].TimedOut {
+				t.Fatalf("没有等待在途任务完成: %+v", results[0])
+			}
+			// 即使有整体超时，也不应等待未派发任务的完成通知。
+			if time.Since(start) >= time.Duration(len(items))*time.Millisecond {
+				t.Fatalf("取消后仍在派发或等待未启动任务，耗时 %s", time.Since(start))
+			}
+			for _, r := range results[1:] {
+				if r.Started || r.TimedOut || r.Err != context.Canceled {
+					t.Fatalf("取消后的结果错误: %+v", r)
+				}
+			}
+		})
+	}
+}
+
+func TestRunLimitedTasksStopDispatchAfterFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	failure := errors.New("首项失败")
+	items := make([]namedTask, 32)
+	items[0].fn = func(context.Context) (any, error) {
+		return "部分结果", failure
+	}
+	// 最后一项留作 nil，确保批量补齐时仍能区分无效任务。
+	for i := 1; i < len(items)-1; i++ {
+		items[i].fn = func(context.Context) (any, error) {
+			t.Error("首项失败后仍执行了任务")
+			return nil, nil
+		}
+	}
+	var signals atomic.Int32
+	results := runTasks(ctx, items, 1, time.Time{}, func() {
+		signals.Add(1)
+		cancel()
+	})
+	if signals.Load() != 1 || results[0].Err != failure || results[0].Value != "部分结果" || !results[0].Started {
+		t.Errorf("取消次数=%d，首项结果=%+v", signals.Load(), results[0])
+	}
+	for i := 1; i < len(items); i++ {
+		want := context.Canceled
+		if items[i].fn == nil {
+			want = ErrNilTask
+		}
+		if r := results[i]; r.Err != want || r.Started || r.TimedOut || r.Duration != 0 {
+			t.Errorf("未派发任务 %d 状态错误: %+v", i, r)
+		}
+	}
+}
+
 func TestRunNamedSkipsPendingTasksAfterCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

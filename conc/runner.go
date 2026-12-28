@@ -69,6 +69,17 @@ func (s *runState) finish(index int, result Result) {
 	s.Unlock()
 }
 
+func (s *runState) skipRemaining(items []namedTask, from int, err error) {
+	// 未派发的槽位只由调度方写入，快照在调度结束后才会读取。
+	for i := from; i < len(items); i++ {
+		s.tasks[i].result.Err = err
+		if items[i].fn == nil {
+			s.tasks[i].result.Err = ErrNilTask
+		}
+		s.tasks[i].finished = true
+	}
+}
+
 func (s *runState) snapshot(items []namedTask) []Result {
 	if s.deadline.IsZero() {
 		results := make([]Result, len(s.tasks))
@@ -112,6 +123,8 @@ func runTask(ctx context.Context, job taskJob, cancelOnError context.CancelFunc,
 		if result.Err == context.DeadlineExceeded && !state.deadline.IsZero() && !time.Now().Before(state.deadline) {
 			return
 		}
+		// 已观察到取消的任务只登记结果，不再重复发送取消信号。
+		cancelOnError = nil
 	case !state.deadline.IsZero() && !state.start(job.index):
 		// 截止时间可能先于 context 的超时通知到达。
 		return
@@ -138,8 +151,11 @@ func runTasks(ctx context.Context, items []namedTask, limit int, deadline time.T
 func runLimitedTasks(ctx context.Context, items []namedTask, limit int, cancelOnError context.CancelFunc, state *runState) {
 	jobs := make(chan taskJob)
 	var wg sync.WaitGroup
-	wg.Add(limit)
 	for range limit {
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for job := range jobs {
@@ -148,6 +164,10 @@ func runLimitedTasks(ctx context.Context, items []namedTask, limit int, cancelOn
 		}()
 	}
 	for index, item := range items {
+		if err := ctx.Err(); err != nil {
+			state.skipRemaining(items, index, err)
+			break
+		}
 		jobs <- taskJob{index: index, item: item}
 	}
 	close(jobs)
@@ -174,8 +194,18 @@ func runDirectTasks(ctx context.Context, items []namedTask, cancelOnError contex
 		}
 	}
 	for index, item := range items {
+		err := ctx.Err()
 		if done != nil && !time.Now().Before(state.deadline) {
 			return
+		}
+		if err != nil {
+			// 未派发的任务不会发出完成通知，两种等待方式都只计已派发项。
+			state.skipRemaining(items, index, err)
+			if done == nil {
+				wg.Add(index - len(items))
+			}
+			items = items[:index]
+			break
 		}
 		go run(taskJob{index: index, item: item})
 	}
@@ -194,6 +224,37 @@ func runDirectTasks(ctx context.Context, items []namedTask, cancelOnError contex
 			return
 		}
 	}
+}
+
+func collectSkipped(tasks map[string]Task, parentErr error, expired bool) (Report, error) {
+	report := Report{Results: make(map[string]Result, len(tasks))}
+	var taskErrors []error
+	if !expired {
+		taskErrors = make([]error, 0, len(tasks))
+	}
+	for name, fn := range tasks {
+		if expired && fn != nil {
+			report.Results[name] = Result{
+				Err:      context.DeadlineExceeded,
+				TimedOut: true,
+			}
+			continue
+		}
+		err := parentErr
+		if fn == nil {
+			err = ErrNilTask
+		}
+		report.Results[name] = Result{Err: err}
+		taskErrors = append(taskErrors, &taskError{
+			name: name,
+			err:  err,
+		})
+	}
+	// 只有有效任务超时才追加一次整体超时错误。
+	if len(taskErrors) < len(tasks) {
+		taskErrors = append(taskErrors, context.DeadlineExceeded)
+	}
+	return report, errors.Join(taskErrors...)
 }
 
 func collectResults(items []namedTask, results []Result) (Report, error) {
