@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -158,29 +159,31 @@ func runTasks(ctx context.Context, items []namedTask, limit int, deadline time.T
 }
 
 func runLimitedTasks(ctx context.Context, items []namedTask, limit int, cancelOnError context.CancelFunc, state *runState) {
-	jobs := make(chan taskJob)
+	n := uint64(len(items))
+	var next atomic.Uint64
 	var wg sync.WaitGroup
+	work := func() {
+		defer wg.Done()
+		for ctx.Err() == nil {
+			i := next.Add(1) - 1
+			if i >= n {
+				return
+			}
+			runTask(ctx, taskJob{index: int(i), item: items[i]}, cancelOnError, state)
+		}
+	}
 	for range limit {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || next.Load() >= n {
 			break
 		}
 		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for job := range jobs {
-				runTask(ctx, job, cancelOnError, state)
-			}
-		}()
+		go work()
 	}
-	for index, item := range items {
-		if err := ctx.Err(); err != nil {
-			state.skipRemaining(items, index, err)
-			break
-		}
-		jobs <- taskJob{index: index, item: item}
-	}
-	close(jobs)
 	wg.Wait()
+	// 已领取的任务由各 worker 登记，取消后只补齐未领取的连续尾部。
+	if i := next.Load(); i < n {
+		state.skipRemaining(items, int(i), ctx.Err())
+	}
 }
 
 func runDirectTasks(ctx context.Context, items []namedTask, cancelOnError context.CancelFunc, state *runState) {

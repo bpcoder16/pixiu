@@ -244,6 +244,11 @@ func TestRunNamedLimitsActiveTasks(t *testing.T) {
 	if err != nil || len(results) != 3 {
 		t.Fatalf("RunNamed = %v, %v", results, err)
 	}
+	for name, r := range results {
+		if !r.Started || r.Value != name {
+			t.Errorf("任务 %q 的结果错误: %+v", name, r)
+		}
+	}
 }
 
 // 用虚拟时钟控制派发期间检查取消状态的时机。
@@ -392,6 +397,35 @@ func TestRunLimitedTasksStopDispatchAfterFailure(t *testing.T) {
 			t.Errorf("未派发任务 %d 状态错误: %+v", i, r)
 		}
 	}
+}
+
+func TestRunLimitedTasksCancelWithWorkInFlight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		failure := errors.New("首项失败")
+		started := make(chan struct{})
+		items := []namedTask{
+			{fn: func(context.Context) (any, error) {
+				<-started
+				return nil, failure
+			}},
+			{fn: func(ctx context.Context) (any, error) {
+				close(started)
+				<-ctx.Done()
+				return "已完成", nil
+			}},
+			{fn: func(context.Context) (any, error) { return nil, nil }},
+			{},
+		}
+		results := runTasks(ctx, items, 2, time.Time{}, cancel)
+		if results[0].Err != failure || results[1].Value != "已完成" || results[1].Err != nil {
+			t.Fatalf("在途任务结果错误: %+v", results[:2])
+		}
+		if results[2].Started || results[2].Err != context.Canceled || results[3].Started || results[3].Err != ErrNilTask {
+			t.Fatalf("未领取的任务结果错误: %+v", results[2:])
+		}
+	})
 }
 
 func TestRunNamedSkipsPendingTasksAfterCancel(t *testing.T) {
