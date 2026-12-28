@@ -44,7 +44,8 @@
 // 设置 WithTimeout 后，逐项检查时限并直接启动任务，到期停止派发，不等待仍在执行的任务。
 // 快照前已完成的结果会保留。汇总全部任务的结果仍需时间，返回耗时可能超过设置的时限。
 // 已开始且不响应 context 取消的任务可能在返回后继续运行。
-// 未完成任务以 Result.TimedOut=true、Result.Err=context.DeadlineExceeded 标记，
+// nil 任务函数即使未派发也保留具名的 ErrNilTask，Started 和 TimedOut 均为 false。
+// 未完成的有效任务以 Result.TimedOut=true、Result.Err=context.DeadlineExceeded 标记，
 // Result.Started 区分是否已经启动；其 Result.Duration 为零。
 // 已完成任务的 Result.Duration 仅包含实际执行，Report.Duration 还包含调度与限流等待。
 // 未执行的任务以 Result.Started=false、Result.Duration=0 表示。

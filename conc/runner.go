@@ -69,7 +69,7 @@ func (s *runState) finish(index int, result Result) {
 	s.Unlock()
 }
 
-func (s *runState) snapshot() []Result {
+func (s *runState) snapshot(items []namedTask) []Result {
 	if s.deadline.IsZero() {
 		results := make([]Result, len(s.tasks))
 		for index, task := range s.tasks {
@@ -81,11 +81,19 @@ func (s *runState) snapshot() []Result {
 	defer s.Unlock()
 	results := make([]Result, len(s.tasks))
 	for index, task := range s.tasks {
-		if !task.finished {
-			results[index] = Result{Err: context.DeadlineExceeded, Started: task.result.Started, TimedOut: true}
-			continue
+		switch {
+		case task.finished:
+			results[index] = task.result
+		case items[index].fn == nil:
+			// 超时前未派发或尚未登记结果的 nil 任务也要保留 ErrNilTask。
+			results[index].Err = ErrNilTask
+		default:
+			results[index] = Result{
+				Err:      context.DeadlineExceeded,
+				Started:  task.result.Started,
+				TimedOut: true,
+			}
 		}
-		results[index] = task.result
 	}
 	// 超时后尚未返回的任务不会修改快照，也不应让其值留在后台任务中。
 	s.closed = true
@@ -123,7 +131,7 @@ func runTasks(ctx context.Context, items []namedTask, limit int, deadline time.T
 	} else {
 		runDirectTasks(ctx, items, cancelOnError, state)
 	}
-	return state.snapshot()
+	return state.snapshot(items)
 }
 
 func runLimitedTasks(ctx context.Context, items []namedTask, limit int, cancelOnError context.CancelFunc, state *runState) {

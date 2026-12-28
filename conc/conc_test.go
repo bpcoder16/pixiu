@@ -518,6 +518,43 @@ func TestRunNamedTimeoutKeepsUnstartedNames(t *testing.T) {
 	}
 }
 
+func TestRunNamedTimeoutKeepsNilTask(t *testing.T) {
+	report, err := RunNamed(t.Context(), map[string]Task{
+		"invalid": nil,
+	}, WithTimeout(time.Nanosecond))
+	r := report.Results["invalid"]
+	if r.Err != ErrNilTask || r.Started || r.TimedOut || r.Duration != 0 || r.Value != nil {
+		t.Errorf("nil 任务状态错误: %+v", r)
+	}
+	if !errors.Is(err, ErrNilTask) || !strings.Contains(err.Error(), `"invalid"`) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("只有 nil 任务时应只保留具名错误: %v", err)
+	}
+}
+
+func TestRunStateSnapshotDistinguishesNilTaskFromTimeout(t *testing.T) {
+	// 模拟任务已经派发，但执行协程尚未登记结果就取得了超时快照。
+	items := []namedTask{
+		{name: "invalid"},
+		{name: "pending", fn: func(context.Context) (any, error) { return nil, nil }},
+	}
+	state := &runState{
+		tasks:    make([]taskState, len(items)),
+		deadline: time.Now().Add(-time.Second),
+	}
+	report, err := collectResults(items, state.snapshot(items))
+	invalid := report.Results["invalid"]
+	if invalid.Err != ErrNilTask || invalid.Started || invalid.TimedOut || invalid.Duration != 0 {
+		t.Errorf("未登记的 nil 任务状态错误: %+v", invalid)
+	}
+	pending := report.Results["pending"]
+	if pending.Err != context.DeadlineExceeded || pending.Started || !pending.TimedOut || pending.Duration != 0 {
+		t.Errorf("未启动的有效任务状态错误: %+v", pending)
+	}
+	if !errors.Is(err, ErrNilTask) || !strings.Contains(err.Error(), `"invalid"`) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("应同时保留具名的 nil 任务错误和整体超时: %v", err)
+	}
+}
+
 func TestRunTaskOverallTimeoutBeforeStart(t *testing.T) {
 	// 模拟已派发的任务在执行前到期，分别覆盖 context 尚未通知和已通知两种情况。
 	deadline := time.Now().Add(-time.Second)
@@ -538,7 +575,7 @@ func TestRunTaskOverallTimeoutBeforeStart(t *testing.T) {
 	for i, ctx := range []context.Context{context.Background(), expired} {
 		runTask(ctx, taskJob{index: i, item: items[i]}, nil, state)
 	}
-	report, err := collectResults(items, state.snapshot())
+	report, err := collectResults(items, state.snapshot(items))
 	for _, item := range items {
 		r := report.Results[item.name]
 		if r.Started || !r.TimedOut || r.Duration != 0 || r.Err != context.DeadlineExceeded {
@@ -579,6 +616,12 @@ func TestRunNamedDeadlineExceededBeforeOverallTimeout(t *testing.T) {
 func TestRunTasksExpiredDeadlineSkipsWorkerAllocation(t *testing.T) {
 	// 直接传入已过期的截止时间，避免用机器负载敏感的短时限判断是否预建了全部协程。
 	items := make([]namedTask, 512)
+	for i := range items {
+		items[i].fn = func(context.Context) (any, error) {
+			t.Error("截止后仍执行了任务")
+			return nil, nil
+		}
+	}
 	deadline := time.Now().Add(-time.Second)
 	var results []Result
 	allocs := testing.AllocsPerRun(3, func() {
@@ -605,7 +648,8 @@ func TestRunStateSnapshotKeepsResultFinishedAfterDeadline(t *testing.T) {
 		deadline: time.Now().Add(-time.Second),
 	}
 	state.finish(0, Result{Value: "已拿到的结果", Err: lateErr, Started: true, Duration: time.Millisecond})
-	report, err := collectResults([]namedTask{{name: "late"}}, state.snapshot())
+	items := []namedTask{{name: "late"}}
+	report, err := collectResults(items, state.snapshot(items))
 	result := report.Results["late"]
 	if !errors.Is(err, lateErr) || !errors.Is(result.Err, lateErr) || result.Value != "已拿到的结果" || !result.Started || result.TimedOut || result.Duration != time.Millisecond {
 		t.Fatalf("截止时间后已写入的结果未保留: %+v, 错误=%v", report, err)
