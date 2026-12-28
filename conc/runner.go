@@ -118,10 +118,11 @@ func runTask(ctx context.Context, job taskJob, cancelOnError context.CancelFunc,
 	default:
 		result = callTask(ctx, job.item)
 	}
+	// 取消传播期间可能取得超时快照，先登记结果以保留触发取消的原始错误和返回值。
+	state.finish(job.index, result)
 	if result.Err != nil && cancelOnError != nil {
 		cancelOnError()
 	}
-	state.finish(job.index, result)
 }
 
 func runTasks(ctx context.Context, items []namedTask, limit int, deadline time.Time, cancelOnError context.CancelFunc) []Result {

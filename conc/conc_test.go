@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -810,6 +811,36 @@ func TestRunNamedTimeoutPreservesParentCancelWait(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("任务返回后 RunNamed 未结束")
 	}
+}
+
+func TestRunTasksTimeoutDuringFailureCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		failure := errors.New("任务失败")
+		items := []namedTask{{
+			name: "failed",
+			fn: func(context.Context) (any, error) {
+				time.Sleep(time.Millisecond)
+				return "部分结果", failure
+			},
+		}}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		release := make(chan struct{})
+		defer close(release)
+		// 取消信号已发出，但取消函数尚未返回，此时整体时限到达并取得快照。
+		results := runTasks(ctx, items, 0, time.Now().Add(time.Second), func() {
+			cancel()
+			<-release
+		})
+		report, err := collectResults(items, results)
+		r := report.Results["failed"]
+		if ctx.Err() != context.Canceled || !r.Started || r.TimedOut || r.Duration != time.Millisecond {
+			t.Errorf("取消期间的任务状态错误: ctx=%v, result=%+v", ctx.Err(), r)
+		}
+		if r.Value != "部分结果" || r.Err != failure || !errors.Is(err, failure) || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("已返回的失败结果被整体超时覆盖: result=%+v, err=%v", r, err)
+		}
+	})
 }
 
 func TestRunNamedTimeoutAfterFailFastCancellation(t *testing.T) {
