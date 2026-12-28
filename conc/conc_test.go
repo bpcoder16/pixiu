@@ -122,6 +122,23 @@ func TestRunNamedSeparatesTotalAndTaskDuration(t *testing.T) {
 	}
 }
 
+func TestRunNamedLimitOneRunsInCaller(t *testing.T) {
+	// panic 堆栈只包含当前 goroutine 的调用链，可验证任务由 RunNamed 同步调用。
+	task := func(context.Context) (any, error) { panic("失败") }
+	for _, tasks := range []map[string]Task{
+		{"a": task},
+		{"a": task, "b": task},
+	} {
+		report, _ := RunNamed(t.Context(), tasks, WithLimit(1))
+		for name := range tasks {
+			p, ok := report.Results[name].Err.(*PanicError)
+			if !ok || !strings.Contains(string(p.Stack), ".RunNamed(") {
+				t.Errorf("%d 项任务中，任务 %q 未在调用方执行或未捕获 panic", len(tasks), name)
+			}
+		}
+	}
+}
+
 func TestRunNamedDirectScheduling(t *testing.T) {
 	for _, tc := range []struct {
 		name string

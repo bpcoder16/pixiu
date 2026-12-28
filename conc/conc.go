@@ -17,7 +17,7 @@ var (
 
 // Task 是一次调用内的同步任务；返回快照前收集到的返回值和错误会一并保留。
 // 任务及其同步调用的函数不得调用 runtime.Goexit，包括内部使用它的 testing.T.Fatal/FailNow。
-// 任务失败应返回错误；Goexit 会终止工作协程，不属于可恢复的 panic。
+// 任务失败应返回错误；Goexit 会终止执行任务的 goroutine，不属于可恢复的 panic。
 type Task func(context.Context) (any, error)
 
 // Result 保存一个任务返回的值、错误和实际执行耗时。
@@ -62,6 +62,7 @@ type options struct {
 type Option func(*options)
 
 // WithLimit 限制本次调用同时执行的任务数；n 必须大于零，且不能与 WithTimeout 同时使用。
+// n 为 1 时在调用方 goroutine 中串行执行，任务顺序不保证。
 func WithLimit(n int) Option {
 	return func(o *options) {
 		o.limit = n

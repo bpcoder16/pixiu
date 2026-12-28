@@ -140,9 +140,18 @@ func runTask(ctx context.Context, job taskJob, cancelOnError context.CancelFunc,
 
 func runTasks(ctx context.Context, items []namedTask, limit int, deadline time.Time, cancelOnError context.CancelFunc) []Result {
 	state := &runState{tasks: make([]taskState, len(items)), deadline: deadline}
-	if limit > 0 && limit < len(items) {
+	switch {
+	case limit == 1:
+		for index, item := range items {
+			if err := ctx.Err(); err != nil {
+				state.skipRemaining(items, index, err)
+				break
+			}
+			runTask(ctx, taskJob{index: index, item: item}, cancelOnError, state)
+		}
+	case limit > 1 && limit < len(items):
 		runLimitedTasks(ctx, items, limit, cancelOnError, state)
-	} else {
+	default:
 		runDirectTasks(ctx, items, cancelOnError, state)
 	}
 	return state.snapshot(items)
