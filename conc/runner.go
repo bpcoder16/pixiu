@@ -125,7 +125,8 @@ func runTask(ctx context.Context, job taskJob, cancelOnError context.CancelFunc,
 	}
 	// 取消传播期间可能取得超时快照，先登记结果以保留触发取消的原始错误和返回值。
 	state.finish(job.index, result)
-	if result.Err != nil && cancelOnError != nil {
+	// 到期后由 context 发出超时通知，避免迟到的失败将原因改为 Canceled。
+	if result.Err != nil && cancelOnError != nil && (state.deadline.IsZero() || time.Now().Before(state.deadline)) {
 		cancelOnError()
 	}
 }
@@ -199,7 +200,8 @@ func runDirectTasks(ctx context.Context, items []namedTask, cancelOnError contex
 	for index, item := range items {
 		err := ctx.Err()
 		if done != nil && !time.Now().Before(state.deadline) {
-			return
+			items = items[:index]
+			break
 		}
 		if err != nil {
 			// 未派发的任务不会发出完成通知，两种等待方式都只计已派发项。
@@ -217,13 +219,24 @@ func runDirectTasks(ctx context.Context, items []namedTask, cancelOnError contex
 		return
 	}
 
-	// 父 context 或失败取消只通知任务，不能提前结束整体等待。
-	timer := time.NewTimer(time.Until(state.deadline))
-	defer timer.Stop()
-	for range items {
+	// 整体超时以任务收到的通知为准，避免独立计时器先返回并触发主动取消。
+	canceled := ctx.Done()
+	var timeout <-chan time.Time
+	for pending := len(items); pending > 0; {
 		select {
 		case <-done:
-		case <-timer.C:
+			pending--
+		case <-canceled:
+			// 父级或失败提前取消时，仍须等待在途任务，最长等到整体截止时间。
+			remaining := time.Until(state.deadline)
+			if remaining <= 0 {
+				return
+			}
+			canceled = nil
+			timer := time.NewTimer(remaining)
+			defer timer.Stop()
+			timeout = timer.C
+		case <-timeout:
 			return
 		}
 	}

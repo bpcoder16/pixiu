@@ -987,6 +987,28 @@ func TestRunNamedTimeoutDoesNotFormatTaskError(t *testing.T) {
 	}
 }
 
+func TestRunNamedTimeoutSignalsDeadlineExceeded(t *testing.T) {
+	for _, failFast := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			opts := []Option{WithTimeout(time.Second)}
+			if failFast {
+				opts = append(opts, WithCancelOnError())
+			}
+			observed := make(chan error, 1)
+			_, err := RunNamed(t.Context(), map[string]Task{
+				"wait": func(ctx context.Context) (any, error) {
+					<-ctx.Done()
+					observed <- ctx.Err()
+					return nil, ctx.Err()
+				},
+			}, opts...)
+			if got := <-observed; got != context.DeadlineExceeded || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("失败取消=%t，任务收到 %v，汇总错误 %v", failFast, got, err)
+			}
+		})
+	}
+}
+
 func TestRunNamedTimeoutPreservesParentCancelWait(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
