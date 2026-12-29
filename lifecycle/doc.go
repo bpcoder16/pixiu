@@ -19,9 +19,9 @@
 //
 // 日志关闭函数先登记，因此在其他资源关闭后才执行。共享资源只登记一次；
 // 模块不需要依赖 lifecycle，也不应自行注册到全局关闭列表。
-// 回调在独立 goroutine 执行，Close 在整体期限内逐个等待；超时返回 ErrCloseTimeout，
-// 同时保留 context.DeadlineExceeded 和已完成错误，不再发起后续回收。迟到回调可能继续运行。
-// 调用方须在回收超时后立即退出进程；库不调用 os.Exit。重复 Close 共用首次结果与期限。
+// 回调在独立 goroutine 执行，不得调用 runtime.Goexit；Close 在整体期限内逐个等待；
+// 超时返回 ErrCloseTimeout，同时保留 context.DeadlineExceeded 和已完成错误，不再发起后续回收。
+// 迟到回调可能继续运行。调用方须在回收超时后立即退出进程；库不调用 os.Exit。重复 Close 共用首次结果与期限。
 // 自定义示例（需导入 time）：
 //
 //	stack, err := lifecycle.New(15 * time.Second)

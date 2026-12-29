@@ -12,44 +12,61 @@ import (
 )
 
 func TestCloseSharesDeadlineAndFreezesResult(t *testing.T) {
-	stack, err := New(60 * time.Millisecond)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var skipped atomic.Bool
-	release, finished := make(chan struct{}), make(chan struct{})
-	finish := sync.OnceFunc(func() { close(release) })
-	defer finish()
-	want := errors.New("已完成的关闭失败")
-	_ = stack.Register(func() error {
-		skipped.Store(true)
-		return nil
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = 60 * time.Millisecond
+		const firstDuration = 20 * time.Millisecond
+		stack, err := New(timeout)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var skipped bool
+		var secondStarted time.Time
+		release := make(chan struct{})
+		finish := sync.OnceFunc(func() { close(release) })
+		defer finish()
+		want := errors.New("已完成的关闭失败")
+		late := errors.New("迟到错误")
+		if err := stack.Register(func() error {
+			skipped = true
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := stack.Register(func() error {
+			secondStarted = time.Now()
+			<-release
+			return late
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := stack.Register(func() error {
+			time.Sleep(firstDuration)
+			return want
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		started := time.Now()
+		err = stack.Close()
+		synctest.Wait()
+		if elapsed := time.Since(started); elapsed != timeout {
+			t.Fatalf("总回收耗时 %s，期望 %s", elapsed, timeout)
+		}
+		if waited := time.Since(secondStarted); waited != timeout-firstDuration {
+			t.Fatalf("第二个回调等待了 %s，期望 %s", waited, timeout-firstDuration)
+		}
+		if !errors.Is(err, ErrCloseTimeout) || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, want) {
+			t.Fatalf("关闭结果丢失期限或已完成错误: %v", err)
+		}
+		if skipped || stack.Close() != err {
+			t.Fatal("超时后继续关闭或重复调用改变了结果")
+		}
+		finish()
+		synctest.Wait()
+		if stack.Close() != err || errors.Is(err, late) {
+			t.Fatal("迟到回调改变了已发布的超时结果")
+		}
 	})
-	_ = stack.Register(func() error {
-		defer close(finished)
-		<-release
-		return errors.New("迟到错误")
-	})
-	_ = stack.Register(func() error {
-		time.Sleep(20 * time.Millisecond)
-		return want
-	})
-	started := time.Now()
-	err = stack.Close()
-	if !errors.Is(err, ErrCloseTimeout) || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, want) {
-		t.Fatalf("关闭结果丢失期限或已完成错误: %v", err)
-	}
-	if elapsed := time.Since(started); elapsed < 60*time.Millisecond || elapsed > time.Second {
-		t.Fatalf("总期限未生效: %v", elapsed)
-	}
-	if skipped.Load() || stack.Close() != err {
-		t.Fatal("超时后继续关闭或重复调用改变了结果")
-	}
-	finish()
-	<-finished
-	if stack.Close() != err {
-		t.Fatal("迟到回调覆盖了已发布的超时结果")
-	}
 }
 
 func TestNewCloseTimeout(t *testing.T) {
@@ -59,6 +76,21 @@ func TestNewCloseTimeout(t *testing.T) {
 	s, err := New(0)
 	if err != nil || s.closeTimeout != 30*time.Second {
 		t.Fatalf("默认期限应为 30 秒: %+v, %v", s, err)
+	}
+}
+
+func TestEmptyStackCloseWithShortTimeout(t *testing.T) {
+	stack, err := New(time.Nanosecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := stack.Close(); err != nil {
+			t.Fatalf("空栈关闭应返回 nil，得到 %v", err)
+		}
+	}
+	if err := stack.Register(func() error { return nil }); !errors.Is(err, ErrClosed) {
+		t.Fatalf("空栈关闭后登记应返回 ErrClosed，得到 %v", err)
 	}
 }
 
@@ -165,5 +197,81 @@ func TestCloseTimeoutDoesNotFormatPanicValue(t *testing.T) {
 	finish()
 	if !strings.Contains(err.Error(), "lifecycle: close panic: 阻塞的 panic 文本") {
 		t.Fatalf("汇总错误丢失 panic 信息: %v", err)
+	}
+}
+
+func TestLastCloserCompletedAtDeadlineDoesNotReportTimeout(t *testing.T) {
+	want := errors.New("最后一个关闭函数失败")
+	synctest.Test(t, func(t *testing.T) {
+		stack, err := New(50 * time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := stack.Register(func() error {
+			time.Sleep(50*time.Millisecond - time.Nanosecond)
+			return want
+		}); err != nil {
+			t.Fatal(err)
+		}
+		err = stack.Close()
+		if !errors.Is(err, want) || errors.Is(err, ErrCloseTimeout) || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("期限前完成的最后关闭函数返回异常错误: %v", err)
+		}
+	})
+	for range 64 {
+		synctest.Test(t, func(t *testing.T) {
+			stack, err := New(50 * time.Millisecond)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := stack.Register(func() error {
+				time.Sleep(50 * time.Millisecond)
+				return want
+			}); err != nil {
+				t.Fatal(err)
+			}
+			err = stack.Close()
+			if errors.Is(err, want) {
+				if errors.Is(err, ErrCloseTimeout) || errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("全部关闭函数已完成却误报超时: %v", err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrCloseTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("未收集最后结果时应返回超时错误: %v", err)
+			}
+		})
+	}
+}
+
+func TestExpiredDeadlineStopsBeforeNextCloser(t *testing.T) {
+	firstErr := errors.New("首个关闭函数失败")
+	for range 64 {
+		synctest.Test(t, func(t *testing.T) {
+			stack, err := New(50 * time.Millisecond)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var nextStarted atomic.Bool
+			if err := stack.Register(func() error {
+				nextStarted.Store(true)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := stack.Register(func() error {
+				time.Sleep(50 * time.Millisecond)
+				return firstErr
+			}); err != nil {
+				t.Fatal(err)
+			}
+			err = stack.Close()
+			if nextStarted.Load() {
+				t.Fatalf("截止时刻后仍启动了下一个关闭函数，err=%v", err)
+			}
+			if !errors.Is(err, ErrCloseTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("截止时刻未返回超时错误: %v", err)
+			}
+		})
 	}
 }

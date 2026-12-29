@@ -64,7 +64,7 @@ func (s *Stack) Register(closeFunc func() error) error {
 }
 
 // Close 逆序执行全部关闭函数并汇总错误；后续调用等待并返回已收集的错误。
-// 关闭函数不得递归调用同一个 Stack 的 Close。
+// 关闭函数不得递归调用同一个 Stack 的 Close，也不得调用 runtime.Goexit。
 // 关闭函数 panic 时继续执行其余关闭函数，随后向首次调用者传播第一个 panic。
 // 后续调用返回包含 panic 信息及关闭错误的汇总结果。
 // 超时停止发起后续关闭；正在执行的回调可能继续运行，调用方须随后退出进程。
@@ -81,38 +81,42 @@ func (s *Stack) Close() (err error) {
 	closers := s.closers
 	s.closers = nil
 	s.mu.Unlock()
+	if len(closers) == 0 {
+		close(done)
+		return nil
+	}
 	timeout := s.closeTimeout
 	if timeout == 0 {
 		timeout = defaultCloseTimeout
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 
 	var errs []error
 	var firstPanic any
 	// 在传播 panic 前发布汇总结果，放行其他等待 Close 的调用。
 	defer func() {
 		result := errors.Join(errs...)
-		s.mu.Lock()
 		s.err = result
 		close(done)
-		s.mu.Unlock()
 		err = result
 		if firstPanic != nil {
 			panic(firstPanic)
 		}
 	}()
+	type result struct {
+		err        error
+		panicValue any
+	}
+	// 回调逐个执行，只有收到结果才启动下一个；一个缓冲位足以接收超时后的迟到结果。
+	completed := make(chan result, 1)
 	for _, closer := range slices.Backward(closers) {
-		if ctx.Err() != nil {
-			errs = append(errs, ErrCloseTimeout, ctx.Err())
+		select {
+		case <-timer.C:
+			errs = append(errs, ErrCloseTimeout, context.DeadlineExceeded)
 			return nil
+		default:
 		}
-		type result struct {
-			err        error
-			panicValue any
-		}
-		// 缓冲允许超时后迟到的回调结束，不把调用方重新绑回无限等待。
-		completed := make(chan result, 1)
 		go func() {
 			closeErr, recovered := callCloser(closer)
 			completed <- result{
@@ -123,8 +127,8 @@ func (s *Stack) Close() (err error) {
 		var r result
 		select {
 		case r = <-completed:
-		case <-ctx.Done():
-			errs = append(errs, ErrCloseTimeout, ctx.Err())
+		case <-timer.C:
+			errs = append(errs, ErrCloseTimeout, context.DeadlineExceeded)
 			return nil
 		}
 		closeErr, recovered := r.err, r.panicValue
@@ -136,9 +140,6 @@ func (s *Stack) Close() (err error) {
 		} else if closeErr != nil {
 			errs = append(errs, closeErr)
 		}
-	}
-	if ctx.Err() != nil {
-		errs = append(errs, ErrCloseTimeout, ctx.Err())
 	}
 	return nil
 }
