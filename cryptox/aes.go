@@ -3,10 +3,11 @@ package cryptox
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"math"
 )
 
-// GCM 每条消息的限制，与标准库 Seal 的检查一致；用 uint64 避免 32 位平台溢出。
-const maxGCMPlaintext uint64 = ((1 << 32) - 2) * aes.BlockSize
+// 除 GCM 单条消息上限外，密文长度还须能用 int 表示，包括 12 字节 nonce 和 16 字节标签。
+const maxGCMPlaintext uint64 = min(((1<<32)-2)*aes.BlockSize, math.MaxInt-12-16)
 
 // AESGCM 使用标准库 AES-GCM 和随机 nonce，可并发复用；零值不可用。
 type AESGCM struct {
@@ -29,6 +30,7 @@ func NewAESGCM(key []byte) (*AESGCM, error) {
 
 // Encrypt 返回 nonce(12) || ciphertext || tag(16)，不修改输入。
 // aad 被认证但不被加密或保存；解密时须提供相同字节。允许空 plaintext 和 aad。
+// 明文超过 GCM 上限或密文长度超出 int 范围时返回 ErrTooLarge。
 func (c *AESGCM) Encrypt(plaintext, aad []byte) ([]byte, error) {
 	if c == nil || c.aead == nil {
 		return nil, ErrUninitialized
