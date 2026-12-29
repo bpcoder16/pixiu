@@ -66,5 +66,17 @@ func (c *AESGCM) DecryptToken(token, purpose string) ([]byte, error) {
 	if err != nil {
 		return nil, ErrDecrypt
 	}
-	return c.Decrypt(encrypted, []byte(tokenAADPrefix+purpose))
+	if len(encrypted) < c.aead.Overhead() {
+		return nil, ErrDecrypt
+	}
+	// encrypted 为本函数独占解码缓冲，原地解密避免二次分配；失败时丢弃缓冲不泄露内容。
+	plaintext, err := c.aead.Open(encrypted[:0], nil, encrypted, []byte(tokenAADPrefix+purpose))
+	if err != nil {
+		return nil, ErrDecrypt
+	}
+	if len(plaintext) == 0 {
+		return nil, nil
+	}
+	// 截断容量为实际明文长度，避免调用方 append 覆写或触及尾部残留字节。
+	return plaintext[:len(plaintext):len(plaintext)], nil
 }

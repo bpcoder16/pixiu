@@ -318,3 +318,56 @@ func TestConcurrentReuse(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestDecryptTokenInPlaceBuffer(t *testing.T) {
+	c, err := NewAESGCM(bytes.Repeat([]byte{5}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const purpose = "share-download"
+	// 空明文应返回 nil，与 Decrypt 保持一致，不保留解码缓冲区的底层引用。
+	emptyToken, err := c.EncryptToken(nil, purpose)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyGot, err := c.DecryptToken(emptyToken, purpose)
+	if err != nil || emptyGot != nil {
+		t.Fatalf("空明文 DecryptToken = (%#v, %v)，期望 (nil, nil)", emptyGot, err)
+	}
+
+	// 非空明文复用解码缓冲区时应截断容量，防止调用方 append 触及尾部残留字节。
+	for _, n := range []int{1, 64, 256} {
+		plain := bytes.Repeat([]byte{'a'}, n)
+		token, err := c.EncryptToken(plain, purpose)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.DecryptToken(token, purpose)
+		if err != nil || !bytes.Equal(got, plain) {
+			t.Fatalf("DecryptToken(%d) = (%x, %v)", n, got, err)
+		}
+		if cap(got) != len(got) {
+			t.Fatalf("DecryptToken(%d) cap = %d，期望等于 len = %d", n, cap(got), len(got))
+		}
+		_ = append(got, '!')
+		again, err := c.DecryptToken(token, purpose)
+		if err != nil || !bytes.Equal(again, plain) {
+			t.Fatalf("重复 DecryptToken(%d) 失败: %v", n, err)
+		}
+	}
+
+	// 有效 token 解密复用解码缓冲，稳态仅分配解码缓冲与 AAD 共 2 次。
+	token256, err := c.EncryptToken(bytes.Repeat([]byte{'x'}, 256), purpose)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allocs := testing.AllocsPerRun(20, func() {
+		got, err := c.DecryptToken(token256, purpose)
+		if err != nil || len(got) != 256 {
+			t.Fatalf("DecryptToken(256) = (len=%d, %v)", len(got), err)
+		}
+	})
+	if allocs > 2 {
+		t.Fatalf("DecryptToken(256) 分配 %.0f 次，期望不超过 2 次", allocs)
+	}
+}
