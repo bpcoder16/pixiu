@@ -42,12 +42,25 @@ func LoggerFromContext(ctx context.Context) Logger {
 	return Default()
 }
 
+func outputWithContext(ctx context.Context, level Level, callDepth int, msg string, fields []Field) {
+	l := LoggerFromContext(ctx)
+	if _, ok := l.(noopLogger); ok {
+		return
+	}
+	if core, ok := l.(*coreLogger); ok {
+		core.Output(ctx, level, callDepth+1, msg, fields...)
+		return
+	}
+	// 自定义 Logger 传入独立切片，避免接口调用导致调用方的变参数组逃逸。
+	l.Output(ctx, level, callDepth+1, msg, slices.Clone(fields)...)
+}
+
 func Debug(ctx context.Context, msg string, fields ...Field) {
-	LoggerFromContext(ctx).Output(ctx, DebugLevel, 1, msg, fields...)
+	outputWithContext(ctx, DebugLevel, 1, msg, fields)
 }
 
 func Info(ctx context.Context, msg string, fields ...Field) {
-	LoggerFromContext(ctx).Output(ctx, InfoLevel, 1, msg, fields...)
+	outputWithContext(ctx, InfoLevel, 1, msg, fields)
 }
 
 // InfoDuration 与 Info 相同，ctx 已启用计时时追加下游、自身和总耗时。
@@ -81,20 +94,20 @@ func InfoDuration(ctx context.Context, msg string, fields ...Field) {
 }
 
 func Warn(ctx context.Context, msg string, fields ...Field) {
-	LoggerFromContext(ctx).Output(ctx, WarnLevel, 1, msg, fields...)
+	outputWithContext(ctx, WarnLevel, 1, msg, fields)
 }
 
 func Error(ctx context.Context, msg string, fields ...Field) {
-	LoggerFromContext(ctx).Output(ctx, ErrorLevel, 1, msg, fields...)
+	outputWithContext(ctx, ErrorLevel, 1, msg, fields)
 }
 
 func Fatal(ctx context.Context, msg string, fields ...Field) {
-	LoggerFromContext(ctx).Output(ctx, FatalLevel, 1, msg, fields...)
+	outputWithContext(ctx, FatalLevel, 1, msg, fields)
 }
 
 // Output 按 ctx 选择 Logger 并输出；callDepth 为 0 时 caller 指向直接调用者。
 func Output(ctx context.Context, level Level, callDepth int, msg string, fields ...Field) {
-	LoggerFromContext(ctx).Output(ctx, level, callDepth+1, msg, fields...)
+	outputWithContext(ctx, level, callDepth+1, msg, fields)
 }
 
 // DebugEnabled 报告 ctx 选中的 Logger 是否输出 Debug,超热路径守卫用:

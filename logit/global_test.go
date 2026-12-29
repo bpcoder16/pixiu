@@ -245,6 +245,189 @@ func TestInfoDurationCustomLoggerControlsFiltering(t *testing.T) {
 	}
 }
 
+type facadeCaptureLogger struct {
+	logit.Logger
+	level  logit.Level
+	caller string
+	fields []logit.Field
+}
+
+func (l *facadeCaptureLogger) Output(ctx context.Context, level logit.Level, callDepth int, msg string, fields ...logit.Field) {
+	l.level = level
+	l.caller = logit.CallerPath(callDepth + 1)
+	l.fields = fields
+	if l.Logger != nil {
+		l.Logger.Output(ctx, level, callDepth+1, msg, fields...)
+	}
+}
+
+type enabledFacadeCall struct {
+	name  string
+	level logit.Level
+	call  func()
+}
+
+func enabledFacadeCalls(ctx context.Context) []enabledFacadeCall {
+	return []enabledFacadeCall{
+		{
+			name:  "Debug",
+			level: logit.DebugLevel,
+			call: func() {
+				logit.Debug(ctx, "msg", logit.Int("uid", 42), logit.Str("route", "/orders"), logit.Bool("ok", true))
+			},
+		},
+		{
+			name:  "Info",
+			level: logit.InfoLevel,
+			call: func() {
+				logit.Info(ctx, "msg", logit.Int("uid", 42), logit.Str("route", "/orders"), logit.Bool("ok", true))
+			},
+		},
+		{
+			name:  "Warn",
+			level: logit.WarnLevel,
+			call: func() {
+				logit.Warn(ctx, "msg", logit.Int("uid", 42), logit.Str("route", "/orders"), logit.Bool("ok", true))
+			},
+		},
+		{
+			name:  "Error",
+			level: logit.ErrorLevel,
+			call: func() {
+				logit.Error(ctx, "msg", logit.Int("uid", 42), logit.Str("route", "/orders"), logit.Bool("ok", true))
+			},
+		},
+		{
+			name:  "Fatal",
+			level: logit.FatalLevel,
+			call: func() {
+				logit.Fatal(ctx, "msg", logit.Int("uid", 42), logit.Str("route", "/orders"), logit.Bool("ok", true))
+			},
+		},
+		{
+			name:  "Output",
+			level: logit.InfoLevel,
+			call: func() {
+				logit.Output(ctx, logit.InfoLevel, 0, "msg", logit.Int("uid", 42), logit.Str("route", "/orders"), logit.Bool("ok", true))
+			},
+		},
+	}
+}
+
+func TestFacadeEnabledFields(t *testing.T) {
+	var buf bytes.Buffer
+	old := logit.Default()
+	t.Cleanup(func() { logit.SetDefault(old) })
+	logit.SetDefault(logit.MustNew(logit.OptWriter(logit.NewWriter(&buf)), logit.OptNoExit()))
+
+	for _, tc := range enabledFacadeCalls(t.Context()) {
+		t.Run(tc.name, func(t *testing.T) {
+			buf.Reset()
+			tc.call()
+			got := buf.String()
+			if !strings.HasPrefix(got, tc.level.String()+": ") || !strings.HasSuffix(got, " uid=[42] route=[/orders] ok=[true] msg=[msg]\n") {
+				t.Errorf("%s 输出的级别或字段不正确: %q", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestFacadeFieldsDoNotEscape(t *testing.T) {
+	old := logit.Default()
+	t.Cleanup(func() { logit.SetDefault(old) })
+
+	ctx := context.Background()
+	var buf bytes.Buffer
+	disabled := logit.MustNew(logit.OptWriter(logit.NewWriter(&buf)), logit.OptMinLevel(logit.ErrorLevel))
+	logit.SetDefault(disabled)
+	lazy := logit.Defer("lazy", func() logit.Field {
+		t.Fatal("禁用级别不应执行 Defer")
+		return logit.Field{}
+	})
+	for _, tc := range []struct {
+		name string
+		call func()
+	}{
+		{
+			name: "Debug",
+			call: func() {
+				logit.Debug(ctx, "skip", logit.Int("uid", 42), lazy)
+			},
+		},
+		{
+			name: "Info",
+			call: func() {
+				logit.Info(ctx, "skip", logit.Int("uid", 42), lazy)
+			},
+		},
+		{
+			name: "Warn",
+			call: func() {
+				logit.Warn(ctx, "skip", logit.Int("uid", 42), lazy)
+			},
+		},
+		{
+			name: "Output",
+			call: func() {
+				logit.Output(ctx, logit.InfoLevel, 0, "skip", logit.Int("uid", 42), lazy)
+			},
+		},
+	} {
+		t.Run("disabled/"+tc.name, func(t *testing.T) {
+			if got := testing.AllocsPerRun(100, tc.call); got != 0 {
+				t.Errorf("%s 禁用级别分配 %v 次，期望 0 次", tc.name, got)
+			}
+		})
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("禁用级别不应有输出: %q", buf.String())
+	}
+}
+
+func TestFacadeCustomLoggerIsolationAndCaller(t *testing.T) {
+	var buf bytes.Buffer
+	custom := &facadeCaptureLogger{
+		Logger: logit.MustNew(
+			logit.OptWriter(logit.NewWriter(&buf)),
+			logit.OptCaller(true),
+			logit.OptNoExit(),
+		),
+	}
+	old := logit.Default()
+	logit.SetDefault(custom)
+	t.Cleanup(func() { logit.SetDefault(old) })
+
+	ctx := context.Background()
+	fields := []logit.Field{logit.Str("route", "/orders")}
+	_, _, infoLine, _ := runtime.Caller(0)
+	logit.Info(ctx, "custom info", fields...)
+	fields[0] = logit.Str("other", "/changed")
+
+	if len(custom.fields) != 1 || custom.fields[0] != logit.Str("route", "/orders") || custom.level != logit.InfoLevel {
+		t.Fatalf("自定义 Logger 收到字段异常或受调用方后续修改影响: level=%v fields=%v", custom.level, custom.fields)
+	}
+	wantInfo := fmt.Sprintf("global_test.go:%d", infoLine+1)
+	if !strings.Contains(custom.caller, wantInfo) || !strings.Contains(buf.String(), wantInfo) {
+		t.Fatalf("自定义 Logger Info caller 不正确: custom=%q output=%q want=%q", custom.caller, buf.String(), wantInfo)
+	}
+
+	buf.Reset()
+	_, _, outLine, _ := runtime.Caller(0)
+	logit.Output(ctx, logit.WarnLevel, 0, "custom output", logit.Int("code", 1))
+	wantOut := fmt.Sprintf("global_test.go:%d", outLine+1)
+	if !strings.Contains(custom.caller, wantOut) || !strings.Contains(buf.String(), wantOut) {
+		t.Fatalf("自定义 Logger Output caller 不正确: custom=%q output=%q want=%q", custom.caller, buf.String(), wantOut)
+	}
+
+	buf.Reset()
+	_, _, fatalLine, _ := runtime.Caller(0)
+	logit.Fatal(ctx, "custom fatal", logit.Int("code", 2))
+	wantFatal := fmt.Sprintf("global_test.go:%d", fatalLine+1)
+	if custom.level != logit.FatalLevel || !strings.Contains(custom.caller, wantFatal) || !strings.Contains(buf.String(), wantFatal) {
+		t.Fatalf("自定义 Logger Fatal caller 不正确: level=%v custom=%q output=%q want=%q", custom.level, custom.caller, buf.String(), wantFatal)
+	}
+}
+
 func TestInfoDurationWithoutDownstream(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		buf := capture(t)

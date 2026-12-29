@@ -71,9 +71,14 @@ func TestUnconfiguredDefaultIsSilent(t *testing.T) {
 			t.Fatalf("关闭空操作 Logger: %v", err)
 		}
 	}
-	// 即使已开启请求计时，空操作路径也不应创建耗时汇总切片。
+	// 即使已开启请求计时，空操作路径也不应创建耗时汇总切片或逃逸变参数组。
 	if got := testing.AllocsPerRun(100, func() { logit.InfoDuration(ctx, "silent") }); got != 0 {
 		t.Fatalf("空操作 InfoDuration 分配了内存: %v", got)
+	}
+	if got := testing.AllocsPerRun(100, func() {
+		logit.Info(ctx, "silent", logit.Int("uid", 42), deferred)
+	}); got != 0 {
+		t.Fatalf("空操作 Info 带字段分配了内存: %v", got)
 	}
 
 	var output bytes.Buffer
