@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -37,6 +39,9 @@ func TestReportPanicMultilineStack(t *testing.T) {
 	}
 	if !strings.Contains(out, "stack=[\ngoroutine") {
 		t.Errorf("stack should preserve physical newlines: %q", out)
+	}
+	if !strings.Contains(out, ".ReportPanic(") || !strings.Contains(out, " +0x") {
+		t.Errorf("普通调用栈应保留 runtime.Stack 的函数和偏移量: %q", out)
 	}
 	if !strings.Contains(out, "pid=[") || !strings.Contains(out, "processStart=[") {
 		t.Errorf("pid/processStart missing: %q", out)
@@ -134,25 +139,206 @@ func TestReportPanicUsesLocalTimezoneForProcessStart(t *testing.T) {
 	}
 }
 
-func TestReportPanicDeepStack(t *testing.T) {
-	buf := &bytes.Buffer{}
-	SetPanicLogger(NewWriter(buf))
-	t.Cleanup(func() { panicLoggerPtr.Store(nil) })
-
-	var report func(int)
-	report = func(depth int) {
-		if depth == 0 {
-			if err := ReportPanic(context.Background(), "deep"); err != nil {
-				t.Fatal(err)
-			}
-			return
-		}
-		report(depth - 1)
+func reportPanicAtDepth(depth int) error {
+	if depth == 0 {
+		return ReportPanic(context.Background(), "deep")
 	}
-	report(200)
+	return reportPanicAtDepth(depth - 1)
+}
 
-	if !strings.Contains(buf.String(), "testing.tRunner") {
-		t.Fatalf("深调用栈被截断，缺少底部的 testing.tRunner；日志长度=%d", buf.Len())
+func panicAtDepth(depth int) {
+	if depth == 0 {
+		panic("deep recovered")
+	}
+	panicAtDepth(depth - 1)
+}
+
+func TestReportPanicDeepStack(t *testing.T) {
+	buf := capturePanicLogger(t)
+	const depth = 200
+	_, file, line, _ := runtime.Caller(0)
+	if err := reportPanicAtDepth(depth); err != nil {
+		t.Fatal(err)
+	}
+
+	out := buf.String()
+	if got := strings.Count(out, ".reportPanicAtDepth("); got != depth+1 {
+		t.Errorf("递归帧数量 = %d，期望 %d", got, depth+1)
+	}
+	if strings.Contains(out, "frames elided") {
+		t.Error("深调用栈仍有省略的帧")
+	}
+	if !strings.Contains(out, "stack=[\ngoroutine ") || !strings.Contains(out, ".ReportPanic(") || !strings.Contains(out, "testing.tRunner") {
+		t.Error("深调用栈缺少 goroutine 头部、ReportPanic 或栈底的 testing.tRunner")
+	}
+	if !strings.Contains(out, "\ncreated by ") {
+		t.Error("深调用栈应保留 created by 信息")
+	}
+	if want := fmt.Sprintf("%s:%d", file, line+1); !strings.Contains(out, want) {
+		t.Errorf("深调用栈缺少调用位置 %s", want)
+	}
+}
+
+func TestRecoverAndReportDeepStack(t *testing.T) {
+	buf := capturePanicLogger(t)
+	const depth = 200
+	_, file, line, _ := runtime.Caller(0)
+	func() {
+		defer RecoverAndReport(context.Background())
+		panicAtDepth(depth)
+	}()
+
+	out := buf.String()
+	if !strings.Contains(out, "panic=[deep recovered]") {
+		t.Fatalf("缺少原始 panic 信息: %q", out)
+	}
+	if got := strings.Count(out, ".panicAtDepth("); got != depth+1 {
+		t.Errorf("递归帧数量 = %d，期望 %d", got, depth+1)
+	}
+	if strings.Contains(out, "frames elided") || strings.Contains(out, "frames truncated") {
+		t.Error("200 层深栈不应省略或截断")
+	}
+	if !strings.Contains(out, ".RecoverAndReport(") || !strings.Contains(out, "runtime.gopanic(") || !strings.Contains(out, "\ncreated by ") {
+		t.Error("缺少 RecoverAndReport、runtime.gopanic 或 created by 信息")
+	}
+	if want := fmt.Sprintf("%s:%d", file, line+3); !strings.Contains(out, want) {
+		t.Errorf("深调用栈缺少调用位置 %s", want)
+	}
+}
+
+func TestReportPanicDeepStackTruncatesAtLimit(t *testing.T) {
+	buf := capturePanicLogger(t)
+	const depth = fullPanicStackMaxFrames + 100
+	if err := reportPanicAtDepth(depth); err != nil {
+		t.Fatal(err)
+	}
+
+	out := buf.String()
+	wantMarker := fmt.Sprintf("...additional frames truncated (limit %d)...\n", fullPanicStackMaxFrames)
+	before, after, found := strings.Cut(out, wantMarker)
+	if !found {
+		t.Fatalf("超深调用栈缺少截断标记 %q", wantMarker)
+	}
+	if got := strings.Count(before, "(...)\n\t"); got != fullPanicStackMaxFrames {
+		t.Errorf("截断后的总帧数 = %d，期望 %d", got, fullPanicStackMaxFrames)
+	}
+	if got := strings.Count(before, ".reportPanicAtDepth("); got == 0 || got >= fullPanicStackMaxFrames {
+		t.Errorf("截断后的递归帧数量异常: %d", got)
+	}
+	if !strings.Contains(before, "stack=[\ngoroutine ") || !strings.Contains(before, ".ReportPanic(") {
+		t.Error("超深调用栈缺少 goroutine 头部或 ReportPanic")
+	}
+	if !strings.Contains(after, "created by ") {
+		t.Error("超深调用栈截断后仍应保留 created by 信息")
+	}
+}
+
+func TestCutElidedCurrentStack(t *testing.T) {
+	cases := []struct {
+		name       string
+		stack      string
+		wantElided bool
+		wantSuffix string
+	}{
+		{
+			name:       "普通栈未省略",
+			stack:      "goroutine 1 [running]:\nmain.f()\n\t/app/main.go:10 +0x1\n",
+			wantElided: false,
+		},
+		{
+			name: "仅祖先栈省略",
+			stack: "goroutine 2 [running]:\nmain.f()\n\t/app/main.go:10 +0x1\n" +
+				"created by main.start in goroutine 1\n\t/app/main.go:5 +0x2\n" +
+				"[originating from goroutine 1]:\nmain.g()\n\t/app/main.go:2 +0x3\n" +
+				"...additional frames elided...\n",
+			wantElided: false,
+		},
+		{
+			name: "当前栈省略",
+			stack: "goroutine 2 [running]:\nmain.f()\n\t/app/main.go:10 +0x1\n" +
+				"...104 frames elided...\n" +
+				"main.outer()\n\t/app/main.go:3 +0x2\n" +
+				"created by main.start in goroutine 1\n\t/app/main.go:1 +0x3\n",
+			wantElided: true,
+			wantSuffix: "main.outer()\n\t/app/main.go:3 +0x2\ncreated by main.start in goroutine 1\n\t/app/main.go:1 +0x3\n",
+		},
+		{
+			name: "当前栈与祖先栈同时省略",
+			stack: "goroutine 2 [running]:\nmain.f()\n\t/app/main.go:10 +0x1\n" +
+				"...1 frames elided...\n" +
+				"main.outer()\n\t/app/main.go:3 +0x2\n" +
+				"[originating from goroutine 1]:\n...additional frames elided...\n",
+			wantElided: true,
+			wantSuffix: "main.outer()\n\t/app/main.go:3 +0x2\n[originating from goroutine 1]:\n...additional frames elided...\n",
+		},
+		{
+			name:       "无省略号前缀不误判",
+			stack:      "goroutine 1 [running]:\nfoo frames elided...\n",
+			wantElided: false,
+		},
+		{
+			name:       "非数字省略计数不误判",
+			stack:      "goroutine 1 [running]:\n...abc frames elided...\n",
+			wantElided: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			suffix, elided := cutElidedCurrentStack([]byte(tc.stack))
+			if elided != tc.wantElided {
+				t.Fatalf("elided = %v，期望 %v", elided, tc.wantElided)
+			}
+			if string(suffix) != tc.wantSuffix {
+				t.Errorf("suffix = %q，期望 %q", string(suffix), tc.wantSuffix)
+			}
+		})
+	}
+}
+
+func TestExtractStackTail(t *testing.T) {
+	cases := []struct {
+		name   string
+		suffix string
+		want   string
+	}{
+		{
+			name:   "主 goroutine 无尾部",
+			suffix: "main.main()\n\t/app/main.go:10 +0x1\n",
+			want:   "",
+		},
+		{
+			name:   "保留 created by",
+			suffix: "testing.tRunner()\n\t/go/testing.go:10 +0x1\ncreated by testing.(*T).Run in goroutine 1\n\t/go/testing.go:20 +0x2\n",
+			want:   "created by testing.(*T).Run in goroutine 1\n\t/go/testing.go:20 +0x2\n",
+		},
+		{
+			name: "保留 created by 与祖先栈",
+			suffix: "main.outer()\n\t/app/main.go:10 +0x1\n" +
+				"created by main.spawn in goroutine 2\n\t/app/main.go:5 +0x2\n" +
+				"[originating from goroutine 2]:\nmain.spawn()\n\t/app/main.go:4 +0x3\n" +
+				"created by main.main in goroutine 1\n\t/app/main.go:1 +0x4\n",
+			want: "created by main.spawn in goroutine 2\n\t/app/main.go:5 +0x2\n" +
+				"[originating from goroutine 2]:\nmain.spawn()\n\t/app/main.go:4 +0x3\n" +
+				"created by main.main in goroutine 1\n\t/app/main.go:1 +0x4\n",
+		},
+		{
+			name: "无当前 created by 仅保留祖先栈",
+			suffix: "main.outer()\n\t/app/main.go:10 +0x1\n" +
+				"[originating from goroutine 2]:\nmain.spawn()\n\t/app/main.go:4 +0x3\n" +
+				"created by main.main in goroutine 1\n\t/app/main.go:1 +0x4\n",
+			want: "[originating from goroutine 2]:\nmain.spawn()\n\t/app/main.go:4 +0x3\n" +
+				"created by main.main in goroutine 1\n\t/app/main.go:1 +0x4\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := extractStackTail([]byte(tc.suffix))
+			if string(got) != tc.want {
+				t.Errorf("tail = %q，期望 %q", string(got), tc.want)
+			}
+		})
 	}
 }
 

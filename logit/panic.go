@@ -1,13 +1,22 @@
 package logit
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"runtime"
+	"strconv"
 	"sync/atomic"
 	"time"
+)
+
+const (
+	// fullPanicStackMaxFrames 限制深栈展开的最大帧数，防止异常深递归导致
+	// 内存放大、长时间占用写入锁或输出超大单条日志。
+	fullPanicStackMaxFrames = 2048
+	fullPanicStackInitPCs   = 256
 )
 
 var panicLoggerPtr atomic.Pointer[Logger]
@@ -58,6 +67,8 @@ func SetPanicLogger(w Writer, filterKeys ...string) {
 // ReportPanic 记录一次 panic:panic 值、保留物理换行的 goroutine 栈、
 // pid 与按当前本地时区格式化的进程启动时间;以 Fatal 级别同步写入并尽力 Sync,
 // 写入或 Sync 失败通过 PanicLogger 的 WriteErrorStats 观察，不承诺必然落盘。
+// 普通栈沿用 runtime.Stack 输出；若当前 goroutine 中间帧被省略，则改用
+// runtime.Callers 展开（上限 2048 帧）并保留 goroutine 头部与尾部信息。
 // 未配置 panic Logger 时返回 ErrPanicLoggerNotConfigured；记录后不退出进程。
 // 供 recover 处理器调用,也可用更省心的 RecoverAndReport。
 func ReportPanic(ctx context.Context, recovered any, fields ...Field) error {
@@ -75,6 +86,10 @@ func ReportPanic(ctx context.Context, recovered any, fields ...Field) error {
 		}
 		stack = make([]byte, len(stack)*2)
 	}
+	// runtime.Stack 会主动省略深栈的中间帧，扩大字节缓冲区也无法找回。
+	if suffix, elided := cutElidedCurrentStack(stack); elided {
+		stack = fullPanicStack(stack, suffix)
+	}
 
 	all := make([]Field, len(fields), len(fields)+4)
 	copy(all, fields)
@@ -86,6 +101,93 @@ func ReportPanic(ctx context.Context, recovered any, fields ...Field) error {
 	)
 	l.Output(ctx, FatalLevel, 1, "panic", all...)
 	return nil
+}
+
+// cutElidedCurrentStack 检查 runtime.Stack 输出中当前 goroutine 是否省略了中间帧，
+// 返回省略行之后的尾部切片。祖先 goroutine 的 "...additional frames elided..."
+// 出现在当前栈之后，不影响当前栈的完整性。
+func cutElidedCurrentStack(stack []byte) ([]byte, bool) {
+	prefix, suffix, ok := bytes.Cut(stack, []byte(" frames elided...\n"))
+	if !ok {
+		return nil, false
+	}
+	line := prefix[bytes.LastIndexByte(prefix, '\n')+1:]
+	digits, ok := bytes.CutPrefix(line, []byte("..."))
+	if !ok || len(digits) == 0 {
+		return nil, false
+	}
+	for _, c := range digits {
+		if c < '0' || c > '9' {
+			return nil, false
+		}
+	}
+	return suffix, true
+}
+
+// extractStackTail 从 runtime.Stack 省略行之后的尾部中提取 goroutine 来源
+// （created by ...）及祖先 goroutine 堆栈，并复制为独立切片以防后续覆写原缓冲。
+func extractStackTail(suffix []byte) []byte {
+	for len(suffix) > 0 {
+		if bytes.HasPrefix(suffix, []byte("created by ")) ||
+			bytes.HasPrefix(suffix, []byte("[originating from goroutine ")) {
+			return bytes.Clone(suffix)
+		}
+		_, suffix, _ = bytes.Cut(suffix, []byte("\n"))
+	}
+	return nil
+}
+
+func fullPanicStack(stack, suffix []byte) []byte {
+	// 先拷贝 created by 与祖先栈尾部，避免复用 stack 缓冲区时将其覆盖。
+	tail := extractStackTail(suffix)
+
+	pcs := make([]uintptr, fullPanicStackInitPCs)
+	truncated := false
+	for {
+		// 跳过 runtime.Callers 和本函数，从 ReportPanic 开始记录。
+		n := runtime.Callers(2, pcs)
+		if n < len(pcs) {
+			pcs = pcs[:n]
+			break
+		}
+		if len(pcs) > fullPanicStackMaxFrames {
+			pcs = pcs[:fullPanicStackMaxFrames]
+			truncated = true
+			break
+		}
+		nextCap := len(pcs) * 2
+		if nextCap >= fullPanicStackMaxFrames {
+			nextCap = fullPanicStackMaxFrames + 1
+		}
+		pcs = make([]uintptr, nextCap)
+	}
+
+	// 保留 goroutine 首行，复用原缓冲区重写调用帧。
+	stack = stack[:bytes.IndexByte(stack, '\n')+1]
+	frames := runtime.CallersFrames(pcs)
+	for written := 0; ; {
+		frame, more := frames.Next()
+		stack = append(stack, frame.Function...)
+		stack = append(stack, "(...)\n\t"...)
+		stack = append(stack, frame.File...)
+		stack = append(stack, ':')
+		stack = strconv.AppendInt(stack, int64(frame.Line), 10)
+		stack = append(stack, '\n')
+		written++
+		if !more {
+			break
+		}
+		if written >= fullPanicStackMaxFrames {
+			truncated = true
+			break
+		}
+	}
+	if truncated {
+		stack = append(stack, "...additional frames truncated (limit "...)
+		stack = strconv.AppendInt(stack, fullPanicStackMaxFrames, 10)
+		stack = append(stack, ")...\n"...)
+	}
+	return append(stack, tail...)
 }
 
 // RecoverAndReport 是 defer 用的便捷 recover 处理器:
