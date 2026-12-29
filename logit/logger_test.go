@@ -75,10 +75,23 @@ func TestLoggerLevelFilter(t *testing.T) {
 	}
 }
 
+// 自定义编码器自身的 panic 应继续向外传播，行缓冲仍需归还。
+type failingFieldEncoder struct{ TextEncoder }
+
+func (e failingFieldEncoder) AppendField(buf []byte, f Field) []byte {
+	if f.Key == "lazy" {
+		panic("encode failed")
+	}
+	return e.TextEncoder.AppendField(buf, f)
+}
+
 func TestLoggerReleasesPooledFieldReferences(t *testing.T) {
 	for _, panicDuringEncoding := range []bool{false, true} {
 		t.Run(fmt.Sprintf("panic=%t", panicDuringEncoding), func(t *testing.T) {
 			l, _ := newTestLogger(t)
+			if panicDuringEncoding {
+				l.(*coreLogger).encoder = failingFieldEncoder{}
+			}
 			var states []*lineState
 			// 捕获实际分配的记录，避免依赖 sync.Pool 必须返回同一个对象。
 			l.(*coreLogger).pool.New = func() any {
@@ -97,9 +110,6 @@ func TestLoggerReleasesPooledFieldReferences(t *testing.T) {
 					}
 				}()
 				l.Info(ctx, "record", Defer("lazy", func() Field {
-					if panicDuringEncoding {
-						panic("encode failed")
-					}
 					return Str("lazy", "resolved")
 				}))
 			}()
@@ -425,12 +435,17 @@ func (w *fatalSyncWriter) Sync() error {
 func TestFatalSyncsBeforeExit(t *testing.T) {
 	w := &fatalSyncWriter{key: NewWriterKey()}
 	l := MustNew(OptWriter(w)).(*coreLogger)
+	exited := false
 	l.exit = func(code int) {
-		if code != 1 || w.syncCount != 1 || !strings.Contains(w.buf.String(), "fatal!") {
+		exited = true
+		if code != 1 || w.syncCount != 1 || !strings.Contains(w.buf.String(), "body=[<panic in field>] msg=[fatal!]") {
 			t.Errorf("exit before durable write: code=%d syncs=%d line=%q", code, w.syncCount, w.buf.String())
 		}
 	}
-	l.Fatal(context.Background(), "fatal!")
+	l.Fatal(context.Background(), "fatal!", Any("body", brokenPanicField{}))
+	if !exited {
+		t.Fatal("字段异常导致 Fatal 未退出")
+	}
 }
 
 func TestFatalSyncErrorIsObserved(t *testing.T) {

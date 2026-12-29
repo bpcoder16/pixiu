@@ -21,8 +21,14 @@ import (
 func captureScrapeLogs(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	var output bytes.Buffer
+	useScrapeLogWriter(t, &output)
+	return &output
+}
+
+func useScrapeLogWriter(t *testing.T, w io.Writer) {
+	t.Helper()
 	logger := logit.MustNew(
-		logit.OptWriter(logit.NewWriter(&output)),
+		logit.OptWriter(logit.NewWriter(w)),
 		logit.OptEncoder(logit.DefaultJSONEncoder),
 	)
 	previous := logit.Default()
@@ -31,7 +37,6 @@ func captureScrapeLogs(t *testing.T) *bytes.Buffer {
 		logit.SetDefault(previous)
 		_ = logit.Close(logger)
 	})
-	return &output
 }
 
 func scrapeRequest(t *testing.T, encoding string) *http.Request {
@@ -171,23 +176,26 @@ func TestScrapeFailurePreservesOuterGzip(t *testing.T) {
 	}
 }
 
+type panicScrapeLogWriter struct{ called bool }
+
+func (w *panicScrapeLogWriter) Write([]byte) (int, error) {
+	w.called = true
+	panic("private logger details")
+}
+
 func TestScrapeLogPanic(t *testing.T) {
-	captureScrapeLogs(t)
+	writer := &panicScrapeLogWriter{}
+	useScrapeLogWriter(t, writer)
 	r := newRegistry(t, Config{})
 	if err := r.Register(invalidCollector{}); err != nil {
 		t.Fatal(err)
 	}
 	req := scrapeRequest(t, "identity")
-	called := false
-	logit.AddField(req.Context(), logit.Defer("broken", func() logit.Field {
-		called = true
-		panic("private logger details")
-	}))
 	w := httptest.NewRecorder()
 	r.Handler().ServeHTTP(w, req)
 	checkScrapeFailure(t, w)
-	if !called {
-		t.Fatal("未触发日志字段的 panic")
+	if !writer.called {
+		t.Fatal("未触发日志写入的 panic")
 	}
 }
 

@@ -107,13 +107,29 @@ func appendFieldValue(buf []byte, f Field) []byte {
 	case timeType:
 		return f.val.(time.Time).AppendFormat(buf, timestampLayout)
 	case reflectType:
-		b, err := json.Marshal(f.val)
-		if err != nil {
-			return appendTextString(buf, err.Error())
+		b, failure := marshalAny(f.val)
+		if b == nil {
+			return appendTextString(buf, failure)
 		}
 		return appendTextString(buf, string(b))
 	}
 	return append(buf, "<?>"...)
+}
+
+// Any 的自定义序列化和错误格式化都可能 panic。失败时返回 nil 和待转义的文本，
+// 由各编码器按字符串写入，避免破坏当前记录。
+func marshalAny(value any) (data []byte, failure string) {
+	defer func() {
+		if recover() != nil {
+			data = nil
+			failure = fieldPanicValue
+		}
+	}()
+	b, err := json.Marshal(value)
+	if err != nil {
+		return nil, err.Error()
+	}
+	return b, ""
 }
 
 const textHexDigits = "0123456789abcdef"

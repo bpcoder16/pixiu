@@ -47,6 +47,10 @@
 // 使用 JSONEncoder 时，调用方须保证 Any 中的 json.RawMessage（含嵌套字段）和自定义
 // MarshalJSON 的输出是有效的 UTF-8 JSON。编码器不额外检查或修复这些原始字节。
 //
+// 内置 Logger 在脱敏后求值 Defer，内置文本和 JSON 编码器负责序列化 Any。
+// 这两步发生 panic 时，仅将出错字段的值替换为 <panic in field>，其余字段照常输出。
+// 传参前的求值（如直接调用 Err）、自定义编码器和 Writer 自身的 panic 仍由调用方处理。
+//
 // 构造专属实例(依赖注入 / 测试):
 //
 //	buf := &bytes.Buffer{}

@@ -70,8 +70,14 @@ func TestShutdownLogSkipsUnusedErrorText(t *testing.T) {
 	}
 }
 
+type panicShutdownWriter struct{}
+
+func (panicShutdownWriter) Write([]byte) (int, error) {
+	panic("日志写入异常")
+}
+
 func TestShutdownLogPanicPreservesDrainAndErrors(t *testing.T) {
-	useShutdownLogger(t)
+	useShutdownLogger(t, logit.OptWriter(logit.NewWriter(panicShutdownWriter{})))
 	var m Manager
 	stopErr := errors.New("停收失败")
 	register(t, &m, Service{
@@ -81,14 +87,11 @@ func TestShutdownLogPanicPreservesDrainAndErrors(t *testing.T) {
 		Wait:   func(context.Context) error { return nil },
 		Cancel: func() { t.Error("日志异常不应取消已排空的服务") },
 	})
-	ctx, cancel := context.WithCancel(logit.WithContext(t.Context()))
-	logit.AddField(ctx, logit.Defer("detail", func() logit.Field {
-		panic("日志字段异常")
-	}))
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	err := m.Run(ctx)
 	var p *PanicError
-	if !errors.As(err, &p) || p.Service != "worker" || p.Operation != "log" || p.Value != "日志字段异常" || len(p.Stack) == 0 {
+	if !errors.As(err, &p) || p.Service != "worker" || p.Operation != "log" || p.Value != "日志写入异常" || len(p.Stack) == 0 {
 		t.Fatalf("未保留停机日志 panic 的完整信息：%v", err)
 	}
 	if !errors.Is(err, stopErr) || errors.Is(err, ErrShutdownTimeout) {

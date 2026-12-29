@@ -154,6 +154,20 @@ func TestInfoDurationUsesNamedJSONLoggerAndBusinessCaller(t *testing.T) {
 	})
 }
 
+func TestInfoDurationIsolatesFieldPanic(t *testing.T) {
+	buf := capture(t)
+	ctx := logit.WithStart(t.Context())
+	logit.AddDownstreamDurationAuto(ctx, "db", time.Millisecond)
+	logit.InfoDuration(ctx, "done", logit.Defer("detail", func() logit.Field {
+		panic("求值失败")
+	}))
+	line := buf.String()
+	if !strings.Contains(line, "detail=[<panic in field>] db_1_duration_ms=[1.000] self_duration_ms=") ||
+		!strings.Contains(line, "total_duration_ms=") || !strings.HasSuffix(line, "msg=[done]\n") {
+		t.Fatalf("字段异常影响了耗时汇总：%q", line)
+	}
+}
+
 func TestInfoDurationWithoutDownstream(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		buf := capture(t)

@@ -1,6 +1,7 @@
 package logit
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -195,6 +196,61 @@ func TestE2EDispatchSyncRotateWF(t *testing.T) {
 	last := strings.LastIndex(mainAll, "info event")
 	if first < 0 || last < first {
 		t.Errorf("ordering corrupted")
+	}
+}
+
+func TestE2EFieldPanicIsolation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		enc  Encoder
+		want string
+	}{
+		{
+			name: "text",
+			enc:  DefaultTextEncoder,
+			want: "id=[base] id=[<panic in field>] body=[<panic in field>] token=[***] extra=[<panic in field>] after=[ok] msg=[done]\n",
+		},
+		{
+			name: "json",
+			enc:  DefaultJSONEncoder,
+			want: `"id":"base","id":"<panic in field>","body":"<panic in field>","token":"***","extra":"<panic in field>","after":"ok","msg":"done"}` + "\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "app.log")
+			l := MustNew(OptFileName(path), OptEncoder(tc.enc), OptFilterKeys("token"))
+			ctx := WithContext(t.Context())
+			calls := 0
+			AddMeta(ctx, Defer("id", func() Field {
+				calls++
+				panic("求值失败")
+			}))
+			AddField(ctx, Any("body", map[string]any{"nested": brokenPanicField{}}))
+			l.With(Str("id", "base")).Info(ctx, "done",
+				Defer("token", func() Field {
+					t.Fatal("脱敏字段不应求值")
+					return Field{}
+				}),
+				Defer("extra", func() Field {
+					return Any("ignored", brokenPanicField{})
+				}),
+				Str("after", "ok"),
+			)
+			if err := Close(l); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			line := string(data)
+			if calls != 1 || strings.Count(line, "\n") != 1 || !strings.HasSuffix(line, tc.want) {
+				t.Fatalf("字段异常影响了日志，求值次数=%d，输出=%q", calls, line)
+			}
+			if tc.name == "json" && !json.Valid(data) {
+				t.Fatalf("无效 JSON：%q", line)
+			}
+		})
 	}
 }
 

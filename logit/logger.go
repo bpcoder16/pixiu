@@ -265,12 +265,23 @@ func (l *coreLogger) prepareField(f Field) Field {
 	}
 	if f.typ == deferType {
 		if fn, ok := f.val.(func() Field); ok {
-			resolved := fn()
-			resolved.Key = f.Key // Defer 构造时的 key 优先
-			f = resolved
-		} else {
-			f = Field{Key: f.Key, typ: strType, str: "<bad defer>"}
+			return resolveDeferredField(f.Key, fn)
 		}
+		return Str(f.Key, "<bad defer>")
 	}
 	return f
+}
+
+const fieldPanicValue = "<panic in field>"
+
+// 只隔离当前回调，保留 Defer 声明的键，其他字段继续按序编码。
+func resolveDeferredField(key string, fn func() Field) (resolved Field) {
+	defer func() {
+		if recover() != nil {
+			resolved = Str(key, fieldPanicValue)
+		}
+	}()
+	resolved = fn()
+	resolved.Key = key
+	return resolved
 }

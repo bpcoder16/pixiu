@@ -131,9 +131,9 @@ func appendJSONReflectValue(buf []byte, value any) []byte {
 			return dst.Bytes()
 		}
 	}
-	b, err := json.Marshal(value)
-	if err != nil {
-		return appendJSONString(buf, err.Error())
+	b, failure := marshalAny(value)
+	if b == nil {
+		return appendJSONString(buf, failure)
 	}
 	return append(buf, b...)
 }
