@@ -199,6 +199,26 @@ func TestE2EDispatchSyncRotateWF(t *testing.T) {
 	}
 }
 
+func TestE2EJSONDownstreamEscaping(t *testing.T) {
+	const url = "/search?q=<tag>&page=2"
+	details := map[string]any{"request": map[string]string{"url": url}}
+	fields := DownstreamFields("HttpCall", "api", time.Millisecond, details)
+	l, buf := newTestLogger(t, OptEncoder(DefaultJSONEncoder))
+	l.With(Str("url", url)).Info(t.Context(), "done", fields...)
+	want := `"url":` + jsonRefValue(t, url) + `,"downstream_type":"HttpCall","downstream_duration_ms":1.000,` +
+		`"downstream_id":"api","downstream_details":` + jsonRefValue(t, details) + `,"msg":"done"}` + "\n"
+	if !json.Valid(buf.Bytes()) || !strings.HasSuffix(buf.String(), want) {
+		t.Fatalf("下游详情转义或字段顺序错误：%q", buf.String())
+	}
+
+	// 文本日志中的详情沿用 json.Marshal 的 HTML 转义。
+	text, output := newTestLogger(t)
+	text.Info(t.Context(), "done", fields...)
+	if !strings.Contains(output.String(), `/search?q=\\u003ctag\\u003e\\u0026page=2`) {
+		t.Fatalf("文本日志转义发生变化：%q", output.String())
+	}
+}
+
 func TestE2EFieldPanicIsolation(t *testing.T) {
 	for _, tc := range []struct {
 		name string

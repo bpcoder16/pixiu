@@ -10,13 +10,13 @@ import (
 	"time"
 )
 
-// jsonRefString 用标准库(SetEscapeHTML(false))生成参考转义,验证逐字节一致。
-func jsonRefString(t *testing.T, s string) string {
+// jsonRefValue 用标准库(SetEscapeHTML(false))生成参考转义,验证逐字节一致。
+func jsonRefValue(t *testing.T, value any) string {
 	t.Helper()
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(s); err != nil {
+	if err := enc.Encode(value); err != nil {
 		t.Fatalf("reference encode: %v", err)
 	}
 	return strings.TrimSuffix(buf.String(), "\n")
@@ -25,7 +25,7 @@ func jsonRefString(t *testing.T, s string) string {
 func checkEscaping(t *testing.T, s string) {
 	t.Helper()
 	got := string(appendJSONString(nil, s))
-	want := jsonRefString(t, s)
+	want := jsonRefValue(t, s)
 	if got != want {
 		t.Errorf("appendJSONString(%q) =\n %s\nwant\n %s", s, got, want)
 	}
@@ -60,6 +60,39 @@ func TestJSONEscapingMatchesStdlib(t *testing.T) {
 	)
 	for _, s := range corpus {
 		checkEscaping(t, s)
+	}
+}
+
+type escapedPayload struct{}
+
+func (escapedPayload) MarshalJSON() ([]byte, error) {
+	return []byte(`{"html":"<a>&", "escaped":"\u003c\u0026"}`), nil
+}
+
+func TestJSONAnyEscapingMatchesStdlib(t *testing.T) {
+	const text = "<a>&中文\n\t\"\\\u2028\u2029\xff"
+	raw := json.RawMessage("{\n" + `"<key>":"<&>\u003c\\u0026", "sep":"` + "\u2028\u2029" + `"}`)
+	for _, tc := range []struct {
+		name  string
+		value any
+	}{
+		{"string", text},
+		{"literal", `\u003c\u003e\u0026 & <tag>`},
+		{"nested", map[string]any{"<key>&": []any{text, raw, escapedPayload{}}}},
+		{"struct", struct{ Text string }{text}},
+		{"custom", escapedPayload{}},
+		{"compact", json.RawMessage(`{ "url": "<a>&", "escaped": "\u003C" }`)},
+		{"raw", raw},
+		{"rawPointer", &raw},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			want := `"payload":` + jsonRefValue(t, tc.value) + ","
+			got := DefaultJSONEncoder.AppendField(nil, Any("payload", tc.value))
+			if string(got) != want {
+				t.Fatalf("Any 转义与标准库不一致，得到 %q，期望 %q", got, want)
+			}
+		})
 	}
 }
 
@@ -139,7 +172,7 @@ func TestJSONEncoderRawMessageFallbackMatchesStdlib(t *testing.T) {
 		encoded, err := json.Marshal(value)
 		var want string
 		if err != nil {
-			want = `"payload":` + jsonRefString(t, err.Error()) + `,`
+			want = `"payload":` + jsonRefValue(t, err.Error()) + `,`
 		} else {
 			want = `"payload":` + string(encoded) + `,`
 		}

@@ -116,8 +116,8 @@ func appendFieldValue(buf []byte, f Field) []byte {
 	return append(buf, "<?>"...)
 }
 
-// Any 的自定义序列化和错误格式化都可能 panic。失败时返回 nil 和待转义的文本，
-// 由各编码器按字符串写入，避免破坏当前记录。
+// 文本日志的 Any 沿用 json.Marshal。自定义序列化和错误格式化都可能 panic，
+// 失败时返回 nil 和待转义的文本，避免破坏当前记录。
 func marshalAny(value any) (data []byte, failure string) {
 	defer func() {
 		if recover() != nil {

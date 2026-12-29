@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math"
 	"strconv"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -113,11 +114,29 @@ func appendJSONValue(buf []byte, f Field) []byte {
 	return appendJSONString(buf, "<?>")
 }
 
-// appendJSONReflectValue 将 RawMessage 校验并压缩到现有行缓冲，避免格式化 JSON
-// 破坏单行日志。无效输入回退 json.Marshal，保持既有的错误字符串语义。
+// 复用已关闭 HTML 转义的标准库编码器，直接向当前日志行追加 JSON。
+type jsonFieldEncoder struct {
+	enc *json.Encoder
+	dst []byte
+}
+
+func (e *jsonFieldEncoder) Write(p []byte) (int, error) {
+	e.dst = append(e.dst, p...)
+	return len(p), nil
+}
+
+var jsonFieldPool = sync.Pool{New: func() any {
+	e := &jsonFieldEncoder{}
+	e.enc = json.NewEncoder(e)
+	e.enc.SetEscapeHTML(false)
+	return e
+}}
+
 func appendJSONReflectValue(buf []byte, value any) []byte {
 	var raw []byte
 	switch v := value.(type) {
+	case string:
+		return appendJSONString(buf, v)
 	case json.RawMessage:
 		raw = v
 	case *json.RawMessage:
@@ -125,17 +144,33 @@ func appendJSONReflectValue(buf []byte, value any) []byte {
 			raw = *v
 		}
 	}
-	if raw != nil {
+	// Compact 保留原始字符串。U+2028 和 U+2029 的 UTF-8 编码都以 0xe2 开头，
+	// 可能含有这两个字符时交给标准库编码器，确保转义与嵌套值一致。
+	if raw != nil && bytes.IndexByte(raw, 0xe2) < 0 {
 		dst := bytes.NewBuffer(buf)
 		if err := json.Compact(dst, raw); err == nil {
 			return dst.Bytes()
 		}
 	}
-	b, failure := marshalAny(value)
-	if b == nil {
-		return appendJSONString(buf, failure)
+	return appendEncodedJSON(buf, value)
+}
+
+func appendEncodedJSON(buf []byte, value any) (out []byte) {
+	e := jsonFieldPool.Get().(*jsonFieldEncoder)
+	e.dst = buf
+	defer func() {
+		e.dst = nil // 编码器池不持有日志行缓冲。
+		if recover() != nil {
+			out = appendJSONString(buf, fieldPanicValue)
+			return
+		}
+		jsonFieldPool.Put(e)
+	}()
+	if err := e.enc.Encode(value); err != nil {
+		return appendJSONString(buf, err.Error())
 	}
-	return append(buf, b...)
+	// Encode 在完整值后追加一个换行，日志的行尾统一由 Finish 写入。
+	return e.dst[:len(e.dst)-1]
 }
 
 // jsonNeedsEscape 标记需要转义的 ASCII 字节:控制字符(<0x20)、'"'、'\\'。

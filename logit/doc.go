@@ -44,6 +44,8 @@
 //	logit.Info(ctx, "downstream call", fields...)
 //
 // 四个标准字段名也可通过普通字段构造器直接写入。
+// JSONEncoder 对 Str、Any 和下游详情统一按 encoding/json 的 SetEscapeHTML(false)
+// 规则转义，保留 <、> 和 &。文本编码器的 Any 仍沿用 json.Marshal 的转义规则。
 // 使用 JSONEncoder 时，调用方须保证 Any 中的 json.RawMessage（含嵌套字段）和自定义
 // MarshalJSON 的输出是有效的 UTF-8 JSON。编码器不额外检查或修复这些原始字节。
 //
