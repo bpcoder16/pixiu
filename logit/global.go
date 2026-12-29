@@ -49,7 +49,7 @@ func Info(ctx context.Context, msg string, fields ...Field) {
 	LoggerFromContext(ctx).Output(ctx, InfoLevel, 1, msg, fields...)
 }
 
-// InfoDuration 与 Info 相同；ctx 含 WithStart 起点时追加下游、自身和总耗时。
+// InfoDuration 与 Info 相同，ctx 已启用计时时追加下游、自身和总耗时。
 func InfoDuration(ctx context.Context, msg string, fields ...Field) {
 	l := LoggerFromContext(ctx)
 	// 仅为空操作 Logger 跳过汇总，其他 Logger 仍由 Output 校验字段并过滤级别。

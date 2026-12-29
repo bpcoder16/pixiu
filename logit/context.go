@@ -61,8 +61,9 @@ func NewContextScope(parent context.Context) context.Context {
 	return context.WithValue(parent, fieldStoresKey{}, &fieldStores{})
 }
 
-// AddField 向普通作用域添加字段(所有级别可见)。ctx 必须已经 WithContext,
-// 否则 panic——这是编程错误,应在首次测试时暴露。保留字段名也会 panic。
+// AddField 向普通作用域添加所有级别可见的字段。
+// ctx 未初始化字段存储时 panic，可通过 WithContext、NewContextScope 或 NewRequestScope 初始化。
+// 保留字段名也会 panic。
 func AddField(ctx context.Context, fields ...Field) {
 	mustStore(ctx, ordinaryIndex).addFields(AllLevels, fields)
 }

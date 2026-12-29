@@ -39,6 +39,20 @@ func NewDurationScope(parent context.Context) context.Context {
 	})
 }
 
+// WithoutDuration 屏蔽当前分支的计时和下游耗时登记，保留父级取消、期限、日志字段和 Logger 路由。
+// 不修改父级已有记录。parent 未启用计时时原样返回，为 nil 时 panic。
+// 需要在此分支独立计时时可再次调用 WithStart。
+func WithoutDuration(parent context.Context) context.Context {
+	if parent == nil {
+		panic("logit: nil parent context")
+	}
+	if durationFromContext(parent) == nil {
+		return parent
+	}
+	// 用同一个私有键遮住起点，避免长流中的下游调用持续追加到父级。
+	return context.WithValue(parent, startKey{}, nil)
+}
+
 func durationFromContext(ctx context.Context) *durationState {
 	if ctx == nil {
 		return nil
@@ -48,7 +62,7 @@ func durationFromContext(ctx context.Context) *durationState {
 }
 
 // AddDownstreamDurationAuto 自动为一次下游调用生成请求内唯一的 prefix_序号；
-// 空 prefix、self、total 会 panic；有效 prefix 在 ctx 没有 WithStart 时跳过。
+// 空 prefix、self、total 会 panic；有效 prefix 在 ctx 未启用计时时跳过。
 // 适合基础功能模块在不要求业务启用耗时统计时调用。
 func AddDownstreamDurationAuto(ctx context.Context, prefix string, duration time.Duration) {
 	if prefix == "" || prefix == "self" || prefix == "total" {

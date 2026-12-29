@@ -3,9 +3,70 @@ package logit
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestWithoutDurationPreservesParentAndFields(t *testing.T) {
+	type key struct{}
+	base, cancel := context.WithTimeout(context.WithValue(t.Context(), key{}, "kept"), time.Minute)
+	defer cancel()
+	logger, output := newTestLogger(t)
+	SetNamed(t.Name(), logger)
+	defer namedLoggers.Delete(t.Name())
+	parent := NewRequestScope(WithLoggerName(base, t.Name()), "trace")
+	AddField(parent, Str("stream", "events"))
+	AddDownstreamDurationAuto(parent, "db", time.Millisecond)
+
+	stream := WithoutDuration(parent)
+	deadline, ok := stream.Deadline()
+	wantDeadline, _ := parent.Deadline()
+	if !ok || !deadline.Equal(wantDeadline) || stream.Value(key{}) != "kept" {
+		t.Fatal("屏蔽计时后未保留父级期限或上下文值")
+	}
+	if id, ok := LogIDFromContext(stream); !ok || id != "trace" {
+		t.Fatalf("传播 ID = %q, %v", id, ok)
+	}
+	child, stop := context.WithCancel(stream)
+	defer stop()
+	AddField(child, Str("stage", "read"))
+	AddDownstreamDurationAuto(child, "ignored", time.Millisecond)
+	InfoDuration(child, "event")
+	if got := output.String(); !strings.Contains(got, "logId=[trace] stream=[events] stage=[read] msg=[event]") || strings.Contains(got, "_duration_ms") {
+		t.Fatalf("屏蔽计时后的日志不符合预期: %q", got)
+	}
+
+	output.Reset()
+	AddDownstreamDurationAuto(parent, "cache", time.Millisecond)
+	InfoDuration(parent, "done")
+	got := output.String()
+	if !strings.Contains(got, "stage=[read]") || !strings.Contains(got, "db_1_duration_ms=") ||
+		!strings.Contains(got, "cache_2_duration_ms=") || strings.Contains(got, "ignored") {
+		t.Fatalf("父级的共享字段或耗时记录异常: %q", got)
+	}
+	cancel()
+	if child.Err() != context.Canceled {
+		t.Fatal("未继承父级取消")
+	}
+}
+
+func TestWithoutDurationRestart(t *testing.T) {
+	base := t.Context()
+	parent := WithStart(base)
+	stream := WithoutDuration(parent)
+	if WithoutDuration(base) != base || WithoutDuration(stream) != stream {
+		t.Fatal("没有计时时应复用原 context")
+	}
+	restarted := WithStart(stream)
+	AddDownstreamDurationAuto(restarted, "db", time.Millisecond)
+	if durationFromContext(stream) != nil || len(durationFromContext(parent).downstream) != 0 {
+		t.Fatal("重新计时影响了原作用域")
+	}
+	if got := durationFields(nil, durationFromContext(restarted))[0].Key; got != "db_1_duration_ms" {
+		t.Fatalf("重新计时后的首个字段 = %q", got)
+	}
+}
 
 func TestDurationScopeAllocatesOnFirstDownstream(t *testing.T) {
 	ctx := NewDurationScope(t.Context())

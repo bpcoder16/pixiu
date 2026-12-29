@@ -194,7 +194,7 @@ func checkHealth() error {
 ### 客户端和退出顺序
 
 1. **启动时创建客户端。** 对支持命名注册的可关闭客户端，串行调用 `NewNamed` 或 `NewDefault`。只有 `NewDefault` 会设置默认实例，`Default()` 和 `Named(name)` 共享该实例。
-2. **请求期间复用客户端。** 每次 HTTP 调用都用 `Request(ctx)` 创建新请求。多个独立任务从同一父上下文派生时，可用 `logit.NewContextScope` 隔离可变日志字段，用 `logit.NewDurationScope` 单独计时。
+2. **请求期间复用客户端。** 每次 HTTP 调用都用 `Request(ctx)` 创建新请求。多个独立任务从同一父上下文派生时，可用 `logit.NewRequestScope(parent, id)` 为每个任务隔离日志字段并重新计时。省略 `id` 时不继承也不生成追踪 ID。只需隔离字段或重置计时时，分别使用 `logit.NewContextScope` 或 `logit.NewDurationScope`。
 3. **退出时先停收，再回收资源。** `apprun` 通过 `Stop` 启动排空，`Wait(ctx)` 返回 nil 才确认完成。超时取消后，业务回调可能还在运行。确认资源不再被使用后，由所有者调用对应包的 `CloseAll`，独立 `New` 创建的客户端由创建者关闭。使用 `lifecycle.Stack` 时先登记日志关闭函数，让日志最后关闭。
 
 ### HTTP 连接池、重试和日志

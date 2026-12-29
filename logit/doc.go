@@ -5,25 +5,28 @@
 //	logger := logit.MustNew(logit.OptWriter(logit.Stdout()))
 //	logit.SetDefault(logger) // 显式启用默认日志
 //	defer logit.Close(logger)
-//	ctx := context.Background()
-//	ctx = logit.WithContextLogID(ctx)               // 入口初始化字段并生成链路 ID
-//	ctx = logit.WithStart(ctx)                      // 记录请求起点
-//	msgCtx := logit.NewContextScope(ctx)             // 并发消息各用独立字段存储
-//	msgCtx = logit.NewDurationScope(msgCtx)          // 独立计时,不继承父请求耗时表
-//	logit.AddField(ctx, logit.Str("uid", "42"))    // 请求级字段
+//	ctx := logit.NewRequestScope(context.Background(), logit.NewLogID())
+//	logit.AddField(ctx, logit.Str("uid", "42")) // 请求级字段
 //	logit.Info(ctx, "user login", logit.Int("uid", 42))
 //	logit.AddDownstreamDurationAuto(ctx, "mysql", 12*time.Millisecond) // 自动生成 mysql_1
 //	logit.InfoDuration(ctx, "request done")       // 自动追加 mysql_1、self 和 total 耗时
 //	svc := logit.With(logit.Str("mod", "Order")) // 模块级子 Logger
 //	svc.Error(ctx, "create failed", logit.Err(err))
 //
-// WithContextLogID 每次调用都会追加新的 ID，只在入口调用一次；后续直接传递 ctx。
-// 无需 ID 时仍使用 WithContext；已有 ID 时初始化后调用
-// AddMeta(ctx, Str(LogId, id))。LogIDFromContext 读取 meta 中最后一个非空字符串 LogId，
-// 不从普通字段或调用点字段读取，不改变日志重复字段的输出规则。
+// 每个独立请求或并发任务在入口调用一次 NewRequestScope，内部直接传递返回的 ctx。
+// NewRequestScope(parent) 不继承父级日志字段和计时，也不生成 ID。
+// 要沿用已有 ID，调用 NewRequestScope(parent, id)。只需隔离字段或重置计时，
+// 分别使用 NewContextScope 或 NewDurationScope。
 //
-// 基础功能模块可用 AddDownstreamDurationAuto 自动编号并记录下游耗时；ctx 没有
-// WithStart 时跳过，不要求未启用耗时统计的调用方额外初始化 context。
+// WithContext 复用已有字段，WithStart 保留已有计时起点。
+// WithContextLogID 每次调用都会追加新的 ID。LogIDFromContext 仅读取 meta 中最后
+// 一个非空字符串 LogId，不从普通字段或调用点字段读取，不改变日志重复字段的输出规则。
+//
+// 基础功能模块可用 AddDownstreamDurationAuto 自动编号并记录下游耗时。
+// ctx 未启用计时时跳过，不要求调用方额外初始化 context。
+// 长流无需汇总整条流的耗时时，在入口调用 streamCtx := logit.WithoutDuration(ctx)。
+// 后续使用 streamCtx 仍会共享日志字段，InfoDuration 只输出日志，不自动追加耗时。
+// 单条消息需要独立字段和计时时，使用 logit.NewRequestScope(streamCtx, id)。
 //
 // 按 context 选择命名 Logger(未注册时回退默认 Logger)：
 //
