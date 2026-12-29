@@ -12,6 +12,27 @@ import (
 	"github.com/bpcoder16/pixiu/cryptox"
 )
 
+func TestRequestMessagePath(t *testing.T) {
+	message := func(path string) []byte {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, "https://internal.example"+path+"?a=1", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := requestMessage(req, nil, "1800000000", "nonce")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if !bytes.Equal(message(""), message("/")) {
+		t.Fatal("空路径和根路径的签名消息应一致")
+	}
+	if bytes.Equal(message("/jobs/a%2Fb"), message("/jobs/a/b")) {
+		t.Fatal("签名消息应保留路径中的转义斜杠")
+	}
+}
+
 func TestSignedRequestBindingAndReplay(t *testing.T) {
 	signer, _ := cryptox.NewHMACSHA256(bytes.Repeat([]byte{3}, 32))
 	now := time.Unix(1800000000, 0)
