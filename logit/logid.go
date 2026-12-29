@@ -25,10 +25,11 @@ func WithContextLogID(ctx context.Context) context.Context {
 // LogIDFromContext 返回 meta 中最后一个非空字符串 LogId。
 // 普通字段、非字符串与空值不参与传播，也不会执行惰性字段回调。
 func LogIDFromContext(ctx context.Context) (string, bool) {
-	store := findStore(ctx, ctxKeyMeta)
-	if store == nil {
+	stores := storesFromContext(ctx)
+	if stores == nil {
 		return "", false
 	}
+	store := &stores[metaIndex]
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	for _, v := range slices.Backward(store.fields) {

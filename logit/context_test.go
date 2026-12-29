@@ -31,10 +31,21 @@ func newTestContextWithLogID() context.Context {
 
 func TestWithContextIdempotent(t *testing.T) {
 	ctx := WithContext(context.Background())
-	s1 := findStore(ctx, ctxKeyFields)
-	ctx2 := WithContext(ctx)
-	if findStore(ctx2, ctxKeyFields) != s1 {
+	child, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if WithContext(ctx) != ctx || WithContext(child) != child {
 		t.Error("WithContext should reuse existing store")
+	}
+}
+
+func TestNewContextScopeAllocations(t *testing.T) {
+	parent := t.Context()
+	// 两组字段存储一次分配，另一次用于 context 节点。
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = NewContextScope(parent)
+	})
+	if allocs > 2 {
+		t.Fatalf("创建字段作用域分配了 %v 次，期望不超过 2 次", allocs)
 	}
 }
 
@@ -214,14 +225,26 @@ func TestContextAcceptsLongUnicodeFieldKeys(t *testing.T) {
 
 func TestConcurrentAccess(t *testing.T) {
 	ctx := WithContext(context.Background())
+	child, cancel := context.WithCancel(ctx)
+	defer cancel()
+	const workers = 8
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func(n int) {
 			defer wg.Done()
+			AddMeta(child, Str(LogId, "shared"))
 			AddField(ctx, Int("f", n))
+			if id, ok := LogIDFromContext(ctx); !ok || id != "shared" {
+				t.Errorf("父级读取共享 LogID = %q, %v", id, ok)
+			}
 			collectCtxFields(ctx, InfoLevel)
 		}(i)
 	}
 	wg.Wait()
+	got := strings.Join(collectCtxFields(child, InfoLevel), ",")
+	want := strings.Repeat(LogId+",", workers) + strings.Repeat("f,", workers-1) + "f"
+	if got != want {
+		t.Fatalf("并发追加后字段顺序 = %q, want %q", got, want)
+	}
 }
