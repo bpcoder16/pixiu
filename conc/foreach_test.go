@@ -115,3 +115,57 @@ func TestForEachPanic(t *testing.T) {
 		}
 	}
 }
+
+// cancelOnDoneContext 模拟通过入口检查后、启动 worker 前父 context 取消。
+type cancelOnDoneContext struct {
+	context.Context
+	cancel context.CancelCauseFunc
+	cause  error
+}
+
+func (c cancelOnDoneContext) Done() <-chan struct{} {
+	c.cancel(c.cause)
+	return c.Context.Done()
+}
+
+func TestForEachStopsSpawningAfterCancel(t *testing.T) {
+	items := make([]int, 512)
+	cause := errors.New("派发前取消")
+	fn := func(context.Context, *int) error {
+		t.Error("取消后仍执行了回调")
+		return nil
+	}
+	allocs := testing.AllocsPerRun(5, func() {
+		base, cancel := context.WithCancelCause(context.Background())
+		defer cancel(nil)
+		ctx := cancelOnDoneContext{
+			Context: base,
+			cancel:  cancel,
+			cause:   cause,
+		}
+		if err := ForEach(ctx, items, len(items), fn); err != cause {
+			t.Fatalf("期望返回 %v，得到 %v", cause, err)
+		}
+	})
+	// 未早停时每次 wg.Go 都会分配包装闭包，512 并发至少分配 511 次以上。
+	if allocs >= float64(len(items)) {
+		t.Fatalf("取消后仍启动全部 worker，%d 并发分配 %.0f 次", len(items), allocs)
+	}
+}
+
+func TestForEachEarlyStopCompletesAllItems(t *testing.T) {
+	items := make([]int, 128)
+	for round := 1; round <= 5; round++ {
+		if err := ForEach(t.Context(), items, 64, func(_ context.Context, item *int) error {
+			*item++
+			return nil
+		}); err != nil {
+			t.Fatalf("第 %d 轮失败: %v", round, err)
+		}
+		for i, got := range items {
+			if got != round {
+				t.Fatalf("第 %d 轮第 %d 项被处理 %d 次", round, i, got)
+			}
+		}
+	}
+}

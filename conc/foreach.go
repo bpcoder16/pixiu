@@ -43,6 +43,7 @@ func ForEach[T any](ctx context.Context, items []T, limit int, fn func(context.C
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
+	n := uint64(len(items))
 	var next atomic.Uint64
 	work := func() {
 		for ctx.Err() == nil {
@@ -59,6 +60,9 @@ func ForEach[T any](ctx context.Context, items []T, limit int, fn func(context.C
 	// 调用方也处理任务，额外 goroutine 数量只与并发上限和元素数的较小值有关。
 	var wg sync.WaitGroup
 	for range min(limit, len(items)) - 1 {
+		if ctx.Err() != nil || next.Load() >= n {
+			break
+		}
 		wg.Go(work)
 	}
 	work()
