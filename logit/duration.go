@@ -18,7 +18,7 @@ type durationState struct {
 }
 
 type downstreamDuration struct {
-	name     string // 登记时只存前缀，汇总时在副本上追加序号。
+	prefix   string
 	duration time.Duration
 }
 
@@ -64,11 +64,13 @@ func AddDownstreamDurationAuto(ctx context.Context, prefix string, duration time
 		state.downstream = make([]downstreamDuration, 0, 8)
 	}
 	state.downstream = append(state.downstream, downstreamDuration{
-		name:     prefix,
+		prefix:   prefix,
 		duration: duration,
 	})
 	state.mu.Unlock()
 }
+
+const durationSuffix = "_duration_ms"
 
 // durationFields 从请求级耗时记录获取一致快照，再按耗时和名称输出下游、自身和总耗时。
 func durationFields(fields []Field, state *durationState) []Field {
@@ -77,28 +79,51 @@ func durationFields(fields []Field, state *durationState) []Field {
 	snapshot := state.downstream
 	state.mu.RUnlock()
 
-	// 下游记录只追加，已有元素不再修改。锁外复制后按原下标编号，排序仅作用于副本。
-	entries := slices.Clone(snapshot)
-	for i := range entries {
-		entries[i].name = entries[i].name + "_" + strconv.Itoa(i+1)
-	}
-	slices.SortFunc(entries, func(a, b downstreamDuration) int {
-		if a.duration < b.duration {
-			return -1
-		}
-		if a.duration > b.duration {
-			return 1
-		}
-		return strings.Compare(a.name, b.name)
-	})
-
-	// 创建新切片，避免改写调用方传入字段的空余容量。
-	result := make([]Field, len(fields), len(fields)+len(entries)+2)
+	// 记录只追加，锁外可读已有元素。只排序新切片中的下游字段，保留调用方的顺序和空余容量。
+	n := len(fields) + len(snapshot)
+	result := make([]Field, n, n+2)
 	copy(result, fields)
+	downstream := result[len(fields):]
 	var downstreamTotal time.Duration
-	for _, entry := range entries {
-		result = append(result, Dur(entry.name+"_duration_ms", entry.duration))
-		downstreamTotal += entry.duration
+	if len(snapshot) == 1 {
+		downstreamTotal = snapshot[0].duration
+		downstream[0] = Dur(snapshot[0].prefix+"_1"+durationSuffix, downstreamTotal)
+	} else if len(snapshot) > 1 {
+		downstreamTotal = fillDownstreamFields(downstream, snapshot)
+		slices.SortFunc(downstream, func(a, b Field) int {
+			if time.Duration(a.num) < time.Duration(b.num) {
+				return -1
+			}
+			if time.Duration(a.num) > time.Duration(b.num) {
+				return 1
+			}
+			// 同耗时按原始名称排序，带上后缀会把 db_10 排在 db_1 前面。
+			return strings.Compare(a.Key[:len(a.Key)-len(durationSuffix)], b.Key[:len(b.Key)-len(durationSuffix)])
+		})
 	}
 	return append(result, Dur("self_duration_ms", total-downstreamTotal), Dur("total_duration_ms", total))
+}
+
+// fillDownstreamFields 按登记顺序生成字段，所有键共享本次汇总的字符串存储。
+func fillDownstreamFields(dst []Field, entries []downstreamDuration) time.Duration {
+	// 按最大编号的位数预留容量，避免逐条拼接和扩容。
+	var digits [20]byte
+	width := len(strconv.AppendInt(digits[:0], int64(len(entries)), 10))
+	size := len(entries) * (1 + width + len(durationSuffix))
+	for _, entry := range entries {
+		size += len(entry.prefix)
+	}
+	var keys strings.Builder
+	keys.Grow(size)
+	var total time.Duration
+	for i, entry := range entries {
+		start := keys.Len()
+		keys.WriteString(entry.prefix)
+		keys.WriteByte('_')
+		keys.Write(strconv.AppendInt(digits[:0], int64(i+1), 10))
+		keys.WriteString(durationSuffix)
+		dst[i] = Dur(keys.String()[start:], entry.duration)
+		total += entry.duration
+	}
+	return total
 }

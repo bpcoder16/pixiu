@@ -46,6 +46,45 @@ func TestDurationFieldsKeepsRegistrationOrder(t *testing.T) {
 	}
 }
 
+func TestDurationFieldsSortsSignedDurations(t *testing.T) {
+	ctx := NewDurationScope(t.Context())
+	AddDownstreamDurationAuto(ctx, "db", time.Second)
+	AddDownstreamDurationAuto(ctx, "cache_main", -time.Millisecond)
+	AddDownstreamDurationAuto(ctx, "db", 0)
+	fields := []Field{Str("route", "/orders")}
+	got := durationFields(fields, durationFromContext(ctx))
+	want := []Field{
+		fields[0],
+		Dur("cache_main_2_duration_ms", -time.Millisecond),
+		Dur("db_3_duration_ms", 0),
+		Dur("db_1_duration_ms", time.Second),
+	}
+	for i, field := range want {
+		if got[i] != field {
+			t.Errorf("字段[%d] = %v, want %v", i, got[i], field)
+		}
+	}
+}
+
+func TestDurationFieldsAllocations(t *testing.T) {
+	ctx := NewDurationScope(t.Context())
+	for i := range 100 {
+		AddDownstreamDurationAuto(ctx, "db", time.Duration(100-i))
+	}
+	state := durationFromContext(ctx)
+	var fields []Field
+	allocs := testing.AllocsPerRun(100, func() {
+		fields = durationFields(nil, state)
+	})
+	if got := fields[0].Key; got != "db_100_duration_ms" {
+		t.Fatalf("三位数编号字段 = %q", got)
+	}
+	// 只分配结果切片和整批字段名，避免记录增多时逐条分配。
+	if allocs > 2 {
+		t.Fatalf("汇总 100 条下游记录分配了 %v 次，期望不超过 2 次", allocs)
+	}
+}
+
 func TestNewDurationScopeIsolatesTiming(t *testing.T) {
 	type valueKey struct{}
 	parent, cancel := context.WithCancel(context.WithValue(context.Background(), valueKey{}, "kept"))
