@@ -11,6 +11,8 @@ import (
 )
 
 // Logger 是 pixiu 日志的核心接口。业务代码只依赖它,不依赖任何具体实现。
+// 日志调用返回前，调用方不得修改传入的 fields 切片及其元素（含 Defer、Any 和自定义 Encoder 回调中），
+// 返回后可复用该切片。
 type Logger interface {
 	// Debug 打印 Debug 级别日志。
 	Debug(ctx context.Context, msg string, fields ...Field)
@@ -78,11 +80,20 @@ type coreLogger struct {
 
 var _ Logger = (*coreLogger)(nil)
 
-// lineState 是每条日志记录的复用状态:编码缓冲 + 字段暂存。
+// lineState 是每条日志记录的复用状态:编码缓冲 + ctx 字段快照。
 type lineState struct {
 	buf   []byte
 	order []Field
 }
+
+const (
+	lineBufInitCap   = 256
+	lineOrderInitCap = 12
+	// 归还 sync.Pool 的容量上限:常规 50 KiB 级大日志继续复用,
+	// 偶发超大日志或海量上下文字段丢弃,避免池长期占用过多内存。
+	lineBufMaxPoolCap   = 128 << 10
+	lineOrderMaxPoolCap = 128
+)
 
 // bitIndex 返回级别比特位序号(Debug=0 … Fatal=4);非法值返回 -1。
 // TrailingZeros16 是单条指令(TZCNT),禁用路径热身检查零循环。
@@ -177,14 +188,22 @@ func (l *coreLogger) Output(ctx context.Context, level Level, callDepth int, msg
 	w := l.levelWriter[i]
 	ls, _ := l.pool.Get().(*lineState)
 	if ls == nil {
-		ls = &lineState{buf: make([]byte, 0, 256), order: make([]Field, 0, 12)}
+		ls = &lineState{
+			buf:   make([]byte, 0, lineBufInitCap),
+			order: make([]Field, 0, lineOrderInitCap),
+		}
 	}
 	ls.buf = ls.buf[:0]
 	ls.order = ls.order[:0]
 	defer func() {
 		// 归还前释放请求字段引用；编码或写入 panic 时也不能留在池中。
-		clear(ls.order)
-		l.pool.Put(ls)
+		// 超出上限的大缓冲不再放回池中，避免偶发大日志长期驻留内存。
+		if len(ls.order) > 0 {
+			clear(ls.order)
+		}
+		if cap(ls.buf) <= lineBufMaxPoolCap && cap(ls.order) <= lineOrderMaxPoolCap {
+			l.pool.Put(ls)
+		}
 	}()
 
 	if l.caller {
@@ -207,16 +226,17 @@ func (l *coreLogger) Output(ctx context.Context, level Level, callDepth int, msg
 		ls.buf = l.encoder.AppendPrefix(ls.buf, level, time.Now(), "")
 	}
 
-	ls.order = append(ls.order, l.base...)
-	eachVisible(ctx, level, func(f Field) {
-		ls.order = append(ls.order, f)
-	})
-	ls.order = append(ls.order, fields...)
-	for _, f := range ls.order {
-		if f.typ == deferType || l.filterKeys != nil {
-			f = l.prepareField(f)
-		}
-		ls.buf = l.encoder.AppendField(ls.buf, f)
+	// 先快照 ctx 字段再编码，避免在字段存储读锁内执行 Defer 回调，
+	// 同时省去不可变的 l.base 和局部 fields 搬入 ls.order 与清零的开销。
+	ls.order = appendVisibleFields(ls.order, ctx, level)
+	if len(l.base) > 0 {
+		ls.buf = l.appendFields(ls.buf, l.base)
+	}
+	if len(ls.order) > 0 {
+		ls.buf = l.appendFields(ls.buf, ls.order)
+	}
+	if len(fields) > 0 {
+		ls.buf = l.appendFields(ls.buf, fields)
 	}
 
 	ls.buf = l.encoder.AppendMessage(ls.buf, msg)
@@ -258,6 +278,23 @@ func (l *coreLogger) recordWriteError(err error) {
 func (l *coreLogger) WriteErrors() int64 { return l.writeState.countValue() }
 
 func (l *coreLogger) LastWriteError() error { return l.writeState.lastValue() }
+
+func (l *coreLogger) appendFields(buf []byte, fields []Field) []byte {
+	if l.filterKeys == nil {
+		for i := range fields {
+			f := fields[i]
+			if f.typ == deferType {
+				f = l.prepareField(f)
+			}
+			buf = l.encoder.AppendField(buf, f)
+		}
+		return buf
+	}
+	for i := range fields {
+		buf = l.encoder.AppendField(buf, l.prepareField(fields[i]))
+	}
+	return buf
+}
 
 // prepareField 在字段收集完成后执行脱敏与 Defer 求值,
 // 避免 context 字段的回调发生在 fieldStore 的读锁内。

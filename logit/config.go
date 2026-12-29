@@ -123,11 +123,16 @@ func New(opts ...Option) (Logger, error) {
 	minLevel := &atomic.Uint32{}
 	minLevel.Store(uint32(c.minLevel))
 	l := &coreLogger{
-		encoder:      c.encoder,
-		minLevel:     minLevel,
-		caller:       c.caller,
-		targets:      targets,
-		pool:         &sync.Pool{New: func() any { return &lineState{buf: make([]byte, 0, 256), order: make([]Field, 0, 12)} }},
+		encoder:  c.encoder,
+		minLevel: minLevel,
+		caller:   c.caller,
+		targets:  targets,
+		pool: &sync.Pool{New: func() any {
+			return &lineState{
+				buf:   make([]byte, 0, lineBufInitCap),
+				order: make([]Field, 0, lineOrderInitCap),
+			}
+		}},
 		writeState:   &writeErrorTracker{},
 		onWriteError: c.onWriteError,
 	}

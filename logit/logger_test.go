@@ -990,3 +990,230 @@ func TestLargeLineSynchronousWrite(t *testing.T) {
 		t.Errorf("big body occurrences = %d, want 5 (torn or lost)", c)
 	}
 }
+
+func TestLoggerOutputAvoidsStagingBaseAndCallFields(t *testing.T) {
+	l, buf := newTestLogger(t, OptFilterKeys("secret"))
+	var states []*lineState
+	cl := l.(*coreLogger)
+	cl.pool.New = func() any {
+		state := &lineState{
+			buf:   make([]byte, 0, lineBufInitCap),
+			order: make([]Field, 0, lineOrderInitCap),
+		}
+		states = append(states, state)
+		return state
+	}
+
+	fields := make([]Field, 140)
+	for i := range fields {
+		fields[i] = Int("k", i)
+	}
+	ctx := WithContext(context.Background())
+	AddMeta(ctx, Str("trace", "t1"))
+	svc := l.With(fields...)
+	svc.Info(ctx, "many fields", fields...)
+
+	// 调用返回后复用切片。带 Defer 和 Any 的调用点字段也应直接编码。
+	buf.Reset()
+	fields[0] = Defer("lazy", func() Field {
+		return Int("ignored", 1)
+	})
+	fields[1] = Any("payload", map[string]int{"n": 2})
+	fields[2] = Str("secret", "private")
+	svc.Info(ctx, "reused", fields...)
+	if !strings.Contains(buf.String(), `trace=[t1] lazy=[1] payload=[{"n":2}] secret=[***]`) {
+		t.Fatalf("复用切片后的字段顺序、求值或脱敏错误: %s", buf)
+	}
+	if fields[0].Type() != deferType || fields[2].str != "private" {
+		t.Fatal("求值或脱敏改写了调用方的字段")
+	}
+	if len(states) == 0 {
+		t.Fatal("未观察到分配的 lineState")
+	}
+	for _, state := range states {
+		if cap(state.order) > lineOrderInitCap {
+			t.Errorf("预埋和调用点字段不应进入 ls.order，cap(order)=%d", cap(state.order))
+		}
+	}
+}
+
+func TestLoggerBaseDeferPreservesContextSnapshot(t *testing.T) {
+	l, buf := newTestLogger(t, OptFilterKeys("secret"))
+	ctx := WithContext(context.Background())
+	AddMeta(ctx, Str("trace", "t1"))
+	svc := l.With(
+		Str("secret", "base-secret"),
+		Defer("base_defer", func() Field {
+			AddField(ctx, Str("added_during_base", "late"))
+			return Str("ignored", "base-ok")
+		}),
+	)
+
+	callFields := make([]Field, 0, 140)
+	for i := range 138 {
+		callFields = append(callFields, Int(fmt.Sprintf("k%03d", i), i))
+	}
+	callFields = append(
+		callFields,
+		Str("secret", "call-secret"),
+		Defer("call_defer", func() Field {
+			return Str("ignored", "call-ok")
+		}),
+	)
+
+	svc.Info(ctx, "many fields", callFields...)
+	line := buf.String()
+	remaining := line
+	for _, want := range []string{
+		"secret=[***]",
+		"base_defer=[base-ok]",
+		"trace=[t1]",
+		"k000=[0]",
+		"k137=[137]",
+		"secret=[***]",
+		"call_defer=[call-ok]",
+	} {
+		at := strings.Index(remaining, want)
+		if at < 0 {
+			t.Fatalf("缺少预期字段或顺序错误 %q: %q", want, line)
+		}
+		remaining = remaining[at+len(want):]
+	}
+	if got := strings.Count(line, "secret=[***]"); got != 2 {
+		t.Fatalf("脱敏字段次数 = %d，期望 2: %q", got, line)
+	}
+	if strings.Contains(line, "base-secret") || strings.Contains(line, "call-secret") {
+		t.Fatalf("脱敏字段泄露: %q", line)
+	}
+	if strings.Contains(line, "added_during_base") {
+		t.Fatalf("编码前应已固定 ctx 快照，不应输出 Defer 期间新增字段: %q", line)
+	}
+}
+
+func TestLoggerOutputNoFilterKeysMixedDefer(t *testing.T) {
+	l, buf := newTestLogger(t)
+	ctx := WithContext(context.Background())
+	AddMeta(ctx, Str("trace", "t1"))
+	AddField(ctx, Defer("ctx_defer", func() Field {
+		return Str("ignored", "ctx-ok")
+	}))
+	svc := l.With(
+		Str("mod", "order"),
+		Defer("base_defer", func() Field {
+			return Str("ignored", "base-ok")
+		}),
+	)
+
+	callFields := []Field{
+		Int("n", 1),
+		Defer("call_defer", func() Field {
+			return Str("ignored", "call-ok")
+		}),
+	}
+	svc.Info(ctx, "no filter", callFields...)
+	line := buf.String()
+	wantSeq := "mod=[order] base_defer=[base-ok] trace=[t1] ctx_defer=[ctx-ok] n=[1] call_defer=[call-ok]"
+	if !strings.Contains(line, wantSeq) {
+		t.Fatalf("无 filterKeys 路径字段顺序或求值错误: %q", line)
+	}
+	if callFields[1].Type() != deferType {
+		t.Fatal("无 filterKeys 路径不应改写调用方字段")
+	}
+}
+
+func TestLoggerPoolDropsOversizedState(t *testing.T) {
+	t.Run("oversized buf", func(t *testing.T) {
+		l, _ := newTestLogger(t)
+		cl := l.(*coreLogger)
+		cl.pool = &sync.Pool{}
+
+		payload := strings.Repeat("x", lineBufMaxPoolCap+1)
+		cl.Info(context.Background(), "huge", Str("body", payload))
+		if got := cl.pool.Get(); got != nil {
+			t.Fatalf("超过上限的 buf 不应归还到 pool，cap(buf)=%d", cap(got.(*lineState).buf))
+		}
+	})
+
+	t.Run("oversized ctx order", func(t *testing.T) {
+		l, _ := newTestLogger(t)
+		cl := l.(*coreLogger)
+		cl.pool = &sync.Pool{}
+
+		ctx := WithContext(context.Background())
+		for i := range lineOrderMaxPoolCap + 1 {
+			AddField(ctx, Int("f", i))
+		}
+		cl.Info(ctx, "many ctx fields")
+		if got := cl.pool.Get(); got != nil {
+			t.Fatalf("超过上限的 order 不应归还到 pool，cap(order)=%d", cap(got.(*lineState).order))
+		}
+	})
+
+	t.Run("panic with oversized buf drops state and clears order", func(t *testing.T) {
+		l, _ := newTestLogger(t)
+		cl := l.(*coreLogger)
+		cl.encoder = failingFieldEncoder{}
+		var allocated *lineState
+		cl.pool = &sync.Pool{
+			New: func() any {
+				allocated = &lineState{
+					buf:   make([]byte, 0, lineBufInitCap),
+					order: make([]Field, 0, lineOrderInitCap),
+				}
+				return allocated
+			},
+		}
+
+		ctx := WithContext(context.Background())
+		payload := strings.Repeat("x", lineBufMaxPoolCap+1)
+		AddMeta(ctx, Str("trace", "t1"))
+		// 先让 ctx 段编码返回使 ls.buf 超过池上限，再在调用点编码时触发自定义 Encoder panic。
+		AddField(ctx, Str("body", payload))
+		func() {
+			defer func() {
+				if r := recover(); r != "encode failed" {
+					t.Fatalf("panic = %v，期望 encode failed", r)
+				}
+			}()
+			cl.Info(ctx, "huge panic", Str("lazy", "boom"))
+		}()
+		if allocated == nil {
+			t.Fatal("未观察到分配的 lineState")
+		}
+		for i, field := range allocated.order[:cap(allocated.order)] {
+			if field.Key != "" || field.str != "" || field.val != nil {
+				t.Errorf("panic 丢弃前第 %d 个 ctx 字段仍持有引用", i)
+			}
+		}
+		// 置空 New 后检查池中是否归还了超限对象。
+		cl.pool.New = nil
+		if got := cl.pool.Get(); got != nil {
+			t.Fatalf("panic 且 buf 超限的对象不应归还到 pool，cap(buf)=%d", cap(got.(*lineState).buf))
+		}
+	})
+
+	t.Run("50KiB log stays within pool cap", func(t *testing.T) {
+		l, _ := newTestLogger(t, OptEncoder(DefaultJSONEncoder))
+		var states []*lineState
+		cl := l.(*coreLogger)
+		cl.pool.New = func() any {
+			state := &lineState{
+				buf:   make([]byte, 0, lineBufInitCap),
+				order: make([]Field, 0, lineOrderInitCap),
+			}
+			states = append(states, state)
+			return state
+		}
+
+		payload := strings.Repeat("x", 50<<10)
+		cl.Info(context.Background(), "50k", Str("body", payload))
+		if len(states) == 0 {
+			t.Fatal("未观察到分配的 lineState")
+		}
+		for _, state := range states {
+			if cap(state.buf) > lineBufMaxPoolCap {
+				t.Errorf("50KiB 日志缓冲 cap=%d 超过了池上限 %d", cap(state.buf), lineBufMaxPoolCap)
+			}
+		}
+	})
+}

@@ -8,18 +8,20 @@ import (
 )
 
 func collectCtxFields(ctx context.Context, lineLevel Level) []string {
-	var keys []string
-	eachVisible(ctx, lineLevel, func(f Field) {
-		keys = append(keys, f.Key)
-	})
+	fields := appendVisibleFields(nil, ctx, lineLevel)
+	keys := make([]string, len(fields))
+	for i, f := range fields {
+		keys[i] = f.Key
+	}
 	return keys
 }
 
 func collectCtxFieldValues(ctx context.Context, lineLevel Level) []string {
-	var fields []string
-	eachVisible(ctx, lineLevel, func(f Field) {
-		fields = append(fields, f.Key+"="+f.str)
-	})
+	visible := appendVisibleFields(nil, ctx, lineLevel)
+	fields := make([]string, len(visible))
+	for i, f := range visible {
+		fields[i] = f.Key + "=" + f.str
+	}
 	return fields
 }
 

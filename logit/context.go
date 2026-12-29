@@ -29,13 +29,16 @@ type fieldStore struct {
 	fields []ctxField
 }
 
-// rangeFields 按添加顺序遍历字段。
-func (s *fieldStore) rangeFields(fn func(f ctxField)) {
+// appendVisible 按添加顺序追加在 lineLevel 级别可见的字段。
+func (s *fieldStore) appendVisible(dst []Field, lineLevel Level) []Field {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, f := range s.fields {
-		fn(f)
+	for i := range s.fields {
+		if s.fields[i].vis.Is(lineLevel) {
+			dst = append(dst, s.fields[i].field)
+		}
 	}
+	s.mu.RUnlock()
+	return dst
 }
 
 func storesFromContext(ctx context.Context) *fieldStores {
@@ -102,18 +105,14 @@ func mustStore(ctx context.Context, index int) *fieldStore {
 	panic(fmt.Sprintf("logit: context not initialized, call logit.WithContext first (missing %v store)", index))
 }
 
-// eachVisible 是编码热路径:按"meta 作用域在前、普通作用域在后"的顺序,
-// 把在 lineLevel 级别可见的字段依次交给 fn。
-func eachVisible(ctx context.Context, lineLevel Level, fn func(f Field)) {
+// appendVisibleFields 是编码热路径:按"meta 作用域在前、普通作用域在后"的顺序,
+// 把在 lineLevel 级别可见的字段依次追加到 dst。
+func appendVisibleFields(dst []Field, ctx context.Context, lineLevel Level) []Field {
 	stores := storesFromContext(ctx)
 	if stores == nil {
-		return
+		return dst
 	}
-	visit := func(cf ctxField) {
-		if cf.vis.Is(lineLevel) {
-			fn(cf.field)
-		}
-	}
-	stores[metaIndex].rangeFields(visit)
-	stores[ordinaryIndex].rangeFields(visit)
+	dst = stores[metaIndex].appendVisible(dst, lineLevel)
+	dst = stores[ordinaryIndex].appendVisible(dst, lineLevel)
+	return dst
 }

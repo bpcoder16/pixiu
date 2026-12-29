@@ -42,6 +42,10 @@
 // 仍会校验调用点保留字段。构造字段前有昂贵计算时，可先用 Enabled 判断。
 // 无 ctx 的 logit.With 始终基于默认 Logger。上例 Output 的 callDepth=0 指向其直接调用者。
 //
+// 内置 Logger 直接读取调用点字段。日志调用返回前，调用方不得修改传入的 fields 切片
+// 及其元素，包括在 Defer 回调、Any 的自定义序列化方法和自定义 Encoder 中。
+// 返回后可复用该切片。
+//
 // 统一记录下游调用时，可用 DownstreamFields 生成四个标准字段：
 //
 //	fields := logit.DownstreamFields("httpcall", "wechat", 12*time.Millisecond,
