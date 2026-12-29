@@ -10,6 +10,67 @@ import (
 // timestampLayout 统一日志前缀与 Time 字段的固定毫秒 ISO 8601/RFC 3339 格式。
 const timestampLayout = "2006-01-02T15:04:05.000Z07:00"
 
+// appendTimestamp 按 timestampLayout 直接写入数字，年份或时区小时超出固定位宽时回退到标准库。
+func appendTimestamp(buf []byte, t time.Time) []byte {
+	const maxFastZoneOffsetSec = 100 * 3600
+	_, offset := t.Zone()
+	if offset <= -maxFastZoneOffsetSec || offset >= maxFastZoneOffsetSec {
+		return t.AppendFormat(buf, timestampLayout)
+	}
+	year, month, day := t.Date()
+	if year < 0 || year > 9999 {
+		return t.AppendFormat(buf, timestampLayout)
+	}
+	hour, min, sec := t.Clock()
+	ms := t.Nanosecond() / 1_000_000
+
+	var tmp [29]byte
+	tmp[0] = byte('0' + year/1000)
+	tmp[1] = byte('0' + (year/100)%10)
+	tmp[2] = byte('0' + (year/10)%10)
+	tmp[3] = byte('0' + year%10)
+	tmp[4] = '-'
+	tmp[5] = byte('0' + month/10)
+	tmp[6] = byte('0' + month%10)
+	tmp[7] = '-'
+	tmp[8] = byte('0' + day/10)
+	tmp[9] = byte('0' + day%10)
+	tmp[10] = 'T'
+	tmp[11] = byte('0' + hour/10)
+	tmp[12] = byte('0' + hour%10)
+	tmp[13] = ':'
+	tmp[14] = byte('0' + min/10)
+	tmp[15] = byte('0' + min%10)
+	tmp[16] = ':'
+	tmp[17] = byte('0' + sec/10)
+	tmp[18] = byte('0' + sec%10)
+	tmp[19] = '.'
+	tmp[20] = byte('0' + ms/100)
+	tmp[21] = byte('0' + (ms/10)%10)
+	tmp[22] = byte('0' + ms%10)
+
+	if offset == 0 {
+		tmp[23] = 'Z'
+		return append(buf, tmp[:24]...)
+	}
+	// 与标准库 stdISO8601ColonTZ 一致：按截断后的整分钟决定符号。
+	zone := offset / 60
+	if zone < 0 {
+		tmp[23] = '-'
+		zone = -zone
+	} else {
+		tmp[23] = '+'
+	}
+	zh := zone / 60
+	zm := zone % 60
+	tmp[24] = byte('0' + zh/10)
+	tmp[25] = byte('0' + zh%10)
+	tmp[26] = ':'
+	tmp[27] = byte('0' + zm/10)
+	tmp[28] = byte('0' + zm%10)
+	return append(buf, tmp[:29]...)
+}
+
 // Encoder 负责把一条日志记录的各部分按顺序追加进字节缓冲。
 // 全部方法以 append 风格工作,编码过程零中间对象分配。
 // 包外自定义实现仅支持包装或嵌入内置编码器,由内置编码器处理 Field；
@@ -44,7 +105,7 @@ var DefaultTextEncoder = TextEncoder{}
 func (TextEncoder) AppendPrefix(buf []byte, level Level, now time.Time, caller string) []byte {
 	buf = append(buf, level.String()...)
 	buf = append(buf, ": "...)
-	buf = now.AppendFormat(buf, timestampLayout)
+	buf = appendTimestamp(buf, now)
 	if caller != "" {
 		buf = append(buf, ' ')
 		buf = append(buf, caller...)
@@ -105,7 +166,7 @@ func appendFieldValue(buf []byte, f Field) []byte {
 		// 时长以毫秒浮点数输出,固定保留三位小数。
 		return strconv.AppendFloat(buf, float64(int64(f.num))/float64(time.Millisecond), 'f', 3, 64)
 	case timeType:
-		return f.val.(time.Time).AppendFormat(buf, timestampLayout)
+		return appendTimestamp(buf, f.val.(time.Time))
 	case reflectType:
 		b, failure := marshalAny(f.val)
 		if b == nil {

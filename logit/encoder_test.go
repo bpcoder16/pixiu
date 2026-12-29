@@ -66,6 +66,81 @@ func TestTextEncoderNoCaller(t *testing.T) {
 	}
 }
 
+func TestTimestampMatchesStdlib(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatalf("load America/New_York: %v", err)
+	}
+
+	samples := []time.Time{
+		{}, // 0001-01-01 UTC 零值
+		time.Now(),
+		time.Date(1969, 12, 31, 23, 59, 59, 999999999, time.UTC),
+		time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(1900, 2, 28, 23, 59, 59, 123456789, time.UTC),
+		time.Date(1900, 3, 1, 0, 0, 0, 1000000, time.UTC),
+		time.Date(2000, 2, 29, 12, 34, 56, 789000000, time.FixedZone("CST", 8*3600)),
+		time.Date(2024, 2, 29, 23, 59, 59, 999000000, time.FixedZone("IST", 5*3600+30*60)),
+		time.Date(2026, 9, 14, 0, 0, 0, 5000000, time.FixedZone("EST", -5*3600)),
+		time.Date(2026, 9, 14, 18, 5, 9, 42000000, time.FixedZone("NST", -(3*3600+30*60))),
+		time.Date(2026, 9, 14, 18, 5, 9, 0, time.FixedZone("GMT0", 0)),
+		time.Date(2026, 9, 14, 18, 5, 9, 0, time.FixedZone("pos-submin", 30)),
+		time.Date(2026, 9, 14, 18, 5, 9, 0, time.FixedZone("neg-submin", -30)),
+		time.Date(2026, 9, 14, 18, 5, 9, 0, time.FixedZone("pos-oddsec", 90)),
+		time.Date(2026, 9, 14, 18, 5, 9, 0, time.FixedZone("neg-oddsec", -90)),
+		time.Date(2026, 9, 14, 18, 5, 9, 0, time.FixedZone("max-2digit", 99*3600+59*60)),
+		time.Date(2026, 9, 14, 18, 5, 9, 0, time.FixedZone("min-2digit", -(99*3600+59*60))),
+		time.Date(2026, 9, 14, 18, 5, 9, 0, time.FixedZone("over-100h", 100*3600)),
+		time.Date(2026, 9, 14, 18, 5, 9, 0, time.FixedZone("under-100h", -100*3600)),
+		// 夏令时切换前后
+		time.Date(2026, 3, 8, 1, 59, 59, 999000000, ny),
+		time.Date(2026, 3, 8, 3, 0, 0, 0, ny),
+		// 回拨时本地 01:30 出现两次，从 UTC 明确选中各自的偏移。
+		time.Date(2026, 11, 1, 5, 30, 0, 0, time.UTC).In(ny), // 01:30 -04:00
+		time.Date(2026, 11, 1, 6, 30, 0, 0, time.UTC).In(ny), // 01:30 -05:00
+		// 年份边界：0000 年初、负年份、9999 年末、5 位年份
+		time.Date(0, 1, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(0, 2, 29, 23, 59, 59, 999000000, time.UTC),
+		time.Date(0, 3, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(-5, 6, 15, 8, 9, 10, 11000000, time.UTC),
+		time.Date(9999, 12, 31, 23, 59, 59, 999000000, time.UTC),
+		time.Date(9999, 12, 31, 23, 59, 59, 999000000, time.FixedZone("max-2digit", 99*3600+59*60)),
+		time.Date(9999, 12, 31, 23, 59, 59, 999000000, time.FixedZone("min-2digit", -(99*3600+59*60))),
+		time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC),
+		// UTC 年份在四位数范围内，本地年份已越界。
+		time.Date(-1, 12, 31, 23, 59, 59, 999000000, time.FixedZone("west", -3600)),
+		time.Date(10000, 1, 1, 0, 0, 0, 0, time.FixedZone("east", 3600)),
+	}
+
+	// 额外覆盖跨越完整 400 年闰年周期的日期样本。
+	base := time.Date(1999, 12, 30, 12, 0, 0, 123000000, time.UTC)
+	for days := 0; days < 400*366; days += 97 {
+		samples = append(samples, base.AddDate(0, 0, days))
+	}
+
+	for _, ts := range samples {
+		want := string(ts.AppendFormat(nil, timestampLayout))
+
+		if got := string(appendTimestamp(nil, ts)); got != want {
+			t.Fatalf("appendTimestamp(%v) = %q, want %q", ts, got, want)
+		}
+		if got := string(DefaultTextEncoder.AppendPrefix(nil, InfoLevel, ts, "")); got != "INFO: "+want+" " {
+			t.Fatalf("TextEncoder.AppendPrefix(%v) = %q, want %q", ts, got, "INFO: "+want+" ")
+		}
+		if got := string(DefaultTextEncoder.AppendField(nil, Time("t", ts))); got != "t=["+want+"] " {
+			t.Fatalf("TextEncoder.AppendField(%v) = %q, want %q", ts, got, "t=["+want+"] ")
+		}
+		wantJSONPrefix := `{"level":"INFO","ts":"` + want + `",`
+		if got := string(DefaultJSONEncoder.AppendPrefix(nil, InfoLevel, ts, "")); got != wantJSONPrefix {
+			t.Fatalf("JSONEncoder.AppendPrefix(%v) = %q, want %q", ts, got, wantJSONPrefix)
+		}
+		wantJSONField := `"t":"` + want + `",`
+		if got := string(DefaultJSONEncoder.AppendField(nil, Time("t", ts))); got != wantJSONField {
+			t.Fatalf("JSONEncoder.AppendField(%v) = %q, want %q", ts, got, wantJSONField)
+		}
+	}
+}
+
 func TestTextEncoderEscapesRecordBoundaries(t *testing.T) {
 	got := encodeLine(InfoLevel, []Field{
 		Str("text", "line1\nline2\r\nvalue]\\tail\t\x01"),

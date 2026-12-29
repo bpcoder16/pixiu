@@ -53,6 +53,11 @@
 //	logit.Info(ctx, "downstream call", fields...)
 //
 // 四个标准字段名也可通过普通字段构造器直接写入。
+//
+// 内置文本和 JSON 编码器写入 ts 和 Time 字段时，部分时区（如 America/New_York）
+// 的某些日期需要反复推算夏令时偏移，编码可能慢于直接调用 time.Time.AppendFormat。
+// 这是预期的性能退化，不影响时间戳的值和格式。实际业务遇到时，将按对应负载复现并优化。
+//
 // JSONEncoder 对 Str、Any 和下游详情统一按 encoding/json 的 SetEscapeHTML(false)
 // 规则转义，保留 <、> 和 &。文本编码器的 Any 仍沿用 json.Marshal 的转义规则。
 // 使用 JSONEncoder 时，调用方须保证 Any 中的 json.RawMessage（含嵌套字段）和自定义

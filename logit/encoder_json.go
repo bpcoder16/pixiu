@@ -30,7 +30,7 @@ func (JSONEncoder) AppendPrefix(buf []byte, level Level, now time.Time, caller s
 	buf = append(buf, `{"`+levelKey+`":`...)
 	buf = appendJSONString(buf, level.String())
 	buf = append(buf, `,"`+tsKey+`":"`...)
-	buf = now.AppendFormat(buf, timestampLayout)
+	buf = appendTimestamp(buf, now)
 	buf = append(buf, '"')
 	if caller != "" {
 		buf = append(buf, `,"`+callerKey+`":`...)
@@ -106,7 +106,7 @@ func appendJSONValue(buf []byte, f Field) []byte {
 		return strconv.AppendFloat(buf, float64(int64(f.num))/float64(time.Millisecond), 'f', 3, 64)
 	case timeType:
 		buf = append(buf, '"')
-		buf = f.val.(time.Time).AppendFormat(buf, timestampLayout)
+		buf = appendTimestamp(buf, f.val.(time.Time))
 		return append(buf, '"')
 	case reflectType:
 		return appendJSONReflectValue(buf, f.val)
