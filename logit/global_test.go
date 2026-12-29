@@ -168,6 +168,83 @@ func TestInfoDurationIsolatesFieldPanic(t *testing.T) {
 	}
 }
 
+func TestInfoDurationDisabled(t *testing.T) {
+	var buf bytes.Buffer
+	logger := logit.MustNew(logit.OptWriter(logit.NewWriter(&buf)), logit.OptMinLevel(logit.WarnLevel))
+	old := logit.Default()
+	logit.SetDefault(logger)
+	defer logit.SetDefault(old)
+	ctx := logit.NewRequestScope(t.Context())
+	logit.AddDownstreamDurationAuto(ctx, "db", time.Millisecond)
+	lazy := logit.Defer("lazy", func() logit.Field {
+		t.Fatal("关闭 Info 时不应执行 Defer")
+		return logit.Field{}
+	})
+	allocs := testing.AllocsPerRun(100, func() {
+		logit.InfoDuration(ctx, "skipped", logit.Int("status", 200), lazy)
+	})
+	if allocs != 0 || buf.Len() != 0 {
+		t.Errorf("关闭 Info 时分配 %v 次，输出 %q", allocs, buf.String())
+	}
+	func() {
+		defer func() {
+			if got := recover(); got != "logit: reserved field msg" {
+				t.Errorf("关闭 Info 时保留字段校验结果 = %v", got)
+			}
+		}()
+		logit.InfoDuration(ctx, "invalid", logit.Str("msg", "reserved"))
+	}()
+
+	if err := logit.SetMinLevel(logger, logit.InfoLevel); err != nil {
+		t.Fatal(err)
+	}
+	logit.InfoDuration(ctx, "enabled")
+	if !strings.Contains(buf.String(), "db_1_duration_ms=[1.000]") {
+		t.Fatalf("重新启用后丢失了已登记的耗时: %q", buf.String())
+	}
+
+	logit.SetDefault(logit.MustNew(logit.OptDispatch(logit.Target{
+		Levels: []logit.Level{logit.WarnLevel},
+		Writer: logit.NewWriter(&buf),
+	})))
+	if got := testing.AllocsPerRun(100, func() { logit.InfoDuration(ctx, "unrouted") }); got != 0 {
+		t.Errorf("Info 未配置 Writer 时仍然分配了 %v 次", got)
+	}
+}
+
+type durationCaptureLogger struct {
+	logit.Logger
+	fields []logit.Field
+}
+
+func (l *durationCaptureLogger) Output(_ context.Context, _ logit.Level, _ int, _ string, fields ...logit.Field) {
+	l.fields = fields
+}
+
+func TestInfoDurationCustomLoggerControlsFiltering(t *testing.T) {
+	// 嵌入的 Logger 关闭了 Info，包装器仍可在 Output 中自行处理字段。
+	logger := &durationCaptureLogger{Logger: logit.MustNew(
+		logit.OptWriter(logit.NewWriter(&bytes.Buffer{})),
+		logit.OptMinLevel(logit.WarnLevel),
+	)}
+	old := logit.Default()
+	logit.SetDefault(logger)
+	defer logit.SetDefault(old)
+	ctx := logit.NewRequestScope(t.Context())
+	logit.AddDownstreamDurationAuto(ctx, "db", time.Millisecond)
+	logit.InfoDuration(ctx, "measured", logit.Str("route", "/orders"))
+	if len(logger.fields) != 4 || logger.fields[0].Key != "route" || logger.fields[1].Key != "db_1_duration_ms" {
+		t.Fatalf("自定义 Logger 未收到完整汇总: %v", logger.fields)
+	}
+
+	fields := []logit.Field{logit.Str("route", "/orders")}
+	logit.InfoDuration(logit.WithoutDuration(ctx), "plain", fields...)
+	fields[0] = logit.Str("other", "changed")
+	if len(logger.fields) != 1 || logger.fields[0].Key != "route" {
+		t.Fatalf("自定义 Logger 收到的字段受调用方后续修改影响: %v", logger.fields)
+	}
+}
+
 func TestInfoDurationWithoutDownstream(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		buf := capture(t)

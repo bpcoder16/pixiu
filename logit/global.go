@@ -2,6 +2,7 @@ package logit
 
 import (
 	"context"
+	"slices"
 	"sync/atomic"
 )
 
@@ -52,14 +53,31 @@ func Info(ctx context.Context, msg string, fields ...Field) {
 // InfoDuration 与 Info 相同，ctx 已启用计时时追加下游、自身和总耗时。
 func InfoDuration(ctx context.Context, msg string, fields ...Field) {
 	l := LoggerFromContext(ctx)
-	// 仅为空操作 Logger 跳过汇总，其他 Logger 仍由 Output 校验字段并过滤级别。
 	if _, ok := l.(noopLogger); ok {
 		return
 	}
-	if state := durationFromContext(ctx); state != nil {
-		fields = durationFields(fields, state)
+	state := durationFromContext(ctx)
+	if core, ok := l.(*coreLogger); ok {
+		if state != nil {
+			// 提前跳过无效汇总仍须校验保留键。运行时级别可能变化，最终写入由 Output 决定。
+			rejectReservedFields(fields)
+			if !core.Enabled(InfoLevel) {
+				return
+			}
+			fields = durationFields(fields, state)
+		}
+		core.Output(ctx, InfoLevel, 1, msg, fields...)
+		return
 	}
-	l.Output(ctx, InfoLevel, 1, msg, fields...)
+
+	// 自定义 Logger 仍由 Output 自行过滤。传入独立切片，避免调用方的变参数组逃逸。
+	var out []Field
+	if state != nil {
+		out = durationFields(fields, state)
+	} else {
+		out = slices.Clone(fields)
+	}
+	l.Output(ctx, InfoLevel, 1, msg, out...)
 }
 
 func Warn(ctx context.Context, msg string, fields ...Field) {

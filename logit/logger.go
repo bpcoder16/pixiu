@@ -151,6 +151,12 @@ func (l *coreLogger) With(fields ...Field) Logger {
 	return &clone
 }
 
+func rejectReservedFields(fields []Field) {
+	for i := range fields {
+		rejectReservedField(fields[i].Key)
+	}
+}
+
 // Output 是所有日志方法的唯一汇聚点。
 //
 // 语义:
@@ -160,9 +166,7 @@ func (l *coreLogger) With(fields ...Field) Logger {
 //   - Defer 字段此刻才求值;命中 FilterKeys 的字段值打码为 ***
 //   - 写入失败不返回给业务调用,但通过 WriteErrorStats/回调保持可观测
 func (l *coreLogger) Output(ctx context.Context, level Level, callDepth int, msg string, fields ...Field) {
-	for _, f := range fields {
-		rejectReservedField(f.Key)
-	}
+	rejectReservedFields(fields)
 	i := l.enabledIndex(level)
 	if i < 0 {
 		if level == FatalLevel && l.exit != nil {
