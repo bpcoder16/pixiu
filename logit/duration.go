@@ -14,12 +14,16 @@ type startKey struct{}
 type durationState struct {
 	started    time.Time
 	mu         sync.RWMutex
-	downstream map[string]time.Duration
-	next       uint64
+	downstream []downstreamDuration
+}
+
+type downstreamDuration struct {
+	name     string // 登记时只存前缀，汇总时在副本上追加序号。
+	duration time.Duration
 }
 
 // WithStart 在 ctx 中记录首次调用的时间点；已有起点时原样返回。
-// 同时初始化请求级下游耗时表，不要求预先调用 WithContext。
+// 下游记录空间在首次登记时分配，不要求预先调用 WithContext。
 func WithStart(ctx context.Context) context.Context {
 	if durationFromContext(ctx) != nil {
 		return ctx
@@ -27,12 +31,11 @@ func WithStart(ctx context.Context) context.Context {
 	return NewDurationScope(ctx)
 }
 
-// NewDurationScope 创建独立起点和下游耗时表,保留 parent 的取消、期限及其他值。
+// NewDurationScope 创建独立起点和下游耗时记录，保留 parent 的取消、期限及其他值。
 // 嵌套的独立工作使用此入口;普通派生仍用 WithStart 保留首次计时。
 func NewDurationScope(parent context.Context) context.Context {
 	return context.WithValue(parent, startKey{}, &durationState{
-		started:    time.Now(),
-		downstream: make(map[string]time.Duration),
+		started: time.Now(),
 	})
 }
 
@@ -56,26 +59,29 @@ func AddDownstreamDurationAuto(ctx context.Context, prefix string, duration time
 		return
 	}
 	state.mu.Lock()
-	defer state.mu.Unlock()
-	state.next++
-	name := prefix + "_" + strconv.FormatUint(state.next, 10)
-	state.downstream[name] = duration
-}
-
-type downstreamDuration struct {
-	name     string
-	duration time.Duration
-}
-
-// durationFields 从请求级耗时表获取一致快照，再按耗时和名称输出下游、自身和总耗时。
-func durationFields(fields []Field, state *durationState) []Field {
-	total := time.Since(state.started)
-	state.mu.RLock()
-	entries := make([]downstreamDuration, 0, len(state.downstream))
-	for name, duration := range state.downstream {
-		entries = append(entries, downstreamDuration{name: name, duration: duration})
+	// 首次登记时预留少量空间，避免常见的多次下游调用在锁内连续扩容。
+	if state.downstream == nil {
+		state.downstream = make([]downstreamDuration, 0, 8)
 	}
+	state.downstream = append(state.downstream, downstreamDuration{
+		name:     prefix,
+		duration: duration,
+	})
+	state.mu.Unlock()
+}
+
+// durationFields 从请求级耗时记录获取一致快照，再按耗时和名称输出下游、自身和总耗时。
+func durationFields(fields []Field, state *durationState) []Field {
+	state.mu.RLock()
+	total := time.Since(state.started)
+	snapshot := state.downstream
 	state.mu.RUnlock()
+
+	// 下游记录只追加，已有元素不再修改。锁外复制后按原下标编号，排序仅作用于副本。
+	entries := slices.Clone(snapshot)
+	for i := range entries {
+		entries[i].name = entries[i].name + "_" + strconv.Itoa(i+1)
+	}
 	slices.SortFunc(entries, func(a, b downstreamDuration) int {
 		if a.duration < b.duration {
 			return -1
