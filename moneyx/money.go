@@ -1,7 +1,7 @@
 package moneyx
 
 import (
-	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -15,32 +15,69 @@ func YuanToCent(value string) (int64, error) {
 	if whole == "" || (hasDot && (fraction == "" || len(fraction) > 2)) {
 		return 0, ErrInvalidFormat
 	}
-	for _, part := range []string{whole, fraction} {
+
+	limit := uint64(math.MaxInt64)
+	if negative {
+		// 负数的最大绝对值比正数上限大 1。
+		limit = uint64(math.MaxInt64) + 1
+	}
+
+	var cents uint64
+	overflow := false
+	// 发生溢出时不提前返回，继续校验剩余字节，保证 ErrInvalidCharacter 优先于 ErrOverflow。
+	for _, part := range [2]string{whole, fraction} {
 		for i := range len(part) {
-			if part[i] < '0' || part[i] > '9' {
+			c := part[i]
+			if c < '0' || c > '9' {
 				return 0, ErrInvalidCharacter
+			}
+			if !overflow {
+				d := uint64(c - '0')
+				if cents > (limit-d)/10 {
+					overflow = true
+				} else {
+					cents = cents*10 + d
+				}
 			}
 		}
 	}
-	// 小数补齐两位并保留负号后直接解析为分，避免浮点运算，也覆盖 int64 最小值。
-	fraction += strings.Repeat("0", 2-len(fraction))
-	amount := whole + fraction
-	if negative {
-		amount = "-" + amount
-	}
-	cents, err := strconv.ParseInt(amount, 10, 64)
-	if err != nil {
+	if overflow {
 		return 0, ErrOverflow
 	}
-	return cents, nil
+
+	// 小数不足两位时按分补齐倍率（0 位乘 100，1 位乘 10）。
+	switch len(fraction) {
+	case 0:
+		if cents > limit/100 {
+			return 0, ErrOverflow
+		}
+		cents *= 100
+	case 1:
+		if cents > limit/10 {
+			return 0, ErrOverflow
+		}
+		cents *= 10
+	}
+
+	if negative {
+		// 使用无符号取补再转为 int64，统一覆盖负零与 math.MinInt64。
+		return int64(-cents), nil
+	}
+	return int64(cents), nil
 }
 
 // CentToYuan 将 int64 分金额转换为元字符串，固定保留两位小数，不损失精度，零输出为 "0.00"。
 func CentToYuan(value int64) string {
 	whole, fraction := value/100, value%100
+	// int64 最小值对应 "-92233720368547758.08"（21 字节），24 字节栈缓冲覆盖全部取值。
+	var buf [24]byte
+	b := buf[:0]
 	if value < 0 {
 		// 先拆出整数和小数部分再取反，避免直接对 int64 最小值取反溢出。
-		return fmt.Sprintf("-%d.%02d", -whole, -fraction)
+		b = append(b, '-')
+		whole, fraction = -whole, -fraction
 	}
-	return fmt.Sprintf("%d.%02d", whole, fraction)
+	b = strconv.AppendInt(b, whole, 10)
+	b = append(b, '.', byte('0'+fraction/10), byte('0'+fraction%10))
+	return string(b)
 }
