@@ -48,6 +48,7 @@ func TestIsEmail(t *testing.T) {
 	checkStrings(t, IsEmail, true, []string{
 		"user@example.com", "User.Name+tag@EXAMPLE.CO.UK", "a@b.c",
 		"!#$%&'*+-/=?^_`{|}~@example.com", "a.b@sub-domain.example",
+		"user@127.0.0.1", "user@example.123",
 		"user@xn--fsqu00a.xn--0zwm56d", longest,
 	})
 	checkStrings(t, IsEmail, false, []string{
@@ -66,11 +67,36 @@ func TestIsEmail(t *testing.T) {
 	})
 }
 
+func TestIsEmailLocalBytes(t *testing.T) {
+	t.Parallel()
+	// 放在两个字母之间，点在这里是合法分隔符。
+	const allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.!#$%&'*+-/=?^_`{|}~"
+	for i := range 256 {
+		s := "a" + string([]byte{byte(i)}) + "b@example.com"
+		want := strings.IndexByte(allowed, byte(i)) >= 0
+		if got := IsEmail(s); got != want {
+			t.Errorf("本地部分含字节 %#02x: 得到 %t，期望 %t", i, got, want)
+		}
+	}
+}
+
+func TestIsEmailAllocations(t *testing.T) {
+	for _, s := range []string{"user.name+tag@example.com", "user..name@example.com", "user@-example.com"} {
+		allocs := testing.AllocsPerRun(100, func() {
+			IsEmail(s)
+		})
+		if allocs != 0 {
+			t.Errorf("校验邮箱 %q 分配 %g 次，期望零分配", s, allocs)
+		}
+	}
+}
+
 func TestIsHTTPURL(t *testing.T) {
 	t.Parallel()
 	label := strings.Repeat("a", 63)
 	longestHost := label + "." + label + "." + label + "." + strings.Repeat("b", 61)
 	checkStrings(t, IsHTTPURL, true, []string{
+		"http://a", "HtTp://a", "hTtPs://a",
 		"http://example.com", "HTTPS://EXAMPLE.COM/path?q=value#part",
 		"http://localhost", "http://my-host/", "http://example.com./",
 		"http://123.example/", "http://127.0.0.1.example/", "http://123abc/",
@@ -78,11 +104,13 @@ func TestIsHTTPURL(t *testing.T) {
 		"https://[2001:db8::1]/", "http://[::1]:1/", "http://[::ffff:192.0.2.1]:65535",
 		"http://example.com:00080/", "http://user:pass@example.com/",
 		"http://example.com/中文?q=查询#片段", "http://xn--fsqu00a.xn--0zwm56d/",
+		"https://example.com/\ufffd?x=😀#片段",
 		"http://example.com/a%20b?x=%2f+%20#%23", "http://example.com/?x=a;b&x=c",
 		"http://example.com/?", "http://example.com/#", "http://" + longestHost + ".",
 	})
 	checkStrings(t, IsHTTPURL, false, []string{
 		"", "example.com", "/path", "//example.com", "ftp://example.com", "http:example.com",
+		"https://", "https:/a", "httpx://example.com",
 		"http:///path", "http://", "http://:80", "http://?q=x", "http://#x",
 		"http://example.com:", "http://example.com:0", "http://example.com:65536",
 		"http://example.com:999999999999999999999999", "http://example.com:http",
@@ -99,10 +127,24 @@ func TestIsHTTPURL(t *testing.T) {
 		" http://example.com", "http://example.com ", "http://example.com/a b",
 		"http://example.com/?x=a b", "http://example.com/#a b", "http://example.com/\u00a0",
 		"http://example.com/\n", "http://example.com/\x7f", "http://example.com/\u0085",
+		"https://example.com/中\u3000文", "https://example.com/#\u009f", "https://example.com/?x=中\xe4\xb8",
 		"http://example.com/\xff", "http://example.com/?x=\xff", "http://example.com/#\xff",
 		"http://example.com/%", "http://example.com/?x=%", "http://example.com/?x=%2",
 		"http://example.com/?x=%gg", "http://example.com/#%xy",
 	})
+}
+
+func TestIsHTTPURLPrefixAllocations(t *testing.T) {
+	for _, s := range []string{"", "/api/v1/items", "ftp://example.com/path"} {
+		allocs := testing.AllocsPerRun(100, func() {
+			if IsHTTPURL(s) {
+				t.Fatalf("应拒绝 %q", s)
+			}
+		})
+		if allocs != 0 {
+			t.Errorf("拒绝非 HTTP URL %q 分配 %g 次，期望零分配", s, allocs)
+		}
+	}
 }
 
 func TestIsHTTPURLQueryEscapes(t *testing.T) {

@@ -32,17 +32,27 @@ func IsIPv6(s string) bool {
 // 主机名可带一个尾部根点；显式端口须为十进制 1～65535。
 // 接受标准库支持的 userinfo、Unicode 路径、查询和 fragment；
 // 拒绝非法 UTF-8、未转义空白或控制字符，以及不完整或非法的百分号转义。
+// 允许私有及回环地址，调用方须另行处理 SSRF 防护和输出转义。
 func IsHTTPURL(s string) bool {
-	if !utf8.ValidString(s) {
+	// 在解析前拒绝缺少协议或仅有协议前缀的输入，避免无效分配。
+	const (
+		httpPrefix  = "http://"
+		httpsPrefix = "https://"
+	)
+	var rest string
+	switch {
+	case len(s) > len(httpsPrefix) && strings.EqualFold(s[:len(httpsPrefix)], httpsPrefix):
+		rest = s[len(httpsPrefix):]
+	case len(s) > len(httpPrefix) && strings.EqualFold(s[:len(httpPrefix)], httpPrefix):
+		rest = s[len(httpPrefix):]
+	default:
 		return false
 	}
-	for _, r := range s {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
-			return false
-		}
+	if !validURLChars(rest) {
+		return false
 	}
 	u, err := url.Parse(s)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || u.Host == "" {
 		return false
 	}
 	host := u.Hostname()
@@ -78,6 +88,27 @@ func IsHTTPURL(s string) bool {
 		}
 		query = query[i+3:]
 	}
+}
+
+// validURLChars 单遍检查 UTF-8、空白和控制字符，只解码非 ASCII 字节。
+func validURLChars(s string) bool {
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c >= '!' && c <= '~' {
+			i++
+			continue
+		}
+		if c < utf8.RuneSelf {
+			return false
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		// 非 ASCII 字节只消耗一个字节表示编码错误，合法 U+FFFD 占三个字节。
+		if size == 1 || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+		i += size
+	}
+	return true
 }
 
 func isHex(c byte) bool {
