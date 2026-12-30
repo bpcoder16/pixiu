@@ -5,7 +5,8 @@
 // Name、Region、InstanceID 必填；每个客户端固定一个目标实例，多实例分别创建。
 // Region 须由调用方填写合法的阿里云地域 ID（如 cn-hangzhou），自定义 Endpoint 时也一样；New 仅校验非空与无首尾空白。
 // InstanceID 不得为空或含首尾空白；固定 AK/SK 通过 AccessKeyID、AccessKeySecret 成对提供，New 内部构造凭据。
-// 也可手动注入 Credential，但与任意 AK/SK 字段互斥；New 只构造，不联网验活，并要求 http.DefaultTransport 保持为 *http.Transport。
+// 也可手动注入 Credential，但与任意 AK/SK 字段互斥；New 只构造，不联网验活，并要求 http.DefaultTransport 保持为 *http.Transport，
+// 克隆连接池时若每主机空闲连接上限未设置则默认使用 10 并保留宿主显式配置。
 // RequestTimeout 默认 60 秒，SlowThreshold 默认 200 毫秒；更短的 ctx 期限优先。
 // Endpoint 可选，须为不含凭据、查询或非根路径的 HTTP(S) URL。
 // 禁用自动重试和重定向；自定义 Credential 须并发安全且返回非空 AK/SK，官方凭据获取接口无 ctx，不能保证立即取消正在刷新的凭据。

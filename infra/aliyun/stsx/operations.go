@@ -20,11 +20,13 @@ var sessionNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_.@-]{2,64}$`)
 type AssumeRoleRequest struct {
 	// RoleARN 为要扮演的 RAM 角色 ARN，必填。
 	RoleARN string
-	// SessionName 角色会话名，默认 sts-session。
+	// SessionName 为角色会话名，留空默认为 sts-session。
+	// 非空时长度为 2～64 个字符，仅允许 ASCII 字母、数字和 .、@、-、_。
 	SessionName string
 	// Duration 为 15 分钟至 12 小时的整秒时长，仍受角色最大会话时间限制。
 	Duration time.Duration
-	// Policy 可选，最多 2048 字节；留空使用角色权限，非空时取与角色权限的交集。
+	// Policy 留空时使用角色权限，非空时取策略权限与角色权限的交集。
+	// 非空策略须为合法 JSON，按 UTF-8 编码计算最多 2048 字节。
 	Policy string
 }
 

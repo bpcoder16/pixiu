@@ -237,6 +237,50 @@ func TestServiceErrorNoRetryAndCRC(t *testing.T) {
 	}
 }
 
+func TestUploadLogFiltersResponseIdentifiers(t *testing.T) {
+	const signedURL = "https://example.test/?Signature=secret"
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if strings.HasSuffix(r.URL.Path, "/ok") {
+			w.Header().Set("x-oss-request-id", signedURL)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"RequestId":"`+signedURL+`","Code":"`+signedURL+`"}`)
+	}))
+	defer s.Close()
+	buf := captureLogs(t)
+	c := newTestClient(t, testConfig(s.URL), OptLogRequests(true))
+	for _, key := range []string{"ok", "denied"} {
+		buf.Reset()
+		result, err := c.PutObject(t.Context(), PutObjectRequest{
+			Key:  key,
+			Body: strings.NewReader("data"),
+		})
+		wantCode := ""
+		if key == "ok" {
+			if err != nil || result.RequestID != signedURL {
+				t.Fatalf("过滤日志不应改变上传结果: %+v, %v", result, err)
+			}
+		} else {
+			wantCode = "client_error"
+			serviceErr, ok := errors.AsType[*oss.ServiceError](err)
+			if !ok || serviceErr.RequestID != signedURL || serviceErr.Code != signedURL {
+				t.Fatalf("过滤日志不应改变 SDK 服务错误: %v", err)
+			}
+		}
+		var record map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &record); err != nil {
+			t.Fatal(err)
+		}
+		details := record[logit.DownstreamDetailsKey].(map[string]any)
+		if details["request_id"] != "" || details["error_code"] != wantCode || strings.Contains(buf.String(), "secret") {
+			t.Errorf("%s 结果日志未过滤异常标识: %v", key, record)
+		}
+	}
+}
+
 func TestCancellationAndTimeout(t *testing.T) {
 	for _, callerTimeout := range []bool{false, true} {
 		t.Run(map[bool]string{false: "config", true: "caller"}[callerTimeout], func(t *testing.T) {

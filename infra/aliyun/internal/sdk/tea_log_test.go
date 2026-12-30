@@ -10,8 +10,8 @@ import (
 )
 
 func TestClassifyTeaResultErrorCode(t *testing.T) {
-	maxValid := strings.Repeat("a", maxTeaErrorCodeLen)
-	tooLong := strings.Repeat("a", maxTeaErrorCodeLen+1)
+	maxValid := strings.Repeat("a", maxLogIdentifierLen)
+	tooLong := strings.Repeat("a", maxLogIdentifierLen+1)
 	for _, tc := range []struct {
 		code string
 		data string
@@ -36,6 +36,32 @@ func TestClassifyTeaResultErrorCode(t *testing.T) {
 		got := ClassifyTeaResult(403, "", err, time.Millisecond, time.Second)
 		if got.ErrorCode != tc.want || got.RequestID != "id" || got.Level != logit.WarnLevel {
 			t.Errorf("响应 %s 的日志分类 = %+v，期望错误码 %q 并保留请求 ID 和级别", tc.data, got, tc.want)
+		}
+	}
+}
+
+func TestClassifyTeaResultRequestID(t *testing.T) {
+	maxID := strings.Repeat("a", 128)
+	for _, tc := range []struct {
+		id   string
+		want string
+	}{
+		{"Req.1-a_b", "Req.1-a_b"},
+		{maxID, maxID},
+		{maxID + "b", ""},
+		{"https://example.test/?Signature=secret", ""},
+	} {
+		success := ClassifyTeaResult(200, tc.id, nil, time.Millisecond, time.Second)
+		if success.RequestID != tc.want || success.ErrorCode != "" {
+			t.Errorf("成功日志请求 ID %q 过滤错误: %+v", tc.id, success)
+		}
+		err := &tea.SDKError{
+			Code: new("AccessDenied"),
+			Data: new(`{"RequestId":"` + tc.id + `"}`),
+		}
+		failure := ClassifyTeaResult(403, "", err, time.Millisecond, time.Second)
+		if failure.RequestID != tc.want || failure.ErrorCode != "AccessDenied" {
+			t.Errorf("失败日志请求 ID %q 过滤错误: %+v", tc.id, failure)
 		}
 	}
 }

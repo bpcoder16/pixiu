@@ -4,7 +4,8 @@
 // Name、Region、Bucket 必填；每个实例固定一个 Bucket，多 Bucket 创建多个实例。
 // New 按 SDK 规则校验 Region 语法和 Bucket 命名。
 // 固定 AK/SK 通过 AccessKeyID、AccessKeySecret 提供，New 内部构造凭据；
-// 也可手动注入 Credential，但与 AK/SK 字段互斥。RequestTimeout 默认 60 秒，SlowThreshold 默认 500 毫秒。
+// 也可手动注入 Credential，但与 AK/SK 字段互斥。RequestTimeout 默认 60 秒，SlowThreshold 默认 500 毫秒；
+// 操作期限取 RequestTimeout 与调用方 ctx 中较早者，大文件上传须同步调大 RequestTimeout。
 // New 只构造，不联网验活；Endpoint 可选，须为不含凭据、查询或非根路径的 HTTP(S) URL。
 // 使用域名时，Endpoint 填写不带 Bucket 前缀的服务地址，如 https://oss-cn-hangzhou.aliyuncs.com。
 // SDK 会在域名前添加 Bucket 名，使用 IP 地址时则将 Bucket 名放在路径中。
@@ -29,7 +30,8 @@
 // logit.WithStart(ctx) 启用请求级耗时，登记与结果日志开关无关。
 // 上传、删除、元数据查询进入 SDK 后的参数错误同样登记；本地前置拒绝及签名不登记。
 // 官方 Credential.GetCredential 不接收 ctx，已开始的刷新不能保证立即取消；
-// 自定义 Credential 须并发安全且返回非空 AK/SK；New 要求 http.DefaultTransport 保持为 *http.Transport。
+// 自定义 Credential 须并发安全且返回非空 AK/SK；New 要求 http.DefaultTransport 保持为 *http.Transport，
+// 克隆连接池时若每主机空闲连接上限未设置则默认使用 10 并保留宿主显式配置（高并发 HTTP/1.1 场景可在构造前调整）。
 // 自定义 Reader 也须及时响应读取，调用方不能依赖超时强制中断任意阻塞的 Read。
 // 本包禁止 OSS SDK 调试输出；凭据库的进程级 DEBUG 开关须由部署方关闭。
 //

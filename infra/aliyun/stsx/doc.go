@@ -7,15 +7,19 @@
 // Config.Name、Region 必填；AccessKeyID、AccessKeySecret 成对提供，
 // 或注入与其互斥的 Credential。动态提供者须并发安全且返回非空 AK/SK，由调用方持有和关闭。
 // Region 须由调用方填写合法的阿里云地域 ID（如 cn-shanghai），自定义 Endpoint 时也一样；New 仅校验非空与无首尾空白。
-// New 只构造，不联网验活，并要求 http.DefaultTransport 保持为 *http.Transport。Config.Endpoint 留空时按 Region 拼接公网地址 https://sts.<region>.aliyuncs.com。
+// New 只构造，不联网验活，并要求 http.DefaultTransport 保持为 *http.Transport；
+// 克隆连接池时若每主机空闲连接上限未设置则默认使用 10 并保留宿主显式配置。
+// Config.Endpoint 留空时按 Region 拼接公网地址 https://sts.<region>.aliyuncs.com。
 // 使用 VPC、中心接入点（https://sts.aliyuncs.com）或其他特殊地址时，须按[STS 服务接入点]显式设置 Config.Endpoint，
 // 例如上海 VPC 使用 https://sts-vpc.cn-shanghai.aliyuncs.com。
 // 自定义地址须为不含凭据、查询或非根路径的 HTTP(S) URL。宿主机须保持系统时钟同步，以免签名校验失败。
-// RequestTimeout 默认 60 秒，SlowThreshold 默认 500 毫秒；不自动重试或跟随重定向。
+// RequestTimeout 默认 60 秒，SlowThreshold 默认 500 毫秒，更短的 ctx 期限优先；不自动重试或跟随重定向。
 //
-// AssumeRoleRequest.RoleARN 必填；SessionName 留空默认为 sts-session。
+// AssumeRoleRequest.RoleARN 必填。SessionName 留空默认为 sts-session，
+// 非空时长度为 2～64 个字符，仅允许 ASCII 字母、数字和 .、@、-、_。
 // Duration 必须为 15 分钟至 12 小时的整秒时长，实际允许的上限还受角色配置限制。
-// Policy 为可选 JSON，最多 2048 字节；留空继承角色权限，非空时取与角色权限的交集。
+// Policy 留空时继承角色权限，非空时取策略权限与角色权限的交集。
+// 非空策略须为合法 JSON，最多 2048 字节。含中文时也按 UTF-8 编码后的字节数计算。
 // 调用者须有目标角色的 sts:AssumeRole 权限，目标角色的信任策略须允许调用者扮演。
 //
 // 用于 OSS 上传时，调用方可构造只允许对指定对象执行 oss:PutObject 的策略，再调用 AssumeRole。

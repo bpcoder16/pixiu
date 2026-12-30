@@ -25,7 +25,8 @@
 // 注入凭据与任意 AK/SK 字段互斥，动态凭据不提前读取，所有构造函数均不联网。
 // 配置错误由服务包补充前缀；请求失败且 ctx 已取消或超时时，通过 AppendContextError
 // 统一补齐标准 context 错误与自定义取消原因。
-// ES 和 STS 通过 ClassifyTeaResult 提取结果日志所需的字段和级别，仅记录不超过 128 字节且仅含
-// ASCII 字母、数字及 .、-、_ 的字符串错误码（其余情况回退为 client_error），
-// 各自输出日志并将 SDK 错误返回给调用方。
+// ES 和 STS 通过 ClassifyTeaResult 提取结果日志所需的字段和级别。
+// OSS、ES 和 STS 的日志通过 LogIdentifier 过滤请求 ID 和错误码，只接受不超过 128 字节且
+// 仅含 ASCII 字母、数字及 .、-、_ 的字符串。非法请求 ID 记为空字符串，
+// 失败时缺失或非法的错误码记为 client_error。调用方仍可取得原始结果或 SDK 错误。
 package sdk

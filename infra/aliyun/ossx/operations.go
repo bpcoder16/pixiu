@@ -225,7 +225,7 @@ func (c *Client) finish(ctx context.Context, operation, key, requestID string, s
 	}
 	level := logit.InfoLevel
 	if err != nil {
-		code = nonemptyCode(code)
+		code = sdk.LogIdentifier(code, "client_error")
 		level = logit.ErrorLevel
 		if status >= 400 && status < 500 {
 			level = logit.WarnLevel
@@ -242,15 +242,8 @@ func (c *Client) finish(ctx context.Context, operation, key, requestID string, s
 		"bucket":     c.bucket,
 		"key":        key,
 		"status":     status,
-		"request_id": requestID,
+		"request_id": sdk.LogIdentifier(requestID, ""),
 		"error_code": code,
 	}
 	logit.Output(ctx, level, 1, downstreamType, logit.DownstreamFields(downstreamType, c.name, duration, details)...)
-}
-
-func nonemptyCode(code string) string {
-	if code == "" {
-		return "client_error"
-	}
-	return code
 }

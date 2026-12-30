@@ -21,7 +21,7 @@ type TeaLogResult struct {
 func ClassifyTeaResult(status int, requestID string, err error, duration, slowThreshold time.Duration) TeaLogResult {
 	result := TeaLogResult{
 		Status:    status,
-		RequestID: requestID,
+		RequestID: LogIdentifier(requestID, ""),
 		Level:     logit.InfoLevel,
 	}
 	if err == nil {
@@ -43,7 +43,7 @@ func ClassifyTeaResult(status int, requestID string, err error, duration, slowTh
 		if json.Unmarshal([]byte(tea.StringValue(sdkErr.Data)), &data) == nil {
 			var id string
 			if len(data.RequestID) == 0 || json.Unmarshal(data.RequestID, &id) == nil {
-				result.RequestID = id
+				result.RequestID = LogIdentifier(id, "")
 			}
 			// Tea 会将非字符串 Code 转为字符串，数字和布尔值也可能通过字符校验。
 			if len(data.Code) > 0 && data.Code[0] != '"' {
@@ -51,9 +51,7 @@ func ClassifyTeaResult(status int, requestID string, err error, duration, slowTh
 			}
 		}
 	}
-	if !validTeaErrorCode(result.ErrorCode) {
-		result.ErrorCode = "client_error"
-	}
+	result.ErrorCode = LogIdentifier(result.ErrorCode, "client_error")
 	result.Level = logit.ErrorLevel
 	if result.Status >= 400 && result.Status < 500 {
 		result.Level = logit.WarnLevel
@@ -61,19 +59,20 @@ func ClassifyTeaResult(status int, requestID string, err error, duration, slowTh
 	return result
 }
 
-const maxTeaErrorCodeLen = 128
+const maxLogIdentifierLen = 128
 
-func validTeaErrorCode(code string) bool {
-	if code == "" || len(code) > maxTeaErrorCodeLen {
-		return false
+// LogIdentifier 仅用于结果日志，拒绝可能夹带签名 URL 的请求 ID 或错误码。
+func LogIdentifier(value, fallback string) string {
+	if value == "" || len(value) > maxLogIdentifierLen {
+		return fallback
 	}
-	for i := 0; i < len(code); i++ {
-		c := code[i]
+	for i := 0; i < len(value); i++ {
+		c := value[i]
 		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
 			c == '.' || c == '-' || c == '_' {
 			continue
 		}
-		return false
+		return fallback
 	}
-	return true
+	return value
 }
