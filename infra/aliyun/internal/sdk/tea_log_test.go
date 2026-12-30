@@ -1,0 +1,41 @@
+package sdk
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/alibabacloud-go/tea/tea"
+	"github.com/bpcoder16/pixiu/logit"
+)
+
+func TestClassifyTeaResultErrorCode(t *testing.T) {
+	maxValid := strings.Repeat("a", maxTeaErrorCodeLen)
+	tooLong := strings.Repeat("a", maxTeaErrorCodeLen+1)
+	for _, tc := range []struct {
+		code string
+		data string
+		want string
+	}{
+		{"Access.Denied_1-a", `{"Code":"Access.Denied_1-a","RequestId":"id"}`, "Access.Denied_1-a"},
+		{maxValid, `{"Code":"` + maxValid + `","RequestId":"id"}`, maxValid},
+		{tooLong, `{"Code":"` + tooLong + `","RequestId":"id"}`, "client_error"},
+		{"123", `{"Code":"123","RequestId":"id"}`, "123"},
+		{"123", `{"Code":123,"RequestId":"id"}`, "client_error"},
+		{"true", `{"code":true,"RequestId":"id"}`, "client_error"},
+		{"map[token:secret]", `{"Code":{"token":"secret"},"RequestId":"id"}`, "client_error"},
+		{"[secret]", `{"Code":["secret"],"RequestId":"id"}`, "client_error"},
+		{"bad code", `{"RequestId":"id"}`, "client_error"},
+		{"错误", `{"RequestId":"id"}`, "client_error"},
+		{"", `{"RequestId":"id"}`, "client_error"},
+	} {
+		err := &tea.SDKError{
+			Code: new(tc.code),
+			Data: new(tc.data),
+		}
+		got := ClassifyTeaResult(403, "", err, time.Millisecond, time.Second)
+		if got.ErrorCode != tc.want || got.RequestID != "id" || got.Level != logit.WarnLevel {
+			t.Errorf("响应 %s 的日志分类 = %+v，期望错误码 %q 并保留请求 ID 和级别", tc.data, got, tc.want)
+		}
+	}
+}

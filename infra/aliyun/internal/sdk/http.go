@@ -14,6 +14,10 @@ func NewHTTPClient() (*http.Client, *http.Transport, error) {
 		return nil, nil, errors.New("default transport must be *http.Transport")
 	}
 	transport := base.Clone()
+	// 单个实例通常只访问一个主机，保留突发并发后的连接并尊重宿主显式配置。
+	if transport.MaxIdleConnsPerHost == 0 {
+		transport.MaxIdleConnsPerHost = 10
+	}
 	if transport.TLSClientConfig == nil {
 		transport.TLSClientConfig = &tls.Config{}
 	}
