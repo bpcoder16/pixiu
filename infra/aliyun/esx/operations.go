@@ -175,6 +175,7 @@ func operationError(ctx context.Context, operation string, status int, err error
 }
 
 // ListSynonymsDicts 返回全部同义词文件，不做名称过滤或与本地状态合并。
+// 仅当 err == nil 时，Dicts 才可作为有效清单使用；调用失败时不得使用返回的部分结果构造后续全量更新请求。
 func (c *Client) ListSynonymsDicts(ctx context.Context) (result ListSynonymsDictsResult, err error) {
 	if err = c.check(ctx); err != nil {
 		return
@@ -217,6 +218,7 @@ func (c *Client) ListSynonymsDicts(ctx context.Context) (result ListSynonymsDict
 
 // UpdateSynonymsDicts 提交完整词典清单；同实例更新须由调用方串行化。
 // 返回成功仅表示管理 API 成功，不保证分发、reload 完成或不重启实例。
+// 仅当 err == nil 时，返回的 Dicts 才有效；调用失败时不得使用部分结果构造后续全量更新请求。
 func (c *Client) UpdateSynonymsDicts(ctx context.Context, req UpdateSynonymsDictsRequest) (result UpdateSynonymsDictsResult, err error) {
 	if err = c.check(ctx); err != nil {
 		return

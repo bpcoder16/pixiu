@@ -3,14 +3,15 @@
 // SDK 主版本与 Elasticsearch 服务端 7/8/9 无对应关系，不需要按服务端版本创建适配包。
 // 本包独立配置账号，与 ossx 不共享 Config、凭据实例、连接池或注册表。
 // Name、Region、InstanceID 必填；每个客户端固定一个目标实例，多实例分别创建。
-// Region 须填写合法的阿里云地域 ID（如 cn-hangzhou），自定义 Endpoint 时也一样。
+// Region 须由调用方填写合法的阿里云地域 ID（如 cn-hangzhou），自定义 Endpoint 时也一样；New 仅校验非空与无首尾空白。
 // InstanceID 不得为空或含首尾空白；固定 AK/SK 通过 AccessKeyID、AccessKeySecret 成对提供，New 内部构造凭据。
-// 也可手动注入 Credential，但与任意 AK/SK 字段互斥；New 只构造，不联网验活。
+// 也可手动注入 Credential，但与任意 AK/SK 字段互斥；New 只构造，不联网验活，并要求 http.DefaultTransport 保持为 *http.Transport。
 // RequestTimeout 默认 60 秒，SlowThreshold 默认 200 毫秒；更短的 ctx 期限优先。
 // Endpoint 可选，须为不含凭据、查询或非根路径的 HTTP(S) URL。
-// 禁用自动重试和重定向；官方凭据获取接口无 ctx，不能保证立即取消正在刷新的凭据。
+// 禁用自动重试和重定向；自定义 Credential 须并发安全且返回非空 AK/SK，官方凭据获取接口无 ctx，不能保证立即取消正在刷新的凭据。
 //
 // ListSynonymsDicts 在响应正文提供 Headers.X-Total-Count 时核对数量，不一致时返回错误。
+// ListSynonymsDicts 与 UpdateSynonymsDicts 仅在 err == nil 时返回有效 Dicts，调用失败时不得使用部分结果构造全量更新请求。
 // UpdateSynonymsDicts 接收完整目标清单，遗漏已有文件会删除它；本包拒绝空清单。
 // KeepSynonymsDict 保留已有文件，SynonymsDictFromOSS 新增或替换同名文件。
 // 文件名仅允许字母、数字、下划线和 .txt 后缀，总长最多 30；构造器只组装，调用时校验。

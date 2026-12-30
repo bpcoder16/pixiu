@@ -288,6 +288,57 @@ func TestHeadObjectErrorMapping(t *testing.T) {
 	}
 }
 
+func TestHeadObjectStatusOverrideMapping(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    int
+		requestID string
+		errBody   string
+		missing   bool
+	}{
+		{
+			name:      "502 被响应体改为 404 不应误判缺失",
+			status:    http.StatusBadGateway,
+			requestID: "oss-502",
+			errBody:   `<Error><StatusCode>404</StatusCode></Error>`,
+			missing:   false,
+		},
+		{
+			name:      "404 被响应体改为 502 仍应判定缺失",
+			status:    http.StatusNotFound,
+			requestID: "oss-404",
+			errBody:   `<Error><StatusCode>502</StatusCode><RequestId></RequestId></Error>`,
+			missing:   true,
+		},
+		{
+			name:      "无响应头但错误体含 RequestID 的 404 保持兼容判定缺失",
+			status:    http.StatusNotFound,
+			requestID: "",
+			errBody:   `<Error><RequestId>body-only</RequestId></Error>`,
+			missing:   true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.requestID != "" {
+					w.Header().Set("x-oss-request-id", tc.requestID)
+				}
+				w.Header().Set("x-oss-err", base64.StdEncoding.EncodeToString([]byte(tc.errBody)))
+				w.WriteHeader(tc.status)
+			}))
+			defer server.Close()
+			c := newTestClient(t, testConfig(server.URL))
+			_, err := c.HeadObject(t.Context(), "config.json")
+			if _, ok := errors.AsType[*oss.ServiceError](err); !ok {
+				t.Fatalf("应保留 SDK 服务错误: %v", err)
+			}
+			if errors.Is(err, ErrObjectNotFound) != tc.missing {
+				t.Fatalf("HeadObject 错误映射不符合实际 HTTP 状态: err=%v, missing=%t, want=%t", err, errors.Is(err, ErrObjectNotFound), tc.missing)
+			}
+		})
+	}
+}
+
 type hookCredential struct {
 	rotatingCredential
 	beforeGet func()

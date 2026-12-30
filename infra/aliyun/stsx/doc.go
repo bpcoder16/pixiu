@@ -5,9 +5,9 @@
 // # 配置与调用
 //
 // Config.Name、Region 必填；AccessKeyID、AccessKeySecret 成对提供，
-// 或注入与其互斥的 Credential。动态提供者须并发安全，由调用方持有和关闭。
-// Region 须填写合法的阿里云地域 ID（如 cn-shanghai），自定义 Endpoint 时也一样。
-// New 只构造，不联网验活。Config.Endpoint 留空时按 Region 拼接公网地址 https://sts.<region>.aliyuncs.com。
+// 或注入与其互斥的 Credential。动态提供者须并发安全且返回非空 AK/SK，由调用方持有和关闭。
+// Region 须由调用方填写合法的阿里云地域 ID（如 cn-shanghai），自定义 Endpoint 时也一样；New 仅校验非空与无首尾空白。
+// New 只构造，不联网验活，并要求 http.DefaultTransport 保持为 *http.Transport。Config.Endpoint 留空时按 Region 拼接公网地址 https://sts.<region>.aliyuncs.com。
 // 使用 VPC 或其他特殊地址时，须按[STS 服务接入点]显式设置 Config.Endpoint，
 // 例如上海 VPC 使用 https://sts-vpc.cn-shanghai.aliyuncs.com。
 // 自定义地址须为不含凭据、查询或非根路径的 HTTP(S) URL。宿主机须保持系统时钟同步，以免签名校验失败。

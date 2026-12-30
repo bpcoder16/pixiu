@@ -11,10 +11,10 @@
 // 上传返回前会等待在途读取结束。若收到 2xx 时 HTTP 请求尚未写完，上传返回错误。
 // 普通 PUT 遵循 OSS 单对象上传限制，不提供分片上传；Key 原样传递，不改变对象 ACL。
 // Key 由 SDK 校验；PutFile 的路径由 os.Open 校验，错误链保留 SDK 参数错误和文件错误。
-// PutObject 的 Body 不得为 nil。
+// PutObject 的 Body 不得为 nil；PutFile 上传期间目标文件不得被并发修改或截断。
 // HeadObject 返回大小、MIME 和 ETag，成功响应缺少 Content-Length 时返回错误（显式为 0 表示空对象）。
 // 对象缺失用 errors.Is(err, ErrObjectNotFound) 识别；桶错误原样保留。
-// 仅映射 NoSuchKey 或带 OSS RequestID 的 404 BadErrorResponse，来源不明的裸 404 保留 SDK 错误。
+// 仅映射 NoSuchKey 或实际 HTTP 404 且带 OSS RequestID 的 BadErrorResponse，来源不明的裸 404 保留 SDK 错误。
 // DeleteObject 按 Key 删除单个对象，对象已不存在时也返回成功。开启版本控制时，OSS 创建删除标记。
 // PresignGetObject 本地签发 GET URL，有效期为 1 秒至 7 天；签名完成时若已过期则返回错误。
 // 使用 STS 临时凭据时，调用方须将有效期控制在 12 小时内且不超过凭据剩余期限；动态凭据刷新耗时计入有效期，宿主机应保持时钟同步。
@@ -26,6 +26,7 @@
 // logit.WithStart(ctx) 启用请求级耗时，登记与结果日志开关无关。
 // 上传、删除、元数据查询进入 SDK 后的参数错误同样登记；本地前置拒绝及签名不登记。
 // 官方 Credential.GetCredential 不接收 ctx，已开始的刷新不能保证立即取消；
+// 自定义 Credential 须并发安全且返回非空 AK/SK；New 要求 http.DefaultTransport 保持为 *http.Transport。
 // 自定义 Reader 也须及时响应读取，调用方不能依赖超时强制中断任意阻塞的 Read。
 // 本包禁止 OSS SDK 调试输出；凭据库的进程级 DEBUG 开关须由部署方关闭。
 //

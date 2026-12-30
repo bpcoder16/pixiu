@@ -52,6 +52,7 @@ func (c *Client) PutObject(ctx context.Context, req PutObjectRequest) (PutObject
 }
 
 // PutFile 流式上传文件，不把整个文件读入内存；文件收尾完成后才登记日志和耗时。
+// 上传期间调用方不得并发修改或截断目标文件。
 func (c *Client) PutFile(ctx context.Context, req PutFileRequest) (PutObjectResult, error) {
 	if err := c.check(ctx); err != nil {
 		return PutObjectResult{}, err
@@ -131,9 +132,10 @@ func (c *Client) HeadObject(ctx context.Context, key string) (result ObjectInfo,
 	}, call.options)
 	if err != nil {
 		if serviceErr, ok := errors.AsType[*oss.ServiceError](err); ok {
-			// HEAD 无错误体时 SDK 使用 BadErrorResponse。缺少 OSS 请求标识的 404 也可能来自网关。
+			// HEAD 无错误体时 SDK 使用 BadErrorResponse。状态码以实际 HTTP 状态为准，
+			// 请求标识优先使用响应头并兼容 SDK 解析结果，同时区分缺少 OSS 标识的裸 404 网关响应。
 			if serviceErr.Code == "NoSuchKey" ||
-				(serviceErr.StatusCode == http.StatusNotFound && serviceErr.Code == "BadErrorResponse" && serviceErr.RequestID != "") {
+				(call.status == http.StatusNotFound && serviceErr.Code == "BadErrorResponse" && (call.requestID != "" || serviceErr.RequestID != "")) {
 				err = errors.Join(ErrObjectNotFound, err)
 			}
 		}
