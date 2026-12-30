@@ -18,6 +18,8 @@ func (s *Scheduler) execute(job Job) {
 	defer s.work.Done()
 	ctx := logit.NewRequestScope(s.ctx, logit.NewLogID())
 	logit.AddField(ctx, logit.Str("job_name", job.Name))
+	// 整轮耗时由调度器独立记录，避免长任务持有每次下游调用的耗时明细。
+	ctx = logit.WithoutDuration(ctx)
 	var cancel context.CancelFunc
 	if job.Timeout > 0 {
 		ctx, cancel = context.WithTimeout(ctx, job.Timeout)

@@ -14,6 +14,8 @@ Pixiu 是一个按包使用的 Go 后端基础库。可以从一条结构化日�
 
 **WebSocket 握手认证的兼容性例外**　从 v1.0.8 或更早版本升级时，已配置的 `websocketx.Config.Authenticate` 回调须新增第三个参数 `clientIP string`，不用时可写成 `_ string`。[`Endpoint.ServeHTTP`](infra/websocketx/doc.go) 在认证前直接使用 `Request.RemoteAddr` 判断代理是否可信。调用方和前置中间件必须保留 HTTP Server 填写的原始对端地址，不得改写。
 
+**Cron 耗时统计的兼容性例外**　从 v1.0.22 或更早版本升级时，[`cronx`](infra/cronx/doc.go) 默认只在任务结果中记录整轮耗时，不再累计每次下游调用的耗时。该变化不会触发编译错误；原先依赖 `logit.InfoDuration` 汇总的 Handler 需排查并在首次下游调用前执行 `ctx = logit.WithStart(ctx)`（分批汇总时每次从原任务 `ctx` 派生，如 `batchCtx := logit.WithStart(ctx)`）。单次下游调用日志不受影响。
+
 所有公开包共用一个 Go 模块 `github.com/bpcoder16/pixiu`。顶层包彼此独立，生产代码只依赖 Go 标准库。`infra/` 提供可以组合使用的客户端、服务和中间件。应用负责选择组件、传入配置和管理资源生命周期。
 
 ## 快速开始

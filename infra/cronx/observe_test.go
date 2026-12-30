@@ -60,6 +60,70 @@ func recordLogs(t *testing.T) func() []string {
 	}
 }
 
+func TestJobDownstreamDurationOptIn(t *testing.T) {
+	records := recordLogs(t)
+	s := &Scheduler{ctx: t.Context()}
+	var jobCtx context.Context
+	s.execute(Job{
+		Name:         "scan",
+		Timeout:      time.Minute,
+		SuccessLevel: logit.InfoLevel,
+		Handler: func(ctx context.Context) error {
+			jobCtx = ctx
+			if _, ok := ctx.Deadline(); !ok || ctx.Err() != nil {
+				t.Error("任务执行时应保留有效期限")
+			}
+			logit.AddDownstreamDurationAuto(ctx, "scan", time.Millisecond)
+			logit.InfoDuration(ctx, "default")
+
+			// 只有显式开启的批次需要汇总明细，且从原任务 ctx 派生的各批互不串账。
+			first := logit.WithStart(ctx)
+			logit.AddDownstreamDurationAuto(first, "db", time.Millisecond)
+			logit.InfoDuration(first, "batch-1")
+
+			second := logit.WithStart(ctx)
+			logit.AddDownstreamDurationAuto(second, "cache", time.Millisecond)
+			logit.InfoDuration(second, "batch-2")
+
+			// 批次计时不影响原任务 ctx。
+			logit.AddDownstreamDurationAuto(ctx, "after", time.Millisecond)
+			logit.InfoDuration(ctx, "after-batches")
+			return nil
+		},
+	})
+	got := records()
+	if len(got) != 5 || countResults(got, "success") != 1 {
+		t.Fatalf("应记录四条业务日志和一次成功结果: %v", got)
+	}
+	if !errors.Is(jobCtx.Err(), context.Canceled) {
+		t.Fatal("任务返回后应取消本轮 context")
+	}
+	id, ok := logit.LogIDFromContext(jobCtx)
+	if !ok {
+		t.Fatal("任务缺少 logId")
+	}
+	for _, record := range got {
+		if !strings.Contains(record, "logId=["+id+"]") || !strings.Contains(record, "job_name=[scan]") {
+			t.Fatalf("业务和调度日志应沿用同一任务链路: %s", record)
+		}
+	}
+	if strings.Contains(got[0], "_duration_ms") {
+		t.Fatalf("任务默认不应汇总下游耗时: %s", got[0])
+	}
+	if !strings.Contains(got[1], "db_1_duration_ms=") || strings.Contains(got[1], "scan_1_duration_ms=") {
+		t.Fatalf("首批次显式计时应只覆盖当前批次: %s", got[1])
+	}
+	if !strings.Contains(got[2], "cache_1_duration_ms=") || strings.Contains(got[2], "db_1_duration_ms=") || strings.Contains(got[2], "scan_1_duration_ms=") {
+		t.Fatalf("后续批次从原任务 ctx 派生时不应包含前批明细: %s", got[2])
+	}
+	if strings.Contains(got[3], "_duration_ms") {
+		t.Fatalf("批次计时结束后原任务 ctx 仍不应汇总下游耗时: %s", got[3])
+	}
+	if !strings.Contains(got[4], "duration=[") || strings.Contains(got[4], "_duration_ms") {
+		t.Fatalf("任务结果应独立记录整轮耗时: %s", got[4])
+	}
+}
+
 func TestOverlapSkipsWithoutLogging(t *testing.T) {
 	records := recordLogs(t)
 	entered, release := make(chan struct{}), make(chan struct{})

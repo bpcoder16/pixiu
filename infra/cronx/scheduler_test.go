@@ -192,7 +192,6 @@ func TestSchedulesAndContextIsolation(t *testing.T) {
 				return errors.New("missing logId")
 			}
 			logit.AddField(ctx, logit.Str("round", id))
-			logit.AddDownstreamDurationAuto(ctx, "test", time.Millisecond)
 			seen <- id
 			completed[index].Add(1)
 			return nil
