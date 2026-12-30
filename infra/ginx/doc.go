@@ -45,7 +45,7 @@
 // 将 NewCORS 加入 Config.Middlewares 后，匹配路径的浏览器预检由 CORS 策略答复，预检本身可省略日志 ID。
 // 浏览器要在正式请求中发送日志 ID，规则的 AllowHeaders 须包含 TraceHeader。
 // 正式请求、普通 OPTIONS 和超出规则路径的预检仍执行校验。RegisterOpenAPI 注册的文档请求可省略日志 ID。
-// 每个请求从进入 ginx 开始独立计时，父 context 和其他请求的下游耗时分别汇总。
+// 每个请求在读取或生成日志 ID 后开始独立计时，父 context 和其他请求的下游耗时分别汇总。
 // 访问日志统一使用 logit.InfoDuration,不随状态码改变 Info 级别。
 // route 为路由模板，未匹配时为 unmatched。path 记录进入观察中间件时的 URL.EscapedPath()，
 // 不含查询串，关闭详情时仍记录。路径参数不自动脱敏，请避免通过路径传递凭证。

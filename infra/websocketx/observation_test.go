@@ -1,6 +1,7 @@
 package websocketx
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -8,8 +9,55 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bpcoder16/pixiu/logit"
 	"github.com/gorilla/websocket"
 )
+
+func TestMessageLogScopeIsolation(t *testing.T) {
+	var output bytes.Buffer
+	previous := logit.Default()
+	logger := logit.MustNew(logit.OptWriter(logit.NewWriter(&output)))
+	logit.SetDefault(logger)
+	t.Cleanup(func() {
+		logit.SetDefault(previous)
+		_ = logit.Close(logger)
+	})
+
+	handled := make(chan context.Context, 1)
+	_, server := newTestEndpoint(t, Config{
+		Logger: previous, // 单独捕获消息汇总，避免混入连接事件日志。
+		OnOpen: func(_ context.Context, s *Session) error {
+			logit.AddMeta(s.Context(), logit.Str(logit.LogId, "session"))
+			return nil
+		},
+		OnMessage: func(ctx context.Context, _ *Session, m Message) error {
+			logit.AddField(ctx, logit.Str("message", string(m.Data)))
+			logit.AddDownstreamDurationAuto(ctx, "db", time.Millisecond)
+			return nil
+		},
+		Observe: func(ctx context.Context, event Event) {
+			if event.Kind == EventHandled {
+				handled <- ctx
+			}
+		},
+	})
+	c := dialTest(t, server)
+	for _, name := range []string{"first", "second"} {
+		if err := c.WriteMessage(websocket.TextMessage, []byte(name)); err != nil {
+			t.Fatal(err)
+		}
+		output.Reset()
+		logit.InfoDuration(await(t, handled), "handled")
+		line := output.String()
+		if strings.Contains(line, "logId=[") || strings.Count(line, "message=[") != 1 ||
+			!strings.Contains(line, "message=["+name+"]") {
+			t.Fatalf("消息字段未隔离: %s", line)
+		}
+		if !strings.Contains(line, "db_1_duration_ms=[1.000]") || strings.Contains(line, "db_2_duration_ms") {
+			t.Fatalf("消息下游耗时未独立汇总: %s", line)
+		}
+	}
+}
 
 func TestReadFailuresKeepCloseClassification(t *testing.T) {
 	for _, tc := range []struct {
