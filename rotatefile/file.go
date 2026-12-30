@@ -68,8 +68,9 @@ type File struct {
 
 var _ io.WriteCloser = (*File)(nil)
 
-// New 要求绝对路径，打开当前时段的实际文件并建立稳定软链，之后仅在 Write 进入更晚时段时轮转。
-// 空闲或停服期间不补建文件；每小时整点清理，使用结束后必须 Close 停止定时循环。
+// New 要求指向文件的绝对路径，打开当前时段的实际文件并建立稳定软链，之后仅在 Write 进入更晚时段时轮转。
+// 若 path 已是普通文件或目录则返回错误并保留原内容；空闲或停服期间不补建文件。
+// 每小时整点清理，使用结束后必须 Close 停止定时循环。
 func New(path string, opts ...Option) (*File, error) {
 	cfg := defaultConfig()
 	for _, opt := range opts {
@@ -88,29 +89,34 @@ func openFile(path string, cfg config, now time.Time) (*File, error) {
 	if !filepath.IsAbs(path) {
 		return nil, fmt.Errorf("rotatefile: path must be absolute: %q", path)
 	}
+	// 用 Split 保留原始目录前缀与末尾分隔符，让文件系统解析目录软链与 ".."，
+	// 避免 filepath.Dir/Join 的词法清理导致写入与清理指向不同目录。
+	dir, base := filepath.Split(path)
+	if base == "" || base == "." || base == ".." {
+		return nil, fmt.Errorf("rotatefile: path must name a file: %q", path)
+	}
 	if cfg.every != time.Hour && cfg.every != 24*time.Hour {
 		return nil, errors.New("rotatefile: period must be time.Hour or 24*time.Hour")
 	}
 	if cfg.maxFiles < 3 {
 		return nil, errors.New("rotatefile: max files must be at least 3")
 	}
-	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
 	r := &File{
 		path:     path,
 		dir:      dir,
-		baseName: filepath.Base(path),
+		baseName: base,
 		boundary: periodStart(now, cfg.every),
 		cfg:      cfg,
 	}
-	target := r.periodPath(r.boundary)
-	f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	targetName := r.periodName(r.boundary)
+	f, err := openPeriodFile(r.dir + targetName)
 	if err != nil {
 		return nil, err
 	}
-	if err := replaceSymlink(path, filepath.Base(target)); err != nil {
+	if err := replaceSymlink(r.dir, path, targetName); err != nil {
 		_ = f.Close()
 		return nil, err
 	}
@@ -159,11 +165,14 @@ func (r *File) Sync() error {
 }
 
 // Fd 返回当前底层文件的借用描述符，调用方不得直接关闭。
-// 下一次轮转或 Close 可能使其失效，使用期间应避免并发轮转或关闭。
-// 已完成的 fd 复制或重定向仍绑定原文件，不随软链切换。
+// Close 标记关闭后返回 ^uintptr(0)。下一次轮转或 Close 可能使此前借用的描述符失效，
+// 使用期间应避免并发轮转或关闭；已完成的 fd 复制或重定向仍绑定原文件，不随软链切换。
 func (r *File) Fd() uintptr {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closed {
+		return ^uintptr(0)
+	}
 	return r.f.Fd()
 }
 
@@ -195,12 +204,12 @@ func (r *File) advanceLocked(now time.Time) error {
 	boundary := periodStart(now, r.cfg.every)
 	// 同时段或时钟回拨时继续写当前文件，避免重新打开清理可能删除的旧路径。
 	if boundary.After(r.boundary) {
-		target := r.periodPath(boundary)
-		nextFile, openErr := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		targetName := r.periodName(boundary)
+		nextFile, openErr := openPeriodFile(r.dir + targetName)
 		if openErr != nil {
 			return openErr
 		}
-		if linkErr := replaceSymlink(r.path, filepath.Base(target)); linkErr != nil {
+		if linkErr := replaceSymlink(r.dir, r.path, targetName); linkErr != nil {
 			_ = nextFile.Close()
 			return linkErr
 		}
@@ -249,31 +258,47 @@ func nextCleanupDelay(now time.Time) time.Duration {
 	return time.Hour - time.Duration(now.Minute())*time.Minute - time.Duration(now.Second())*time.Second - time.Duration(now.Nanosecond())
 }
 
-func (r *File) periodPath(boundary time.Time) string {
+func (r *File) periodName(boundary time.Time) string {
 	layout := hourlyLayout
 	if r.cfg.every == 24*time.Hour {
 		layout = dailyLayout
 	}
-	return r.path + "." + boundary.Format(layout)
+	return r.baseName + "." + boundary.Format(layout)
+}
+
+func (r *File) periodPath(boundary time.Time) string {
+	return r.dir + r.periodName(boundary)
+}
+
+// openPeriodFile 先用 Lstat 拒绝软链（含悬空软链）及其他特殊文件，
+// 再打开或创建时段文件；目录冲突交由 OpenFile 保留系统返回的原始路径错误。
+func openPeriodFile(path string) (*os.File, error) {
+	if info, err := os.Lstat(path); err == nil {
+		if mode := info.Mode(); !mode.IsRegular() && !mode.IsDir() {
+			return nil, fmt.Errorf("rotatefile: period path %q is not a regular file", path)
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 }
 
 // replaceSymlink 先在同目录生成新软链，再用 rename 替换稳定路径。
 // 软链目标只写文件名，移动整个日志目录时仍能正确解析。
-func replaceSymlink(path, target string) error {
+func replaceSymlink(dir, path, target string) error {
 	if info, err := os.Lstat(path); err == nil {
 		if info.Mode()&os.ModeSymlink == 0 {
 			return fmt.Errorf("rotatefile: path %q exists and is not a symlink", path)
 		}
+		if current, err := os.Readlink(path); err == nil && current == target {
+			return nil
+		}
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	if current, err := os.Readlink(path); err == nil && current == target {
-		return nil
-	}
-	dir := filepath.Dir(path)
 	for {
 		// 固定前缀避免长文件名叠加随机后缀后超限；由 Symlink 检查名称冲突。
-		name := filepath.Join(dir, ".rotatefile-link-"+rand.Text())
+		name := dir + ".rotatefile-link-" + rand.Text()
 		if err := os.Symlink(target, name); err != nil {
 			if os.IsExist(err) {
 				continue
@@ -314,7 +339,7 @@ func (r *File) cleanup() error {
 			kept++
 			continue
 		}
-		err := os.Remove(filepath.Join(r.dir, e.Name()))
+		err := os.Remove(r.dir + e.Name())
 		if err != nil && !os.IsNotExist(err) {
 			removeErr = errors.Join(removeErr, err)
 		}

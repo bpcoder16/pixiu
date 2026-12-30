@@ -320,6 +320,46 @@ func TestRotateConcurrentCleanupNeverUnlinksActiveFile(t *testing.T) {
 	}
 }
 
+func TestRotateFdReturnsInvalidAfterCloseAndNoRace(t *testing.T) {
+	dir := t.TempDir()
+	for i := range 20 {
+		path := filepath.Join(dir, "app.log")
+		r, err := New(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fd := r.Fd(); fd == ^uintptr(0) {
+			_ = r.Close()
+			t.Fatalf("打开状态下 Fd 不应无效 (iter=%d)", i)
+		}
+
+		// Close 标记关闭后会释放写锁并关闭底层文件，并发调用 Fd 不得触发竞态。
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = r.Fd()
+				}
+			}
+		})
+		if err := r.Close(); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatal(err)
+		}
+		close(stop)
+		wg.Wait()
+
+		if fd := r.Fd(); fd != ^uintptr(0) {
+			t.Fatalf("关闭后 Fd = %d，期望 ^uintptr(0)", fd)
+		}
+	}
+}
+
 // 测试不并行执行；调用方必须先等待 Writer 关闭，再恢复全局 stderr。
 func captureRotateStderr(t *testing.T) func() string {
 	t.Helper()
