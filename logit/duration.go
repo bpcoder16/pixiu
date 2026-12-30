@@ -86,36 +86,64 @@ func AddDownstreamDurationAuto(ctx context.Context, prefix string, duration time
 
 const durationSuffix = "_duration_ms"
 
-// durationFields 从请求级耗时记录获取一致快照，再按耗时和名称输出下游、自身和总耗时。
-func durationFields(fields []Field, state *durationState) []Field {
+func snapshotDuration(state *durationState) ([]downstreamDuration, time.Duration) {
 	state.mu.RLock()
 	total := time.Since(state.started)
 	snapshot := state.downstream
 	state.mu.RUnlock()
+	return snapshot, total
+}
 
-	// 记录只追加，锁外可读已有元素。只排序新切片中的下游字段，保留调用方的顺序和空余容量。
-	n := len(fields) + len(snapshot)
-	result := make([]Field, n, n+2)
-	copy(result, fields)
-	downstream := result[len(fields):]
-	var downstreamTotal time.Duration
-	if len(snapshot) == 1 {
-		downstreamTotal = snapshot[0].duration
-		downstream[0] = Dur(snapshot[0].prefix+"_1"+durationSuffix, downstreamTotal)
-	} else if len(snapshot) > 1 {
-		downstreamTotal = fillDownstreamFields(downstream, snapshot)
-		slices.SortFunc(downstream, func(a, b Field) int {
-			if time.Duration(a.num) < time.Duration(b.num) {
-				return -1
-			}
-			if time.Duration(a.num) > time.Duration(b.num) {
-				return 1
-			}
-			// 同耗时按原始名称排序，带上后缀会把 db_10 排在 db_1 前面。
-			return strings.Compare(a.Key[:len(a.Key)-len(durationSuffix)], b.Key[:len(b.Key)-len(durationSuffix)])
-		})
+// durationFields 从请求级耗时记录获取一致快照，返回含调用点字段、下游、自身和总耗时的新切片。
+func durationFields(fields []Field, state *durationState) []Field {
+	snapshot, total := snapshotDuration(state)
+	// 分配独立切片，保留调用方原切片的顺序和空余容量。
+	out := make([]Field, len(fields), len(fields)+len(snapshot)+2)
+	copy(out, fields)
+	return appendDurationSnapshot(out, snapshot, total)
+}
+
+// appendDurationSnapshot 将已快照的下游耗时排序并追加到 dst，最后追加 self 和 total 耗时。
+func appendDurationSnapshot(dst []Field, snapshot []downstreamDuration, total time.Duration) []Field {
+	if len(snapshot) == 0 {
+		return append(dst,
+			Dur("self_duration_ms", total),
+			Dur("total_duration_ms", total),
+		)
 	}
-	return append(result, Dur("self_duration_ms", total-downstreamTotal), Dur("total_duration_ms", total))
+	if len(snapshot) == 1 {
+		downstreamTotal := snapshot[0].duration
+		return append(dst,
+			Dur(snapshot[0].prefix+"_1"+durationSuffix, downstreamTotal),
+			Dur("self_duration_ms", total-downstreamTotal),
+			Dur("total_duration_ms", total),
+		)
+	}
+	// 记录只追加，锁外可读已有元素。只排序本次追加的下游段。
+	start := len(dst)
+	// 汇总大小已知，按需扩容，避免自动扩容让本可复用的切片超过入池上限。
+	if need := start + len(snapshot) + 2; need > cap(dst) {
+		grown := make([]Field, start, need)
+		copy(grown, dst)
+		dst = grown
+	}
+	dst = dst[:start+len(snapshot)]
+	downstream := dst[start:]
+	downstreamTotal := fillDownstreamFields(downstream, snapshot)
+	slices.SortFunc(downstream, func(a, b Field) int {
+		if time.Duration(a.num) < time.Duration(b.num) {
+			return -1
+		}
+		if time.Duration(a.num) > time.Duration(b.num) {
+			return 1
+		}
+		// 同耗时按原始名称排序，带上后缀会把 db_10 排在 db_1 前面。
+		return strings.Compare(a.Key[:len(a.Key)-len(durationSuffix)], b.Key[:len(b.Key)-len(durationSuffix)])
+	})
+	return append(dst,
+		Dur("self_duration_ms", total-downstreamTotal),
+		Dur("total_duration_ms", total),
+	)
 }
 
 // fillDownstreamFields 按登记顺序生成字段，所有键共享本次汇总的字符串存储。

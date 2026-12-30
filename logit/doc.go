@@ -39,7 +39,9 @@
 // DebugEnabled/InfoEnabled/WarnEnabled/ErrorEnabled 按 ctx 选择 Logger；
 // 任意级别可通过 LoggerFromContext(ctx).Enabled(level) 判断。
 // 内置 Logger 在 Info 关闭或无对应 Writer 时跳过 InfoDuration 的耗时汇总，
-// 仍会校验调用点保留字段。构造字段前有昂贵计算时，可先用 Enabled 判断。
+// 仍会校验调用点保留字段。通过检查后立即取得下游记录和总耗时的快照，
+// 前缀编码和字段求值期间新增的下游记录留到下次汇总。
+// 构造字段前有昂贵计算时，可先用 Enabled 判断。
 // 无 ctx 的 logit.With 始终基于默认 Logger。上例 Output 的 callDepth=0 指向其直接调用者。
 //
 // 内置 Logger 直接读取调用点字段。日志调用返回前，调用方不得修改传入的 fields 切片

@@ -80,7 +80,7 @@ type coreLogger struct {
 
 var _ Logger = (*coreLogger)(nil)
 
-// lineState 是每条日志记录的复用状态:编码缓冲 + ctx 字段快照。
+// lineState 复用编码缓冲和字段切片，后者依次用于 ctx 字段快照与耗时汇总。
 type lineState struct {
 	buf   []byte
 	order []Field
@@ -129,23 +129,23 @@ func (l *coreLogger) SetMinLevel(level Level) error {
 func (l *coreLogger) MinLevel() Level { return Level(l.minLevel.Load()) }
 
 func (l *coreLogger) Debug(ctx context.Context, msg string, fields ...Field) {
-	l.Output(ctx, DebugLevel, 1, msg, fields...)
+	l.output(ctx, DebugLevel, 1, msg, fields, nil)
 }
 
 func (l *coreLogger) Info(ctx context.Context, msg string, fields ...Field) {
-	l.Output(ctx, InfoLevel, 1, msg, fields...)
+	l.output(ctx, InfoLevel, 1, msg, fields, nil)
 }
 
 func (l *coreLogger) Warn(ctx context.Context, msg string, fields ...Field) {
-	l.Output(ctx, WarnLevel, 1, msg, fields...)
+	l.output(ctx, WarnLevel, 1, msg, fields, nil)
 }
 
 func (l *coreLogger) Error(ctx context.Context, msg string, fields ...Field) {
-	l.Output(ctx, ErrorLevel, 1, msg, fields...)
+	l.output(ctx, ErrorLevel, 1, msg, fields, nil)
 }
 
 func (l *coreLogger) Fatal(ctx context.Context, msg string, fields ...Field) {
-	l.Output(ctx, FatalLevel, 1, msg, fields...)
+	l.output(ctx, FatalLevel, 1, msg, fields, nil)
 }
 
 func (l *coreLogger) With(fields ...Field) Logger {
@@ -168,7 +168,12 @@ func rejectReservedFields(fields []Field) {
 	}
 }
 
-// Output 是所有日志方法的唯一汇聚点。
+// Output 按指定级别输出日志，callDepth 为 0 时定位到直接调用者。
+func (l *coreLogger) Output(ctx context.Context, level Level, callDepth int, msg string, fields ...Field) {
+	l.output(ctx, level, callDepth+1, msg, fields, nil)
+}
+
+// output 是内置日志方法的汇聚点。
 //
 // 语义:
 //   - 调用点保留字段名始终 panic;其余字段在级别未启用或无目标 writer 时直接返回
@@ -176,7 +181,7 @@ func rejectReservedFields(fields []Field) {
 //     同名 key 不合并,按出现顺序逐个输出
 //   - Defer 字段此刻才求值;命中 FilterKeys 的字段值打码为 ***
 //   - 写入失败不返回给业务调用,但通过 WriteErrorStats/回调保持可观测
-func (l *coreLogger) Output(ctx context.Context, level Level, callDepth int, msg string, fields ...Field) {
+func (l *coreLogger) output(ctx context.Context, level Level, callDepth int, msg string, fields []Field, duration *durationState) {
 	rejectReservedFields(fields)
 	i := l.enabledIndex(level)
 	if i < 0 {
@@ -185,6 +190,13 @@ func (l *coreLogger) Output(ctx context.Context, level Level, callDepth int, msg
 		}
 		return
 	}
+	// 在获取行缓冲和编码前截取请求耗时，避免计入日志开销及编码期间新增的下游调用。
+	var durationEntries []downstreamDuration
+	var durationTotal time.Duration
+	if duration != nil {
+		durationEntries, durationTotal = snapshotDuration(duration)
+	}
+
 	w := l.levelWriter[i]
 	ls, _ := l.pool.Get().(*lineState)
 	if ls == nil {
@@ -226,7 +238,7 @@ func (l *coreLogger) Output(ctx context.Context, level Level, callDepth int, msg
 		ls.buf = l.encoder.AppendPrefix(ls.buf, level, time.Now(), "")
 	}
 
-	// 先快照 ctx 字段再编码，避免在字段存储读锁内执行 Defer 回调，
+	// 先快照 ctx 字段再编码，避免在锁内执行 Defer 回调，
 	// 同时省去不可变的 l.base 和局部 fields 搬入 ls.order 与清零的开销。
 	ls.order = appendVisibleFields(ls.order, ctx, level)
 	if len(l.base) > 0 {
@@ -237,6 +249,16 @@ func (l *coreLogger) Output(ctx context.Context, level Level, callDepth int, msg
 	}
 	if len(fields) > 0 {
 		ls.buf = l.appendFields(ls.buf, fields)
+	}
+	if duration != nil {
+		// 先释放 ctx 引用。超限的耗时切片只用于本次编码，保留原行缓冲供池复用。
+		clear(ls.order)
+		ls.order = ls.order[:0]
+		summary := appendDurationSnapshot(ls.order, durationEntries, durationTotal)
+		if cap(summary) <= lineOrderMaxPoolCap {
+			ls.order = summary
+		}
+		ls.buf = l.appendFields(ls.buf, summary)
 	}
 
 	ls.buf = l.encoder.AppendMessage(ls.buf, msg)

@@ -48,7 +48,7 @@ func outputWithContext(ctx context.Context, level Level, callDepth int, msg stri
 		return
 	}
 	if core, ok := l.(*coreLogger); ok {
-		core.Output(ctx, level, callDepth+1, msg, fields...)
+		core.output(ctx, level, callDepth+1, msg, fields, nil)
 		return
 	}
 	// 自定义 Logger 传入独立切片，避免接口调用导致调用方的变参数组逃逸。
@@ -71,15 +71,7 @@ func InfoDuration(ctx context.Context, msg string, fields ...Field) {
 	}
 	state := durationFromContext(ctx)
 	if core, ok := l.(*coreLogger); ok {
-		if state != nil {
-			// 提前跳过无效汇总仍须校验保留键。运行时级别可能变化，最终写入由 Output 决定。
-			rejectReservedFields(fields)
-			if !core.Enabled(InfoLevel) {
-				return
-			}
-			fields = durationFields(fields, state)
-		}
-		core.Output(ctx, InfoLevel, 1, msg, fields...)
+		core.output(ctx, InfoLevel, 1, msg, fields, state)
 		return
 	}
 

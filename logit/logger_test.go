@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bpcoder16/pixiu/rotatefile"
@@ -1214,6 +1215,117 @@ func TestLoggerPoolDropsOversizedState(t *testing.T) {
 			if cap(state.buf) > lineBufMaxPoolCap {
 				t.Errorf("50KiB 日志缓冲 cap=%d 超过了池上限 %d", cap(state.buf), lineBufMaxPoolCap)
 			}
+		}
+	})
+}
+
+type durationPrefixEncoder struct {
+	TextEncoder
+	ctx context.Context
+}
+
+func (e durationPrefixEncoder) AppendPrefix(buf []byte, level Level, now time.Time, caller string) []byte {
+	time.Sleep(10 * time.Millisecond)
+	AddDownstreamDurationAuto(e.ctx, "late", time.Millisecond)
+	return e.TextEncoder.AppendPrefix(buf, level, now, caller)
+}
+
+func TestInfoDurationSnapshotsBeforeEncoding(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := NewRequestScope(t.Context())
+		l, buf := newTestLogger(t, OptEncoder(durationPrefixEncoder{ctx: ctx}))
+		old := Default()
+		SetDefault(l)
+		defer SetDefault(old)
+
+		time.Sleep(time.Millisecond)
+		InfoDuration(ctx, "done")
+		line := buf.String()
+		if strings.Contains(line, "late_1_duration_ms") ||
+			!strings.Contains(line, "self_duration_ms=[1.000] total_duration_ms=[1.000]") {
+			t.Fatalf("本次汇总包含了前缀编码耗时或编码期间新增的下游记录: %q", line)
+		}
+
+		buf.Reset()
+		InfoDuration(ctx, "again")
+		if !strings.Contains(buf.String(), "late_1_duration_ms=[1.000] self_duration_ms=[10.000] total_duration_ms=[11.000]") {
+			t.Fatalf("再次汇总应包含上次编码期间登记的下游记录: %q", buf.String())
+		}
+	})
+}
+
+func TestInfoDurationLineStateReuseAndSafety(t *testing.T) {
+	t.Run("snapshot before defer, filter keys, and clear ctx refs", func(t *testing.T) {
+		l, buf := newTestLogger(t, OptFilterKeys("self_duration_ms"))
+		old := Default()
+		SetDefault(l)
+		t.Cleanup(func() { SetDefault(old) })
+
+		var allocated *lineState
+		cl := l.(*coreLogger)
+		cl.pool = &sync.Pool{
+			New: func() any {
+				allocated = &lineState{
+					buf:   make([]byte, 0, lineBufInitCap),
+					order: make([]Field, 0, lineOrderInitCap),
+				}
+				return allocated
+			},
+		}
+
+		ctx := NewRequestScope(context.Background(), "req-1")
+		for i := range 5 {
+			AddField(ctx, Str(fmt.Sprintf("ctx_%d", i), "secret-ref"))
+		}
+		InfoDuration(ctx, "done", Defer("late", func() Field {
+			AddDownstreamDurationAuto(ctx, "late_db", time.Millisecond)
+			return Str("ignored", "ok")
+		}))
+
+		line := buf.String()
+		if !strings.Contains(line, "late=[ok] self_duration_ms=[***] total_duration_ms=[") {
+			t.Fatalf("耗时汇总输出或脱敏不符合预期: %q", line)
+		}
+		if strings.Contains(line, "late_db_1_duration_ms") {
+			t.Fatalf("编码前应已快照下游耗时，不应包含 Defer 期间新增记录: %q", line)
+		}
+		if allocated == nil {
+			t.Fatal("未观察到分配的 lineState")
+		}
+		for i, field := range allocated.order[:cap(allocated.order)] {
+			if field.Key != "" || field.str != "" || field.val != nil {
+				t.Errorf("归还后 ls.order[%d] 仍残留引用: %+v", i, field)
+			}
+		}
+	})
+
+	t.Run("oversized downstream preserves reusable buffers", func(t *testing.T) {
+		l, buf := newTestLogger(t)
+		old := Default()
+		SetDefault(l)
+		t.Cleanup(func() { SetDefault(old) })
+
+		// 直接检查本次使用的行缓冲，避免依赖 sync.Pool 一定返回同一个对象。
+		order := make([]Field, 0, lineOrderInitCap)
+		state := &lineState{
+			buf:   make([]byte, 0, 8<<10),
+			order: order,
+		}
+		l.(*coreLogger).pool.New = func() any { return state }
+
+		ctx := NewRequestScope(context.Background(), "req-many")
+		for range lineOrderMaxPoolCap {
+			AddDownstreamDurationAuto(ctx, "db", time.Millisecond)
+		}
+		InfoDuration(ctx, "many downstreams")
+		if got := strings.Count(buf.String(), "_duration_ms="); got != lineOrderMaxPoolCap+2 {
+			t.Fatalf("超限时耗时字段数 = %d，期望 %d", got, lineOrderMaxPoolCap+2)
+		}
+		if cap(state.order) != cap(order) || &state.order[:1][0] != &order[:1][0] {
+			t.Fatalf("超限耗时切片替换了原字段缓冲，cap(order)=%d", cap(state.order))
+		}
+		if order[:1][0].Key != "" {
+			t.Fatal("原字段缓冲仍保留请求字段")
 		}
 	})
 }
