@@ -38,8 +38,9 @@ func OptFilterKeys(keys ...string) Option {
 	return func(c *config) { c.filterKeys = append(c.filterKeys, keys...) }
 }
 
-// OptOnWriteError 注册写入错误回调。日志调用仍不返回该错误;同一 Logger
-// 及其 With 子 Logger 的回调串行执行。回调应快速完成,且不要写回同一个持续失败的 Logger。
+// OptOnWriteError 注册写入错误回调。日志调用仍不返回该错误。
+// 同一 Logger 及其所有 With 派生实例共享回调锁，回调串行执行。
+// 回调应快速完成，不得直接或间接写回这些实例，否则再次写入失败时会死锁。
 func OptOnWriteError(fn func(error)) Option {
 	return func(c *config) { c.onWriteError = fn }
 }

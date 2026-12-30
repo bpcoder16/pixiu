@@ -5,8 +5,10 @@ package logit
 import (
 	"errors"
 	"os"
+	"runtime"
 	"syscall"
 	"testing"
+	"weak"
 )
 
 type hookFdWriter struct {
@@ -15,6 +17,44 @@ type hookFdWriter struct {
 }
 
 func (w hookFdWriter) Fd() uintptr { return uintptr(w.fd) }
+
+type gcHookFile struct {
+	*os.File
+	t *testing.T
+}
+
+func (f *gcHookFile) Fd() uintptr {
+	fd := f.File.Fd()
+	t := f.t
+	// 取出 fd 后只通过弱引用观察包装器，避免测试本身延长其生命周期。
+	ref := weak.Make(f)
+	runtime.GC()
+	if ref.Value() == nil {
+		t.Fatal("复制 fd 前源 Writer 包装的文件已不可达")
+	}
+	return fd
+}
+
+func TestHookKeepsSourceAlive(t *testing.T) {
+	file, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	// 使用独立的目标 fd，不改动测试进程的标准流。
+	target, err := saveFd(int(file.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeFd(target)
+
+	if err := dupToFd(NewWriter(&gcHookFile{
+		File: file,
+		t:    t,
+	}), target); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestHookFdDupSemantics(t *testing.T) {
 	for _, operation := range []struct {

@@ -14,6 +14,8 @@ import (
 // OpenFile 提供同步追加文件；轮转文件可由外部按需创建后适配。
 //
 // 契约:Write 必须并发安全且单次调用写入完整记录(普通日志一行，panic 堆栈可多行)。
+// Write 返回后行缓冲可能立即复用，Writer 不得保留 p 或其子切片。
+// 需要留存或异步处理时，须在返回前复制所需数据。
 // WriterKey 必须返回生命周期内不变的非零 key；同一 Writer 的副本共享 key。
 type Writer interface {
 	Write(p []byte) (int, error)
