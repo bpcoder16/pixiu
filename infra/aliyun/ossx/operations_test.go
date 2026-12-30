@@ -131,6 +131,9 @@ func TestStaticCredentialsAndFixedBuckets(t *testing.T) {
 		if err != nil || string(body) != "data" {
 			t.Errorf("上传内容错误: %q, %v", body, err)
 		}
+		if r.ContentLength != 4 {
+			t.Errorf("可确定长度的 Reader 和文件应保留 Content-Length，实际为 %d", r.ContentLength)
+		}
 		bucket := strings.Split(r.URL.Path, "/")[1]
 		if (bucket != "assets-bucket" && bucket != "archive-bucket") || !strings.Contains(r.Header.Get("Authorization"), "Credential="+bucket+"/") {
 			t.Errorf("Bucket 与账号未保持隔离: %s", r.URL.Path)

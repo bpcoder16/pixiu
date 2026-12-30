@@ -138,6 +138,7 @@ func TestAssumeRoleFailureLogs(t *testing.T) {
 		level   string
 	}{
 		{"disabled", 403, false, ""}, {"denied", 403, true, "WARN"}, {"unavailable", 503, true, "ERROR"}, {"success", 200, true, "INFO"},
+		{"redirect", http.StatusFound, true, "ERROR"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := captureLogs(t)
@@ -145,8 +146,11 @@ func TestAssumeRoleFailureLogs(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				w.Header().Set("Content-Type", "application/json")
+				if tc.status == http.StatusFound {
+					w.Header().Set("Location", "/new")
+				}
 				w.WriteHeader(tc.status)
-				if tc.status == 200 {
+				if tc.status == 200 || tc.status == http.StatusFound {
 					_, _ = io.WriteString(w, successResponse)
 					return
 				}
@@ -155,11 +159,15 @@ func TestAssumeRoleFailureLogs(t *testing.T) {
 			defer server.Close()
 			c := newTestClient(t, testConfig(server.URL), OptLogRequests(tc.enabled))
 			ctx := logit.WithStart(context.Background())
-			_, err := c.AssumeRole(ctx, testRequest())
+			token, err := c.AssumeRole(ctx, testRequest())
 			if tc.status >= 400 {
 				sdkErr, ok := errors.AsType[*tea.SDKError](err)
 				if !ok || tea.StringValue(sdkErr.Code) != "AccessDenied" {
 					t.Fatalf("lost SDK error: %v", err)
+				}
+			} else if tc.status == http.StatusFound {
+				if err == nil || token != (Credentials{}) {
+					t.Fatal("重定向即使带有完整正文也不得返回凭据")
 				}
 			} else if err != nil {
 				t.Fatal(err)
@@ -179,6 +187,8 @@ func TestAssumeRoleFailureLogs(t *testing.T) {
 				code, rid := "AccessDenied", "review-sts-id"
 				if tc.status == 200 {
 					code, rid = "", "sts-request"
+				} else if tc.status == http.StatusFound {
+					code, rid = "client_error", ""
 				}
 				if details["error_code"] != code || details["request_id"] != rid || details["status"] != float64(tc.status) || record["level"] != tc.level || record["msg"] != "AliyunSTS" {
 					t.Errorf("incorrect metadata: %v", record)
@@ -228,12 +238,13 @@ func TestAssumeRoleTimeoutAndClose(t *testing.T) {
 	cfg := testConfig(server.URL)
 	cfg.RequestTimeout = 40 * time.Millisecond
 	c := newTestClient(t, cfg)
-	if _, err := c.AssumeRole(context.Background(), testRequest()); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := c.AssumeRole(context.Background(), testRequest()); !errors.Is(err, context.DeadlineExceeded) || strings.Count(err.Error(), context.DeadlineExceeded.Error()) != 1 {
 		t.Fatalf("timeout: %v", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := c.AssumeRole(ctx, testRequest()); !errors.Is(err, context.Canceled) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cause := errors.New("请求已撤销")
+	cancel(cause)
+	if _, err := c.AssumeRole(ctx, testRequest()); !errors.Is(err, context.Canceled) || !errors.Is(err, cause) {
 		t.Fatalf("cancel: %v", err)
 	}
 	if _, err := c.AssumeRole(nil, testRequest()); err == nil {
@@ -243,6 +254,23 @@ func TestAssumeRoleTimeoutAndClose(t *testing.T) {
 	_ = c.Close()
 	if _, err := c.AssumeRole(context.Background(), testRequest()); !errors.Is(err, ErrClosed) {
 		t.Fatalf("closed: %v", err)
+	}
+}
+
+func TestAssumeRoleCancelCause(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	cause := errors.New("请求已撤销")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		cancel(cause)
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	c := newTestClient(t, testConfig(server.URL))
+	_, err := c.AssumeRole(ctx, testRequest())
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, cause) {
+		t.Fatalf("等待响应时丢失取消原因: %v", err)
 	}
 }
 

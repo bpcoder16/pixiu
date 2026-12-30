@@ -105,7 +105,7 @@ func (c *Client) check(ctx context.Context) error {
 	if ctx == nil {
 		return errors.New("stsx: nil context")
 	}
-	return ctx.Err()
+	return sdk.AppendContextError(ctx, ctx.Err())
 }
 
 // Close 幂等关闭空闲连接并拒绝新操作，不关闭借用凭据。

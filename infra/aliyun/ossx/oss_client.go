@@ -13,7 +13,8 @@ import (
 func newOSSClient(region, endpoint string, credential credentials.Credential, httpClient *http.Client) *oss.Client {
 	// 显式构造配置，避免 LoadDefaultConfig 从环境开启请求调试输出。
 	sdkConfig := &oss.Config{
-		Region: new(region),
+		Region:   new(region),
+		Endpoint: new(endpoint),
 		CredentialsProvider: osscredentials.CredentialsProviderFunc(func(ctx context.Context) (osscredentials.Credentials, error) {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return osscredentials.Credentials{}, ctxErr
@@ -37,9 +38,6 @@ func newOSSClient(region, endpoint string, credential credentials.Credential, ht
 		HttpClient:       httpClient,
 		RetryMaxAttempts: new(1),
 		LogLevel:         oss.Ptr[int](oss.LogOff),
-	}
-	if endpoint != "" {
-		sdkConfig.Endpoint = new(endpoint)
 	}
 	return oss.NewClient(sdkConfig)
 }

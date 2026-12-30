@@ -12,9 +12,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
+	"github.com/aliyun/credentials-go/credentials"
 	"github.com/bpcoder16/pixiu/logit"
 )
 
@@ -215,4 +217,93 @@ func TestHeadObjectErrorMapping(t *testing.T) {
 			}
 		})
 	}
+}
+
+type hookCredential struct {
+	rotatingCredential
+	beforeGet func()
+}
+
+func (c *hookCredential) GetCredential() (*credentials.CredentialModel, error) {
+	if c.beforeGet != nil {
+		c.beforeGet()
+	}
+	return c.rotatingCredential.GetCredential()
+}
+
+func TestPresignExpiryAndCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := testConfig("")
+		var calls int
+		cfg.Credential = &hookCredential{beforeGet: func() { calls++ }}
+		c := newTestClient(t, cfg)
+		if _, err := c.PresignGetObject(t.Context(), "", time.Minute); err == nil || calls != 0 {
+			t.Fatalf("无效 Key 应在获取凭据前拒绝，调用次数 %d，错误 %v", calls, err)
+		}
+		for _, tc := range []struct {
+			expires time.Duration
+			want    string
+		}{
+			{time.Second, "1"},
+			{12 * time.Hour, "43200"},
+		} {
+			calls = 0
+			signed, err := c.PresignGetObject(t.Context(), "object", tc.expires)
+			if err != nil || calls != 1 {
+				t.Fatalf("STS 凭据签发 %s 失败，调用次数 %d，错误 %v", tc.expires, calls, err)
+			}
+			u, err := url.Parse(signed)
+			if err != nil || u.Query().Get("x-oss-expires") != tc.want || u.Query().Get("x-oss-security-token") == "" {
+				t.Errorf("STS 预签名结果异常: %s", signed)
+			}
+		}
+
+		// 长期密钥验证 7 天上限边界。
+		fixedCfg := testConfig("")
+		fixedCfg.Credential = nil
+		fixedCfg.AccessKeyID = "id"
+		fixedCfg.AccessKeySecret = "secret"
+		fixed := newTestClient(t, fixedCfg)
+		signed, err := fixed.PresignGetObject(t.Context(), "object", 7*24*time.Hour)
+		if err != nil {
+			t.Fatalf("长期密钥应允许 7 天有效期，错误 %v", err)
+		}
+		u, err := url.Parse(signed)
+		if err != nil || u.Query().Get("x-oss-expires") != "604800" || u.Query().Get("x-oss-security-token") != "" {
+			t.Errorf("长期密钥 7 天预签名结果异常: %s", signed)
+		}
+		if _, err := fixed.PresignGetObject(t.Context(), "object", 7*24*time.Hour+time.Nanosecond); err == nil {
+			t.Fatal("超过 7 天应在本地拒绝")
+		}
+
+		// 动态凭据刷新耗时计入有效期；若签名完成时已过期则拒绝返回无效 URL。
+		slowCfg := testConfig("")
+		slowCfg.Credential = &hookCredential{beforeGet: func() { time.Sleep(2 * time.Second) }}
+		slow := newTestClient(t, slowCfg)
+		if signed, err := slow.PresignGetObject(t.Context(), "object", time.Second); signed != "" || err == nil {
+			t.Fatal("凭据刷新耗时超过有效期时不应返回已失效 URL")
+		}
+		signed, err = slow.PresignGetObject(t.Context(), "object", 10*time.Second)
+		if err != nil {
+			t.Fatalf("凭据刷新后仍有剩余有效期时应签发成功: %v", err)
+		}
+		u, err = url.Parse(signed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := u.Query().Get("x-oss-expires"); got != "8" {
+			t.Errorf("动态凭据刷新耗时应计入有效期，实际 x-oss-expires=%q", got)
+		}
+
+		cause := errors.New("停止签发")
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		cancelCfg := testConfig("")
+		cancelCfg.Credential = &hookCredential{beforeGet: func() { cancel(cause) }}
+		cancelClient := newTestClient(t, cancelCfg)
+		signed, err = cancelClient.PresignGetObject(ctx, "object", time.Minute)
+		if signed != "" || !errors.Is(err, context.Canceled) || !errors.Is(err, cause) {
+			t.Fatalf("获取凭据期间取消应保留标准错误和原因，错误 %v", err)
+		}
+	})
 }

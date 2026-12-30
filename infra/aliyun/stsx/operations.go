@@ -11,6 +11,7 @@ import (
 
 	stssdk "github.com/alibabacloud-go/sts-20150401/v2/client"
 	"github.com/alibabacloud-go/tea/dara"
+	"github.com/bpcoder16/pixiu/infra/aliyun/internal/sdk"
 )
 
 var sessionNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_.@-]{2,64}$`)
@@ -74,10 +75,11 @@ func (c *Client) AssumeRole(ctx context.Context, req AssumeRoleRequest) (result 
 	client := *c.sdk
 	response, err := client.AssumeRoleWithContext(callCtx, request, &dara.RuntimeOptions{Autoretry: new(false)})
 	if err != nil {
-		if callCtx.Err() != nil {
-			err = errors.Join(err, callCtx.Err())
-		}
-		return result, fmt.Errorf("stsx: AssumeRole: %w", err)
+		return result, fmt.Errorf("stsx: AssumeRole: %w", sdk.AppendContextError(callCtx, err))
+	}
+	// SDK 可能将重定向正文解析成正常结果，此时不能交付凭据。
+	if status < 200 || status >= 300 {
+		return result, fmt.Errorf("stsx: AssumeRole: unexpected HTTP status %d", status)
 	}
 	if response == nil || response.Body == nil {
 		return result, errors.New("stsx: empty response")

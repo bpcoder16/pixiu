@@ -7,15 +7,19 @@
 // 也可手动注入 Credential，但与 AK/SK 字段互斥。RequestTimeout 默认 60 秒，SlowThreshold 默认 500 毫秒。
 // New 只构造，不联网验活；Endpoint 可选，须为不含凭据、查询或非根路径的 HTTP(S) URL。
 // 不自动重试或跟随重定向，保留 SDK 的 CRC64 校验；PutObject 不关闭调用方的 Reader。
+// 优先传入文件或能确定剩余长度的 Reader，如 *bytes.Reader。未知长度的流在 HTTP/1.1 下使用分块传输。
+// 上传返回前会等待在途读取结束。若收到 2xx 时 HTTP 请求尚未写完，上传返回错误。
 // 普通 PUT 遵循 OSS 单对象上传限制，不提供分片上传；Key 原样传递，不改变对象 ACL。
 // Key 由 SDK 校验；PutFile 的路径由 os.Open 校验，错误链保留 SDK 参数错误和文件错误。
-// PutObject 的 Body 非 nil 及签名有效期 1 秒至 7 天仍由本包检查。
+// PutObject 的 Body 不得为 nil。
 // HeadObject 返回大小、MIME 和 ETag，对象缺失用 errors.Is(err, ErrObjectNotFound) 识别；桶错误原样保留。
 // 仅映射 NoSuchKey 或带 OSS RequestID 的 404 BadErrorResponse，来源不明的裸 404 保留 SDK 错误。
 // DeleteObject 按 Key 删除单个对象，对象已不存在时也返回成功。开启版本控制时，OSS 创建删除标记。
-// PresignGetObject 本地签发 GET URL，有效期还受所用临时凭据的剩余期限限制。
+// PresignGetObject 本地签发 GET URL，有效期为 1 秒至 7 天；签名完成时若已过期则返回错误。
+// 使用 STS 临时凭据时，调用方须将有效期控制在 12 小时内且不超过凭据剩余期限；动态凭据刷新耗时计入有效期，宿主机应保持时钟同步。
 // STS 临时凭据由独立的 stsx.AssumeRole 签发。上传策略、文件校验、Key 生成、记录保存和响应格式由上层负责。
-// SDK 错误可用 errors.As 识别；失败时保留 context 取消或超时原因供 errors.Is 判定，超时不代表远端没有写入。
+// SDK 错误可用 errors.As 识别。取消或超时时，标准 context 错误和自定义原因均可用 errors.Is 判断。
+// 超时不代表远端没有写入。
 //
 // OptLogRequests(true) 开启脱敏结果日志，默认关闭；不提供正文日志。
 // logit.WithStart(ctx) 启用请求级耗时，登记与结果日志开关无关。
