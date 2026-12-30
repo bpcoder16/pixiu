@@ -186,14 +186,50 @@ func TestTrimCallerPath(t *testing.T) {
 	if got != "logit/logger.go" {
 		t.Errorf("trim module path = %q", got)
 	}
-	if got := trimCallerPath("/home/u/go/pkg/mod/gin@v1/gin.go"); got != "gin@v1/gin.go" {
-		t.Errorf("trim pkg/mod = %q", got)
+	cases := []struct {
+		name string
+		file string
+		want string
+	}{
+		{"pkg/mod", "/home/u/go/pkg/mod/gin@v1/gin.go", "gin@v1/gin.go"},
+		{"repeated pkg/mod", "/tmp/pkg/mod/cache/pkg/mod/gin@v1/gin.go", "gin@v1/gin.go"},
+		{"pkg/mod before src", "/home/u/go/pkg/mod/foo@v1/src/bar.go", "foo@v1/src/bar.go"},
+		{"src", "/usr/local/go/src/net/http/server.go", "net/http/server.go"},
+		{"repeated src", "/home/u/src/workspace/src/order/handler.go", "order/handler.go"},
+		{"external application path", "/home/u/work/order-service/handler/order.go", "handler/order.go"},
+		{"root path", "/order.go", "order.go"},
+		{"bare file", "order.go", "order.go"},
 	}
-	if got := trimCallerPath("/home/u/work/order-service/handler/order.go"); got != "handler/order.go" {
-		t.Errorf("trim external application path = %q", got)
+	for _, tc := range cases {
+		if got := trimCallerPath(tc.file); got != tc.want {
+			t.Errorf("%s: trimCallerPath(%q) = %q, want %q", tc.name, tc.file, got, tc.want)
+		}
 	}
-	if got := trimCallerPath("/order.go"); got != "order.go" {
-		t.Errorf("trim root path = %q", got)
+}
+
+func TestLastIndexFastMatchesStdlib(t *testing.T) {
+	cases := []struct {
+		s      string
+		substr string
+	}{
+		{"", ""},
+		{"abc", ""},
+		{"", "src/"},
+		{"/home/u/work/order-service/handler/order.go", "pkg/mod/"},
+		{"/home/u/work/order-service/handler/order.go", "src/"},
+		{"src/", "src/"},
+		{"src/a/src/", "src/"},
+		{"/a/src/b/src/c.go", "src/"},
+		{"/a/pkg/mod/b/pkg/mod/c.go", "pkg/mod/"},
+		{"aaaaa", "aa"},
+		{"abababa", "aba"},
+	}
+	for _, tc := range cases {
+		got := lastIndexFast(tc.s, tc.substr)
+		want := strings.LastIndex(tc.s, tc.substr)
+		if got != want {
+			t.Errorf("lastIndexFast(%q, %q) = %d, want %d", tc.s, tc.substr, got, want)
+		}
 	}
 }
 

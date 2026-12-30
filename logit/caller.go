@@ -37,10 +37,11 @@ func trimCallerPath(file string) string {
 		return file[len(moduleRoot):]
 	}
 	// 第三方模块或标准库路径
-	for _, p := range []string{"pkg/mod/", "src/"} {
-		if i := strings.LastIndex(file, p); i >= 0 {
-			return file[i+len(p):]
-		}
+	if i := lastIndexFast(file, "pkg/mod/"); i >= 0 {
+		return file[i+len("pkg/mod/"):]
+	}
+	if i := lastIndexFast(file, "src/"); i >= 0 {
+		return file[i+len("src/"):]
 	}
 	// 业务项目通常不与 pixiu 位于同一模块根目录。保留末级目录与文件名,
 	// 既足够定位调用点,也避免把构建机绝对路径写进日志。
@@ -54,4 +55,24 @@ func trimCallerPath(file string) string {
 	}
 	parent := strings.LastIndexByte(file[:last], sep)
 	return file[parent+1:]
+}
+
+// lastIndexFast 先用带 SIMD 优化的 strings.Index 跳过高频未命中路径，
+// 避免 strings.LastIndex 对多字节子串走 Rabin-Karp 逐字节扫描。
+func lastIndexFast(s, substr string) int {
+	if substr == "" {
+		return len(s)
+	}
+	first := strings.Index(s, substr)
+	if first < 0 {
+		return -1
+	}
+	last := first
+	for {
+		next := strings.Index(s[last+1:], substr)
+		if next < 0 {
+			return last
+		}
+		last += 1 + next
+	}
 }

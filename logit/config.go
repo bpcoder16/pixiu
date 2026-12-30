@@ -184,6 +184,7 @@ func MustNew(opts ...Option) Logger {
 var ErrLoggerCloseUnsupported = errors.New("logit: logger does not support close")
 
 // Close 关闭 Logger 的全部目标 writer(应用优雅关闭的最后一步调用)。
+// With 派生的子 Logger 与父 Logger 共享目标 writer，应仅由所有者对根 Logger 调用一次 Close。
 // 自定义 Logger 实现 Close() error 时调用该方法，否则返回 ErrLoggerCloseUnsupported。
 func Close(l Logger) error {
 	if isNilInterface(l) {
