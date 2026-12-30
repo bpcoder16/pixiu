@@ -48,6 +48,7 @@ func OptLogRequests(enabled bool) Option {
 // Client 可并发使用；配置在 New 返回后固定。
 type Client struct {
 	name           string
+	durationPrefix string
 	region         string
 	endpoint       string
 	bucket         string
@@ -103,6 +104,7 @@ func New(cfg Config, opts ...Option) (*Client, error) {
 	}
 	c := &Client{
 		name:           cfg.Name,
+		durationPrefix: downstreamType + "_" + cfg.Name,
 		region:         cfg.Region,
 		endpoint:       strings.TrimRight(cfg.Endpoint, "/"),
 		bucket:         cfg.Bucket,

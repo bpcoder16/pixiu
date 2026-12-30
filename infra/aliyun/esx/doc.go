@@ -63,7 +63,35 @@
 // 独立 New 登记自己的 Close。先停止并等待使用方，再关闭连接，日志最后关闭。
 // Close 幂等，不排空在途请求，不关闭借用凭据，也不影响 ossx。
 //
-// # RAM 权限配置
+// # 调用 esx 的最小 RAM 权限
+//
+// 仅调用本包三个接口时，建议给调用方授予以下策略。将资源中的地域、阿里云账号 ID
+// 和实例 ID 换成实际值，地域和实例 ID 分别对应 Config.Region 和 Config.InstanceID。
+//
+//	{
+//	  "Version": "1",
+//	  "Statement": [
+//	    {
+//	      "Effect": "Allow",
+//	      "Action": [
+//	        "elasticsearch:ListDicts",
+//	        "elasticsearch:UpdateDict"
+//	      ],
+//	      "Resource": "acs:elasticsearch:cn-hangzhou:1234567890123456:instances/es-instance-id"
+//	    },
+//	    {
+//	      "Effect": "Allow",
+//	      "Action": "elasticsearch:DescribeInstance",
+//	      "Resource": "*"
+//	    }
+//	  ]
+//	}
+//
+// ListSynonymsDicts 和 UpdateSynonymsDicts 分别需要 ListDicts 和 UpdateDict 权限，
+// 可限定到目标实例。DescribeInstance 仅支持全部资源授权，因此单独列出。
+// 按需删除未使用的操作或规则。ES 服务读取 OSS 词典的权限另授予服务角色。
+//
+// # ES 全量管理与 OSS 读取示例
 //
 // 以下自定义权限策略允许被授权的 RAM 身份管理阿里云 Elasticsearch 资源，
 // 并读取两个指定 Bucket 内的对象及相关元数据。复制 JSON 时替换 Bucket 名称；
@@ -136,10 +164,13 @@
 // 将上述策略授予调用方，不会自动授予 ES 服务读取 OSS 对象的权限。
 // 通过 OSS 路径更新词典时，还须按 ES 控制台引导授权普通服务角色
 // AliyunElasticsearchAccessingOSSRole，其可信服务为 elasticsearch.aliyuncs.com。
-// 该角色按词典来源配置 OSS 读取权限，可参照第二条规则限定 Bucket 或 Key 前缀。
+// 该角色按词典来源配置 OSS 读取权限，可参照“ES 全量管理与 OSS 读取示例”的第二条规则限定 Bucket 或 Key 前缀。
 // 本包只调用 ES 管理 API，不创建该角色，也不配置其信任策略或权限策略。
 //
 // 官方参考：
+//   - 词典查询权限：https://help.aliyun.com/zh/es/developer-reference/api-elasticsearch-2017-06-13-listdicts
+//   - 同义词更新权限：https://help.aliyun.com/zh/es/developer-reference/api-elasticsearch-2017-06-13-updatesynonymsdicts
+//   - 实例查询权限：https://help.aliyun.com/zh/es/developer-reference/api-elasticsearch-2017-06-13-describeinstance
 //   - ES 管理权限：https://help.aliyun.com/zh/ram/developer-reference/aliyunelasticsearchfullaccess
 //   - ES 普通服务角色：https://help.aliyun.com/zh/es/security-and-compliance/es-common-service-role
 //   - ES 读取 OSS 策略：https://help.aliyun.com/zh/ram/developer-reference/aliyunelasticsearchaccessingossrolepolicy

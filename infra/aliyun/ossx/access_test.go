@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -168,13 +169,19 @@ func TestHeadAndPresign(t *testing.T) {
 	if _, err = c.HeadObject(context.Background(), "denied.json"); err == nil || errors.Is(err, ErrObjectNotFound) {
 		t.Fatalf("denied: %v", err)
 	}
-	signed, err := c.PresignGetObject(context.Background(), "配置/a +.json", 5*time.Minute)
+	const ttl = 5 * time.Minute
+	signed, err := c.PresignGetObject(context.Background(), "配置/a +.json", ttl)
 	if err != nil {
 		t.Fatal(err)
 	}
 	u, err := url.Parse(signed)
-	if err != nil || u.Path != "/dict-bucket/配置/a +.json" || u.Query().Get("x-oss-signature") == "" || u.Query().Get("x-oss-expires") != "300" {
+	if err != nil || u.Path != "/dict-bucket/配置/a +.json" || u.Query().Get("x-oss-signature") == "" {
 		t.Fatalf("invalid presigned URL: %v", err)
+	}
+	// 签名过程可能跨秒，精确秒数由 TestPresignExpiryAndCancellation 在模拟时钟下验证。
+	expires, err := strconv.Atoi(u.Query().Get("x-oss-expires"))
+	if err != nil || expires <= 0 || expires > int(ttl/time.Second) {
+		t.Fatalf("预签名有效期异常，秒数 %d，错误 %v", expires, err)
 	}
 	if calls.Load() != 3 {
 		t.Fatal("presign made a network request")
@@ -365,6 +372,7 @@ func TestPresignExpiryAndCancellation(t *testing.T) {
 			want    string
 		}{
 			{time.Second, "1"},
+			{5 * time.Minute, "300"},
 			{12 * time.Hour, "43200"},
 		} {
 			calls = 0

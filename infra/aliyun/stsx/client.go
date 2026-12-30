@@ -48,6 +48,7 @@ func OptLogRequests(enabled bool) Option {
 // Client 可并发使用；配置在 New 返回后固定。
 type Client struct {
 	name           string
+	durationPrefix string
 	sdk            *stssdk.Client
 	transport      *http.Transport
 	requestTimeout time.Duration
@@ -85,6 +86,7 @@ func New(cfg Config, opts ...Option) (*Client, error) {
 	}
 	c := &Client{
 		name:           cfg.Name,
+		durationPrefix: downstreamType + "_" + cfg.Name,
 		sdk:            stsClient,
 		transport:      transport,
 		requestTimeout: cfg.RequestTimeout,

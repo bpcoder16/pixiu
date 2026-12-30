@@ -11,7 +11,7 @@ import (
 const downstreamType = "AliyunSTS"
 
 func (c *Client) finish(ctx context.Context, operation, requestID string, status int, err error, duration time.Duration) {
-	logit.AddDownstreamDurationAuto(ctx, downstreamType+"_"+c.name, duration)
+	logit.AddDownstreamDurationAuto(ctx, c.durationPrefix, duration)
 	if !c.logRequests {
 		return
 	}

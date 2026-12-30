@@ -6,6 +6,8 @@
 // 固定 AK/SK 通过 AccessKeyID、AccessKeySecret 提供，New 内部构造凭据；
 // 也可手动注入 Credential，但与 AK/SK 字段互斥。RequestTimeout 默认 60 秒，SlowThreshold 默认 500 毫秒。
 // New 只构造，不联网验活；Endpoint 可选，须为不含凭据、查询或非根路径的 HTTP(S) URL。
+// 使用域名时，Endpoint 填写不带 Bucket 前缀的服务地址，如 https://oss-cn-hangzhou.aliyuncs.com。
+// SDK 会在域名前添加 Bucket 名，使用 IP 地址时则将 Bucket 名放在路径中。
 // 不自动重试或跟随重定向，保留 SDK 的 CRC64 校验；PutObject 不关闭调用方的 Reader。
 // 优先传入文件或能确定剩余长度的 Reader，如 *bytes.Reader。未知长度的流在 HTTP/1.1 下使用分块传输。
 // 上传返回前会等待在途读取结束。若收到 2xx 时 HTTP 请求尚未写完，上传返回错误。
@@ -22,7 +24,8 @@
 // SDK 错误可用 errors.As 识别。取消或超时时，标准 context 错误和自定义原因均可用 errors.Is 判断。
 // 超时不代表远端没有写入。
 //
-// OptLogRequests(true) 开启脱敏结果日志，默认关闭；不提供正文日志。
+// OptLogRequests(true) 开启结果日志，默认关闭。日志不记录正文、凭据或签名 URL，
+// 但会原样记录对象 Key。请避免在 Key 中包含敏感信息，无法避免时保持结果日志关闭。
 // logit.WithStart(ctx) 启用请求级耗时，登记与结果日志开关无关。
 // 上传、删除、元数据查询进入 SDK 后的参数错误同样登记；本地前置拒绝及签名不登记。
 // 官方 Credential.GetCredential 不接收 ctx，已开始的刷新不能保证立即取消；
