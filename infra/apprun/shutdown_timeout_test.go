@@ -90,6 +90,13 @@ func TestShutdownDeadlineWithSlowErrorFormatting(t *testing.T) {
 				if canceled != tc.wantCancel {
 					t.Fatalf("取消次数错误: got=%d, want=%d", canceled, tc.wantCancel)
 				}
+				if tc.wantTimeout {
+					text := err.Error()
+					if !strings.Contains(text, `apprun: service "service" log: context deadline exceeded`) ||
+						strings.Contains(text, `apprun: service "service" run: context deadline exceeded`) {
+						t.Fatalf("日志超时阶段报告错误: %s", text)
+					}
+				}
 			})
 		})
 	}

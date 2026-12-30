@@ -166,6 +166,11 @@ func TestShutdownWaitsForRequest(t *testing.T) {
 	if s.ctx.Err() != context.Canceled {
 		t.Fatal("正常关闭未取消内部 context")
 	}
+	// 排空成功后，管理器仍可能因停机日志超时而取消服务。
+	s.Cancel()
+	if err := s.Wait(requestCtx); err != nil {
+		t.Fatalf("排空后 Cancel 改变了 Wait 结果: %v", err)
+	}
 	if err := stopAndWait(s.Stop, s.Wait, s.Cancel); err != nil {
 		t.Fatal("重复关闭结果", err)
 	}
@@ -333,6 +338,17 @@ func awaitResult[T any](t *testing.T, result <-chan T) T {
 	}
 }
 
+// Wait 读取 Done 时已通过排空检查，此时再发出取消通知。
+type waitContext struct {
+	context.Context
+	onWait func()
+}
+
+func (ctx waitContext) Done() <-chan struct{} {
+	ctx.onWait()
+	return ctx.Context.Done()
+}
+
 func TestWaitDeadlineDoesNotCancelUntilRequested(t *testing.T) {
 	entered := make(chan context.Context, 1)
 	release := make(chan struct{})
@@ -365,15 +381,39 @@ func TestWaitDeadlineDoesNotCancelUntilRequested(t *testing.T) {
 	if taskCtx.Err() != nil {
 		t.Fatal("Wait 超时不应自行取消请求")
 	}
-	s.Cancel()
-	awaitResult(t, taskCtx.Done())
+	waiting := make(chan struct{})
+	waited := make(chan error, 1)
+	go func() {
+		waited <- s.Wait(waitContext{
+			Context: t.Context(),
+			onWait:  sync.OnceFunc(func() { close(waiting) }),
+		})
+	}()
+	awaitResult(t, waiting)
+	canceled := make(chan struct{})
+	go func() {
+		s.Cancel()
+		close(canceled)
+	}()
+	awaitResult(t, canceled)
+	if !errors.Is(taskCtx.Err(), context.Canceled) {
+		t.Fatal("Cancel 返回时未取消在途请求")
+	}
 	awaitResult(t, request)
 	ctxAfterCancel, cancelWait := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancelWait()
 	if err := s.Wait(ctxAfterCancel); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Cancel 后 Handler 未返回时 Wait = %v, 期望超时", err)
 	}
+	select {
+	case err := <-waited:
+		t.Fatalf("Handler 未返回时并发 Wait 提前结束: %v", err)
+	default:
+	}
 	unblock()
+	if err := awaitResult(t, waited); err != nil {
+		t.Fatalf("Handler 返回后并发 Wait 失败: %v", err)
+	}
 	if err := stopAndWait(s.Stop, s.Wait, s.Cancel); err != nil {
 		t.Fatal("Handler 返回后未完成排空", err)
 	}

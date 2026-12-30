@@ -29,8 +29,10 @@ const defaultShutdownTimeout = 30 * time.Second
 // Service 描述常驻服务，全部回调必填。Stop 只封闭入口并启动排空，Wait 等待实际工作结束。
 // Stop 结束时若已超时则跳过 Wait。Wait 返回 nil 才确认排空，错误或 panic 会立即触发该服务的 Cancel。
 // Cancel 只发出协作取消通知，必须立即返回；超时不保证任意 Go 任务已经终止。
-// 关闭期限到达时，Cancel 可能先于 Stop 调用或与其并发执行。
-// Cancel 不得等待 Stop 完成，也不得依赖 Stop 初始化取消所需的状态。
+// 关闭期限到达时，Cancel 可能先于 Stop 调用，也可能与 Stop 或 Wait 并发执行。
+// 即使 Wait 已返回 nil，若 Run 或停机日志尚未完成，管理器仍可能在超时时调用 Cancel。
+// 服务须保证上述情况下调用 Cancel 都是安全的。
+// Cancel 不得等待 Stop、Wait 或 Run 完成，也不得依赖 Stop 初始化取消所需的状态。
 // 若 Cancel 也调用 Stop，须保证重复或并发调用 Stop 时只启动一次排空。
 // Stop/Cancel 可先于或并发于 Run，停收后 Run 不得重新启动。Run 不得只启动后台任务就返回。
 // 回调返回的错误（含包装链）和 panic 值须支持并发格式化，超时后停机日志和宿主可能同时读取它们。
@@ -43,6 +45,7 @@ type Service struct {
 }
 
 // Manager 并发运行常驻服务，统一停收并并行排空。零值可用，使用后不可复制。
+// 单个 Manager 只能启动一次，停机返回后不可复用（再次 Run 返回 ErrStarted）。
 // 自定义关闭期限须通过 New 设置，创建后不可修改。
 // 登记顺序不代表启动依赖或停机顺序；登记成功的服务由本次 Run 负责停收。
 type Manager struct {
@@ -117,6 +120,7 @@ func (m *Manager) Run(ctx context.Context) error { return m.run(ctx, nil) }
 type serviceRun struct {
 	service  Service
 	stopping atomic.Bool
+	logging  atomic.Bool
 	done     chan struct{}
 	err      error // 仅在 done 关闭后读取。
 	// 只有管理器收集结果时更新关闭阶段和取消状态。pending 为空表示关闭流程已结束。
@@ -127,6 +131,10 @@ type serviceRun struct {
 func (s *serviceRun) wrapError(operation string, err error) error {
 	if err == nil {
 		return nil
+	}
+	// call 已为当前服务与阶段生成带完整前缀的 PanicError，避免重复包装前缀。
+	if panicErr, _ := err.(*PanicError); panicErr != nil && panicErr.Service == s.service.Name && panicErr.Operation == operation {
+		return err
 	}
 	return &serviceError{
 		name:      s.service.Name,
@@ -237,6 +245,7 @@ func (m *Manager) run(ctx context.Context, onStop func()) error {
 			if drainCtx.Err() != nil {
 				return
 			}
+			state.logging.Store(true)
 			logErr := state.logStopped(ctx, started, stopErr, waitErr)
 			// 只发布期限内完成的结果，避免日志超时后的迟到结果掩盖真正的超时。
 			if !time.Now().Before(deadline) {
@@ -302,7 +311,11 @@ func (m *Manager) run(ctx context.Context, onStop func()) error {
 		errs = append(errs, ErrShutdownTimeout, drainCtx.Err())
 		for _, state := range runs {
 			if state.pending != "" {
-				errs = append(errs, fmt.Errorf("apprun: service %q %s: %w", state.service.Name, state.pending, drainCtx.Err()))
+				operation := state.pending
+				if operation == "run" && state.logging.Load() {
+					operation = "log"
+				}
+				errs = append(errs, fmt.Errorf("apprun: service %q %s: %w", state.service.Name, operation, drainCtx.Err()))
 				cancelService(state)
 			}
 		}

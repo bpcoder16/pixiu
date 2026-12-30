@@ -3,6 +3,7 @@ package natsx
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -100,8 +101,7 @@ func TestHandlerContextOwnedByClient(t *testing.T) {
 				go func() {
 					if shutdown == "consumer-drain" {
 						c.StopConsumers()
-						_ = c.WaitConsumers(context.Background())
-						closed <- nil
+						closed <- c.WaitConsumers(context.Background())
 						return
 					}
 					closed <- c.Close()
@@ -146,6 +146,19 @@ func TestHandlerContextOwnedByClient(t *testing.T) {
 					}
 				case <-time.After(time.Second):
 					t.Fatal("回调未收到关闭取消通知")
+				}
+				if shutdown == "consumer-drain" {
+					// 停机日志超时可能在消费排空后触发取消，共享连接仍由资源所有者正常关闭。
+					c.CancelConsumers()
+					if err := c.WaitConsumers(msgCtx); err != nil {
+						t.Fatalf("排空后取消改变了 WaitConsumers 结果: %v", err)
+					}
+					if err := c.Publish(t.Context(), "after.cancel", nil); err != nil {
+						t.Fatalf("排空后取消影响了共享连接发布: %v", err)
+					}
+					if err := c.Close(); err != nil {
+						t.Fatalf("排空后取消影响了正常关闭: %v", err)
+					}
 				}
 			})
 		}
@@ -264,6 +277,17 @@ func TestCancelConsumersDoesNotWaitForStop(t *testing.T) {
 	}
 }
 
+// WaitConsumers 读取 Done 时已通过排空检查，此时再发出取消通知。
+type waitContext struct {
+	context.Context
+	onWait func()
+}
+
+func (ctx waitContext) Done() <-chan struct{} {
+	ctx.onWait()
+	return ctx.Context.Done()
+}
+
 func TestExplicitCancelAllowsCloseBeforeHandlerReturns(t *testing.T) {
 	c, err := New(Config{
 		Name: "cancel-close",
@@ -273,8 +297,9 @@ func TestExplicitCancelAllowsCloseBeforeHandlerReturns(t *testing.T) {
 		t.Fatal(err)
 	}
 	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
 	defer func() {
-		close(release)
+		unblock()
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		if err := c.WaitConsumers(ctx); err != nil {
@@ -309,7 +334,29 @@ func TestExplicitCancelAllowsCloseBeforeHandlerReturns(t *testing.T) {
 	if err := c.WaitConsumers(ctx); !errors.Is(err, context.DeadlineExceeded) || handlerCtx.Err() != nil {
 		t.Fatalf("Wait 只限制等待，不应提前取消业务: %v / %v", err, handlerCtx.Err())
 	}
-	c.CancelConsumers()
+	waiting := make(chan struct{})
+	waited := make(chan error, 1)
+	go func() {
+		waited <- c.WaitConsumers(waitContext{
+			Context: t.Context(),
+			onWait:  sync.OnceFunc(func() { close(waiting) }),
+		})
+	}()
+	select {
+	case <-waiting:
+	case <-time.After(time.Second):
+		t.Fatal("WaitConsumers 未进入等待")
+	}
+	canceled := make(chan struct{})
+	go func() {
+		c.CancelConsumers()
+		close(canceled)
+	}()
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("CancelConsumers 等待了回调或并发 WaitConsumers")
+	}
 	if !errors.Is(handlerCtx.Err(), context.Canceled) {
 		t.Fatal("Cancel 未取消消费 context")
 	}
@@ -326,5 +373,23 @@ func TestExplicitCancelAllowsCloseBeforeHandlerReturns(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("取消后 Close 仍在等待未返回的回调")
 		}
+	}
+	// 用已超时的 ctx 直接检查排空状态，避免并发等待协程尚未上报结果时漏判。
+	if err := c.WaitConsumers(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("回调未返回时不应确认排空: %v", err)
+	}
+	select {
+	case err := <-waited:
+		t.Fatalf("回调未返回时 WaitConsumers 提前结束: %v", err)
+	default:
+	}
+	unblock()
+	select {
+	case err := <-waited:
+		if err != nil {
+			t.Fatalf("回调返回后 WaitConsumers 失败: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("回调返回后 WaitConsumers 仍在等待")
 	}
 }

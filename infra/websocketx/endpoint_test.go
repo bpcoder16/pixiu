@@ -103,6 +103,9 @@ func TestConfigurationAndEarlyStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.Cancel()
+	if err := e.Wait(ctx); err != nil {
+		t.Fatalf("排空后 Cancel 改变了 Wait 结果: %v", err)
+	}
 	w := httptest.NewRecorder()
 	e.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
 	if w.Code != http.StatusServiceUnavailable {

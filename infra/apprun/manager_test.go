@@ -174,6 +174,11 @@ func TestErrorsAndPanicsSurviveShutdown(t *testing.T) {
 			if !errors.As(err, &p) || p.Operation != phase || p.Service != "broken" || len(p.Stack) == 0 {
 				t.Fatalf("丢失 panic: %v", err)
 			}
+			wantPanic := `apprun: service "broken" ` + phase + ` panic: broken`
+			dupPrefix := `apprun: service "broken" ` + phase + `: apprun:`
+			if text := err.Error(); !strings.Contains(text, wantPanic) || strings.Contains(text, dupPrefix) {
+				t.Fatalf("panic 错误格式异常: %s", text)
+			}
 			if phase != "run" && !errors.Is(err, failure) {
 				t.Fatalf("丢失运行错误: %v", err)
 			}
@@ -199,13 +204,17 @@ func TestUnexpectedRunExit(t *testing.T) {
 }
 
 func TestWaitFailureCancelsBeforeReturn(t *testing.T) {
-	for _, phase := range []string{"error", "panic"} {
+	for _, phase := range []string{"error", "typed-nil", "panic"} {
 		t.Run(phase, func(t *testing.T) {
 			m, err := New(time.Second)
 			if err != nil {
 				t.Fatal(err)
 			}
 			failure := errors.New("未确认排空")
+			if phase == "typed-nil" {
+				// 接口仍是非 nil 错误，包装时不能解引用其中的空指针。
+				failure = (*PanicError)(nil)
+			}
 			started := make(chan struct{})
 			workCtx, cancelWork := context.WithCancel(context.Background())
 			defer cancelWork()

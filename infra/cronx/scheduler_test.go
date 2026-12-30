@@ -253,7 +253,9 @@ func TestDrainAllowsCompletionAndUnlock(t *testing.T) {
 			return nil, errors.New("unstable name")
 		}
 		return lockFunc(func(ctx context.Context) error {
-			canceled.Store(ctx.Err() != nil)
+			if ctx.Err() != nil {
+				canceled.Store(true)
+			}
 			close(unlocking)
 			<-unlock
 			return nil
@@ -275,18 +277,20 @@ func TestDrainAllowsCompletionAndUnlock(t *testing.T) {
 		},
 	})
 	<-entered
-	stopped := make(chan error, 1)
-	go func() { stopped <- stopAndWait(s.Stop, s.Wait, s.Cancel) }()
-	time.Sleep(20 * time.Millisecond)
+	if err := s.Stop(); err != nil {
+		t.Fatal(err)
+	}
 	finishTask()
 	<-unlocking
-	select {
-	case err := <-stopped:
-		t.Fatalf("解锁尚未完成: %v", err)
-	default:
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := s.Wait(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("解锁尚未完成时 Wait = %v, 期望 context.Canceled", err)
 	}
 	finishUnlock()
-	if err := <-stopped; err != nil {
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelWait()
+	if err := s.Wait(waitCtx); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-result; err != nil {
@@ -294,6 +298,11 @@ func TestDrainAllowsCompletionAndUnlock(t *testing.T) {
 	}
 	if canceled.Load() {
 		t.Fatal("排空任务与解锁 context 不应被引擎取消")
+	}
+	// 任务和解锁都已完成，迟到的 Cancel 不应改变排空结果。
+	s.Cancel()
+	if err := s.Wait(ctx); err != nil {
+		t.Fatalf("正常排空后 Cancel 改变了 Wait 结果: %v", err)
 	}
 }
 
@@ -390,6 +399,8 @@ func TestConcurrentCloseBeforeRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	engine := &blockedStartEngine{Scheduler: s.engine}
+	s.engine = engine
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
@@ -401,6 +412,13 @@ func TestConcurrentCloseBeforeRun(t *testing.T) {
 	wg.Wait()
 	if err := s.Run(); !errors.Is(err, ErrClosed) {
 		t.Fatalf("关闭后应拒绝启动: %v", err)
+	}
+	// 即使已正常排空，停机日志超时仍可能触发首次 Cancel。
+	s.Cancel()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := s.Wait(ctx); err != nil || engine.shutdowns.Load() != 1 {
+		t.Fatalf("排空后 Cancel 改变了关闭结果: Wait=%v, 引擎关闭 %d 次", err, engine.shutdowns.Load())
 	}
 }
 
@@ -448,16 +466,47 @@ type lockFunc func(context.Context) error
 
 func (f lockFunc) Unlock(ctx context.Context) error { return f(ctx) }
 
+// Wait 读取 Done 时已通过排空检查，此时再发出取消通知。
+type waitContext struct {
+	context.Context
+	onWait func()
+}
+
+func (ctx waitContext) Done() <-chan struct{} {
+	ctx.onWait()
+	return ctx.Context.Done()
+}
+
 func TestExplicitCancelAfterWaitDeadline(t *testing.T) {
 	entered := make(chan context.Context, 1)
 	release := make(chan struct{})
-	s, ran := runScheduler(t, Config{}, Job{Name: "blocked", Every: 100 * time.Millisecond, Handler: func(ctx context.Context) error { entered <- ctx; <-release; return nil }})
-	taskCtx := <-entered
+	finish := sync.OnceFunc(func() { close(release) })
+	defer finish()
+	s, ran := runScheduler(t, Config{}, Job{
+		Name:  "blocked",
+		Every: 100 * time.Millisecond,
+		Handler: func(ctx context.Context) error {
+			entered <- ctx
+			<-release
+			return nil
+		},
+	})
+	var taskCtx context.Context
+	select {
+	case taskCtx = <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("任务未启动")
+	}
 	if err := s.Stop(); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-ran; err != nil {
-		t.Fatal(err)
+	select {
+	case err := <-ran:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("停收后 Run 未返回")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
@@ -467,13 +516,48 @@ func TestExplicitCancelAfterWaitDeadline(t *testing.T) {
 	if taskCtx.Err() != nil {
 		t.Fatal("停收或等待提前取消了任务")
 	}
-	s.Cancel()
-	if taskCtx.Err() == nil {
-		t.Fatal("没有取消剩余任务")
+	waiting := make(chan struct{})
+	waited := make(chan error, 1)
+	go func() {
+		waited <- s.Wait(waitContext{
+			Context: t.Context(),
+			onWait:  sync.OnceFunc(func() { close(waiting) }),
+		})
+	}()
+	select {
+	case <-waiting:
+	case <-time.After(time.Second):
+		t.Fatal("Wait 未进入等待")
 	}
-	close(release)
-	if err := s.Wait(context.Background()); err != nil {
-		t.Fatal(err)
+	canceled := make(chan struct{})
+	go func() {
+		s.Cancel()
+		close(canceled)
+	}()
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("Cancel 等待了任务或 Wait 返回")
+	}
+	if taskCtx.Err() != context.Canceled {
+		t.Fatal("Cancel 返回时仍未取消任务")
+	}
+	if err := s.Wait(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("任务未返回时不应确认排空: %v", err)
+	}
+	select {
+	case err := <-waited:
+		t.Fatalf("任务未返回时 Wait 提前结束: %v", err)
+	default:
+	}
+	finish()
+	select {
+	case err := <-waited:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("任务返回后 Wait 未完成")
 	}
 }
 
