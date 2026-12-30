@@ -39,3 +39,23 @@ func TestClassifyTeaResultErrorCode(t *testing.T) {
 		}
 	}
 }
+
+func TestClassifyTeaResultInvalidRequestID(t *testing.T) {
+	for _, tc := range []struct {
+		data string
+		want string
+	}{
+		{`{"Code":123,"RequestId":456}`, "client_error"},
+		{`{"RequestId":456,"Code":123}`, "client_error"},
+		{`{"RequestId":456,"Code":"123"}`, "123"},
+	} {
+		err := &tea.SDKError{
+			Code: new("123"),
+			Data: new(tc.data),
+		}
+		got := ClassifyTeaResult(403, "response-id", err, time.Millisecond, time.Second)
+		if got.RequestID != "response-id" || got.ErrorCode != tc.want {
+			t.Errorf("请求 ID 类型异常时仍须独立校验错误码: %s 得到 %+v，期望错误码 %q", tc.data, got, tc.want)
+		}
+	}
+}

@@ -77,6 +77,44 @@ func TestDeleteObjectServiceError(t *testing.T) {
 	}
 }
 
+func TestDeleteObjectServiceErrorLog(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		headerID string
+		wantID   string
+	}{
+		{"冲突时优先响应头", "header-id", "header-id"},
+		{"缺少响应头时使用服务错误", "", "body-id"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if tc.headerID != "" {
+					w.Header().Set("x-oss-request-id", tc.headerID)
+				}
+				w.WriteHeader(http.StatusBadGateway)
+				fmt.Fprint(w, `{"StatusCode":404,"RequestId":"body-id","Code":"ServiceUnavailable"}`)
+			}))
+			defer s.Close()
+			buf := captureLogs(t)
+			c := newTestClient(t, testConfig(s.URL), OptLogRequests(true))
+			err := c.DeleteObject(t.Context(), "old.json")
+			if _, ok := errors.AsType[*oss.ServiceError](err); !ok {
+				t.Fatalf("应保留 SDK 服务错误: %v", err)
+			}
+			var record map[string]any
+			if err := json.Unmarshal(buf.Bytes(), &record); err != nil {
+				t.Fatal(err)
+			}
+			details := record[logit.DownstreamDetailsKey].(map[string]any)
+			if record["level"] != "ERROR" || details["status"] != float64(http.StatusBadGateway) ||
+				details["request_id"] != tc.wantID || details["error_code"] != "ServiceUnavailable" {
+				t.Fatalf("结果日志应按实际 HTTP 状态分级并保留请求标识及服务错误码: %v", record)
+			}
+		})
+	}
+}
+
 func TestDeleteObjectInvalidResponseHeader(t *testing.T) {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("x-oss-request-id", "delete-id")
@@ -152,6 +190,37 @@ func TestHeadAndPresign(t *testing.T) {
 	_ = c.Close()
 	if _, err = c.PresignGetObject(context.Background(), "a", time.Minute); !errors.Is(err, ErrClosed) {
 		t.Fatalf("closed: %v", err)
+	}
+}
+
+func TestHeadObjectContentLength(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		length string
+	}{
+		{"缺少长度", http.StatusOK, ""},
+		{"无元数据", http.StatusNoContent, ""},
+		{"零字节对象", http.StatusOK, "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.length != "" {
+					w.Header().Set("Content-Length", tc.length)
+				}
+				w.WriteHeader(tc.status)
+			}))
+			defer s.Close()
+			c := newTestClient(t, testConfig(s.URL))
+			info, err := c.HeadObject(t.Context(), "object")
+			if tc.length == "" {
+				if err == nil || errors.Is(err, ErrObjectNotFound) {
+					t.Fatalf("缺少长度应返回元数据错误: %+v, %v", info, err)
+				}
+			} else if err != nil || info.ContentLength != 0 {
+				t.Fatalf("应接受零字节对象: %+v, %v", info, err)
+			}
+		})
 	}
 }
 

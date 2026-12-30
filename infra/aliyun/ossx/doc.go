@@ -12,7 +12,8 @@
 // 普通 PUT 遵循 OSS 单对象上传限制，不提供分片上传；Key 原样传递，不改变对象 ACL。
 // Key 由 SDK 校验；PutFile 的路径由 os.Open 校验，错误链保留 SDK 参数错误和文件错误。
 // PutObject 的 Body 不得为 nil。
-// HeadObject 返回大小、MIME 和 ETag，对象缺失用 errors.Is(err, ErrObjectNotFound) 识别；桶错误原样保留。
+// HeadObject 返回大小、MIME 和 ETag，成功响应缺少 Content-Length 时返回错误（显式为 0 表示空对象）。
+// 对象缺失用 errors.Is(err, ErrObjectNotFound) 识别；桶错误原样保留。
 // 仅映射 NoSuchKey 或带 OSS RequestID 的 404 BadErrorResponse，来源不明的裸 404 保留 SDK 错误。
 // DeleteObject 按 Key 删除单个对象，对象已不存在时也返回成功。开启版本控制时，OSS 创建删除标记。
 // PresignGetObject 本地签发 GET URL，有效期为 1 秒至 7 天；签名完成时若已过期则返回错误。

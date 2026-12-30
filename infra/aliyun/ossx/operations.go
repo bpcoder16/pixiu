@@ -113,6 +113,7 @@ type ObjectInfo struct {
 }
 
 // HeadObject 将对象缺失映射为 ErrObjectNotFound，保留桶不存在、鉴权及网络错误。
+// 成功响应缺少 Content-Length 时返回错误，显式为 0 时表示空对象。
 func (c *Client) HeadObject(ctx context.Context, key string) (result ObjectInfo, err error) {
 	if err = c.check(ctx); err != nil {
 		return
@@ -137,6 +138,9 @@ func (c *Client) HeadObject(ctx context.Context, key string) (result ObjectInfo,
 			}
 		}
 		return result, operationError(callCtx, "HeadObject", err)
+	}
+	if response.Headers.Get("Content-Length") == "" {
+		return result, errors.New("ossx: HeadObject: missing Content-Length")
 	}
 	return ObjectInfo{
 		response.ContentLength,
@@ -208,7 +212,14 @@ func (c *Client) finish(ctx context.Context, operation, key, requestID string, s
 	}
 	code := ""
 	if serviceErr, ok := errors.AsType[*oss.ServiceError](err); ok {
-		status, code, requestID = serviceErr.StatusCode, serviceErr.Code, serviceErr.RequestID
+		// SDK 解析错误正文时可能覆盖状态和请求标识，仅用它补齐实际响应缺失的字段。
+		if status == 0 {
+			status = serviceErr.StatusCode
+		}
+		if requestID == "" {
+			requestID = serviceErr.RequestID
+		}
+		code = serviceErr.Code
 	}
 	level := logit.InfoLevel
 	if err != nil {

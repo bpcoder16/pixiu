@@ -35,13 +35,16 @@ func ClassifyTeaResult(status int, requestID string, err error, duration, slowTh
 			result.Status = tea.IntValue(sdkErr.StatusCode)
 		}
 		result.ErrorCode = tea.StringValue(sdkErr.Code)
-		// Data 可含敏感信息；沿用 SDK 的 RequestId，解析失败时保留响应提供的 ID。
+		// 分开解析两个字段，避免 RequestId 类型异常时跳过 Code 的类型校验。
 		var data struct {
-			RequestID string          `json:"RequestId"`
+			RequestID json.RawMessage `json:"RequestId"`
 			Code      json.RawMessage `json:"Code"`
 		}
 		if json.Unmarshal([]byte(tea.StringValue(sdkErr.Data)), &data) == nil {
-			result.RequestID = data.RequestID
+			var id string
+			if len(data.RequestID) == 0 || json.Unmarshal(data.RequestID, &id) == nil {
+				result.RequestID = id
+			}
 			// Tea 会将非字符串 Code 转为字符串，数字和布尔值也可能通过字符校验。
 			if len(data.Code) > 0 && data.Code[0] != '"' {
 				result.ErrorCode = ""

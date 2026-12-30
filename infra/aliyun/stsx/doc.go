@@ -7,8 +7,10 @@
 // Config.Name、Region 必填；AccessKeyID、AccessKeySecret 成对提供，
 // 或注入与其互斥的 Credential。动态提供者须并发安全，由调用方持有和关闭。
 // Region 须填写合法的阿里云地域 ID（如 cn-shanghai），自定义 Endpoint 时也一样。
-// New 只构造，不联网验活；Endpoint 留空使用 https://sts.<region>.aliyuncs.com，
-// 自定义地址须为不含凭据、查询或非根路径的 HTTP(S) URL。
+// New 只构造，不联网验活。Config.Endpoint 留空时按 Region 拼接公网地址 https://sts.<region>.aliyuncs.com。
+// 使用 VPC 或其他特殊地址时，须按[STS 服务接入点]显式设置 Config.Endpoint，
+// 例如上海 VPC 使用 https://sts-vpc.cn-shanghai.aliyuncs.com。
+// 自定义地址须为不含凭据、查询或非根路径的 HTTP(S) URL。宿主机须保持系统时钟同步，以免签名校验失败。
 // RequestTimeout 默认 60 秒，SlowThreshold 默认 500 毫秒；不自动重试或跟随重定向。
 //
 // AssumeRoleRequest.RoleARN 必填；SessionName 留空默认为 sts-session。
@@ -49,12 +51,17 @@
 //
 // 仅 HTTP 2xx 响应可能成功。SDK 错误可用 errors.As 识别，可能包含敏感原文，勿直接记录。
 // 取消或超时时，标准 context 错误和自定义原因均可用 errors.Is 判断。
-// OptLogRequests(true) 开启结果日志，仅记录 operation、status、request_id、error_code。
-// 不记录凭据、Policy 或原始错误；logit.WithStart(ctx) 的下游耗时独立于日志开关。
+// OptLogRequests(true) 开启 AliyunSTS 结果日志，详情仅记录 operation、status、request_id、error_code，
+// 不记录凭据、Policy 或原始错误。logit.WithStart(ctx) 启用的下游耗时独立于日志开关，
+// 汇总字段为 AliyunSTS_<Name>_<序号>_duration_ms。
+// 生产环境须关闭 dara 和凭据库的进程级 DEBUG。SDK 调试日志不受 OptLogRequests 控制，
+// 可能包含 Policy 和签名请求头。
 // 官方 Credential.GetCredential 不接收 ctx，已开始的刷新不能保证立即取消，
 // 调用方应为动态凭据提供者配置自己的网络超时。
 //
 // NewNamed/NewDefault 仅在启动阶段串行初始化，Named/Default 在未初始化或 CloseAll 后 panic。
 // 共享实例统一关闭 CloseAll；独立 New 的实例自行 Close，不受 CloseAll 影响。
 // Close 幂等且不排空在途请求；先停止并等待使用方，最后关闭日志。
+//
+// [STS 服务接入点]: https://help.aliyun.com/zh/ram/developer-reference/api-sts-2015-04-01-endpoint
 package stsx
