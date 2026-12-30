@@ -7,6 +7,7 @@ import "sync"
 var namedLoggers sync.Map // name → Logger
 
 // SetNamed 注册命名 Logger(应用启动期调用)，nil Logger 会 panic。
+// name 应为非空字符串，空名称不参与 WithLoggerName / LoggerFromContext 路由。
 func SetNamed(name string, l Logger) {
 	if isNilInterface(l) {
 		panic("logit: nil logger")

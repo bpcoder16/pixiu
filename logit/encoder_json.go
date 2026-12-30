@@ -18,7 +18,7 @@ import (
 //
 // 行形如:
 //
-//	{"level":"INFO","ts":"2026-09-15T10:00:00.123+08:00","logId":["..."],
+//	{"level":"INFO","ts":"2026-09-15T10:00:00.123+08:00","logId":"...",
 //	 "uid":42,"msg":"user login"}
 type JSONEncoder struct{}
 
@@ -99,7 +99,7 @@ func appendJSONValue(buf []byte, f Field) []byte {
 		default:
 			return strconv.AppendFloat(buf, v, 'f', -1, 64)
 		}
-	case strType, errType:
+	case strType:
 		return appendJSONString(buf, f.str)
 	case durationType:
 		// 毫秒浮点,与 TextEncoder 口径一致。

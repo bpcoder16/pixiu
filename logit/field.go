@@ -15,7 +15,6 @@ const (
 	uint64Type
 	float64Type
 	strType
-	errType
 	durationType
 	timeType
 	reflectType
@@ -31,7 +30,7 @@ type Field struct {
 
 	typ FieldType
 	num uint64 // bool: 0/1;int64/uint64: 原值;float64: 位模式;duration: 纳秒
-	str string // strType 的值 / errType 的 error.Error()
+	str string // strType 的值(含 Err/ErrKey) / panicStackType 的堆栈文本
 	val any    // 仅 timeType/reflectType/deferType 使用(冷路径)
 }
 

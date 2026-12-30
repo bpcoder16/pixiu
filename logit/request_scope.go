@@ -16,7 +16,7 @@ type requestScope struct {
 
 // NewRequestScope 为独立请求创建全新的日志字段和计时状态。
 // 保留 parent 的取消、期限、命名 Logger 和其他值。parent 为 nil 时 panic。
-// 最多传一个 logID。省略时不继承也不生成 ID，显式传入空串会记录但不传播。
+// 最多传一个 logID，传入多个时仅使用首个参数，多余参数会被忽略。省略时不继承也不生成 ID，显式传入空串会记录但不传播。
 // 需要新 ID 时调用 NewRequestScope(parent, NewLogID())。
 func NewRequestScope(parent context.Context, logID ...string) context.Context {
 	if parent == nil {

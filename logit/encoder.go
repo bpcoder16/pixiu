@@ -160,7 +160,7 @@ func appendFieldValue(buf []byte, f Field) []byte {
 		return strconv.AppendUint(buf, f.num, 10)
 	case float64Type:
 		return strconv.AppendFloat(buf, math.Float64frombits(f.num), 'f', -1, 64)
-	case strType, errType:
+	case strType:
 		return appendTextString(buf, f.str)
 	case durationType:
 		// 时长以毫秒浮点数输出,固定保留三位小数。

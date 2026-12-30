@@ -15,8 +15,9 @@
 //
 // 每个独立请求或并发任务在入口调用一次 NewRequestScope，内部直接传递返回的 ctx。
 // NewRequestScope(parent) 不继承父级日志字段和计时，也不生成 ID。
-// 要沿用已有 ID，调用 NewRequestScope(parent, id)。只需隔离字段或重置计时，
-// 分别使用 NewContextScope 或 NewDurationScope。
+// 要沿用已有 ID，调用 NewRequestScope(parent, id)；最多传一个 ID，传入多个时仅使用
+// 首个参数，多余参数会被忽略。只需隔离字段或重置计时，分别使用 NewContextScope 或
+// NewDurationScope。
 //
 // WithContext 复用已有字段，WithStart 保留已有计时起点。
 // WithContextLogID 每次调用都会追加新的 ID。LogIDFromContext 仅读取 meta 中最后
@@ -47,6 +48,10 @@
 // 内置 Logger 直接读取调用点字段。日志调用返回前，调用方不得修改传入的 fields 切片
 // 及其元素，包括在 Defer 回调、Any 的自定义序列化方法和自定义 Encoder 中。
 // 返回后可复用该切片。
+//
+// 内置 Logger 的 With 以及 AddField、AddDebugField、AddMeta 只浅拷贝 Field。
+// 后续日志仍会读取 Any 引用的 map、切片或指针指向的对象，也可能并发执行同一个
+// Defer 回调。调用方须保证这些对象和回调捕获的状态在使用期间只读，或自行同步读写。
 //
 // 统一记录下游调用时，可用 DownstreamFields 生成四个标准字段：
 //
