@@ -23,7 +23,8 @@ const (
 // Config 定义必填的应用名称、运行模式和时区，以及可选的 LocalIP。
 // LocalIP 非空时校验 IP 格式，空值通过 netx 先查询本机 IPv4，失败后查询 IPv6，均失败时保持为空。
 // ConfigDirPath 由调用方提供，必须是已存在且当前进程可列举、可遍历的绝对目录，原样保存。
-// 该字段不从配置文件解析，不要求目录可写，不递归检查子目录或文件内容读取权限。
+// 若从文件解析 Config，调用方应在解析后、调用 Init 前显式覆盖该字段（文件中的字面键 "-" 可能匹配 mapstructure:"-"）。
+// 不要求目录可写，不递归检查子目录或文件内容读取权限。
 type Config struct {
 	AppName       string `mapstructure:"appName"`
 	RunMode       string `mapstructure:"runMode"`
