@@ -11,6 +11,7 @@ import (
 
 	essdk "github.com/alibabacloud-go/elasticsearch-20170613/v6/client"
 	"github.com/alibabacloud-go/tea/dara"
+	"github.com/bpcoder16/pixiu/infra/aliyun/internal/sdk"
 )
 
 // DictInfo 是管理端词典元数据，不能据此推断节点已加载该版本。
@@ -162,6 +163,17 @@ func (r UpdateSynonymsDictsRequest) encode() (string, error) {
 	return string(encoded), err
 }
 
+// SDK 可能将重定向正文解析成正常结果，须核对实际 HTTP 状态。
+func operationError(ctx context.Context, operation string, status int, err error) error {
+	if err != nil {
+		return fmt.Errorf("esx: %s: %w", operation, sdk.AppendContextError(ctx, err))
+	}
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("esx: %s: unexpected HTTP status %d", operation, status)
+	}
+	return nil
+}
+
 // ListSynonymsDicts 返回全部同义词文件，不做名称过滤或与本地状态合并。
 func (c *Client) ListSynonymsDicts(ctx context.Context) (result ListSynonymsDictsResult, err error) {
 	if err = c.check(ctx); err != nil {
@@ -176,13 +188,17 @@ func (c *Client) ListSynonymsDicts(ctx context.Context) (result ListSynonymsDict
 		c.finish(ctx, "ListSynonymsDicts", result.RequestID, status, err, time.Since(start))
 	}()
 	response, callErr := c.sdk.ListDictsWithContext(callCtx, new(c.instanceID), &essdk.ListDictsRequest{AnalyzerType: new("SYNONYMS")}, nil, &dara.RuntimeOptions{})
-	if callErr != nil {
-		return result, fmt.Errorf("esx: ListSynonymsDicts: %w", callErr)
+	if err = operationError(callCtx, "ListSynonymsDicts", status, callErr); err != nil {
+		return result, err
 	}
 	if response == nil || response.Body == nil || dara.StringValue(response.Body.RequestId) == "" || response.Body.Result == nil {
 		return result, errors.New("esx: incomplete ListSynonymsDicts response")
 	}
 	result.RequestID = dara.StringValue(response.Body.RequestId)
+	// 更新时遗漏的词典会被删除，正文声明的总数不符时不能交付部分清单。
+	if headers := response.Body.Headers; headers != nil && headers.XTotalCount != nil && int(*headers.XTotalCount) != len(response.Body.Result) {
+		return result, errors.New("esx: ListSynonymsDicts: dictionary count mismatch")
+	}
 	result.Dicts = make([]DictInfo, 0, len(response.Body.Result))
 	for _, dict := range response.Body.Result {
 		if dict == nil || dara.StringValue(dict.Name) == "" {
@@ -221,8 +237,8 @@ func (c *Client) UpdateSynonymsDicts(ctx context.Context, req UpdateSynonymsDict
 		Body:        new(body),
 		ClientToken: new(req.ClientToken),
 	}, nil, &dara.RuntimeOptions{})
-	if callErr != nil {
-		return result, fmt.Errorf("esx: UpdateSynonymsDicts: %w", callErr)
+	if err = operationError(callCtx, "UpdateSynonymsDicts", status, callErr); err != nil {
+		return result, err
 	}
 	if response == nil || response.Body == nil || dara.StringValue(response.Body.RequestId) == "" || response.Body.Result == nil {
 		return result, errors.New("esx: incomplete UpdateSynonymsDicts response")
@@ -257,8 +273,8 @@ func (c *Client) DescribeInstance(ctx context.Context) (result DescribeInstanceR
 		c.finish(ctx, "DescribeInstance", result.RequestID, status, err, time.Since(start))
 	}()
 	response, callErr := c.sdk.DescribeInstanceWithContext(callCtx, new(c.instanceID), nil, &dara.RuntimeOptions{})
-	if callErr != nil {
-		return result, fmt.Errorf("esx: DescribeInstance: %w", callErr)
+	if err = operationError(callCtx, "DescribeInstance", status, callErr); err != nil {
+		return result, err
 	}
 	if response == nil || response.Body == nil || response.Body.Result == nil {
 		return result, errors.New("esx: incomplete DescribeInstance response")

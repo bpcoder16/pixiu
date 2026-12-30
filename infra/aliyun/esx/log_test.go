@@ -47,6 +47,10 @@ func TestSDKErrorLogMetadata(t *testing.T) {
 
 func TestMalformedResponseLogging(t *testing.T) {
 	for _, operation := range []string{"ListSynonymsDicts", "UpdateSynonymsDicts", "DescribeInstance"} {
+		validBody := dictResponse
+		if operation == "DescribeInstance" {
+			validBody = `{"RequestId":"rid","Result":{"instanceId":"es-test","status":"active","esVersion":"8.17"}}`
+		}
 		for _, tc := range []struct {
 			name        string
 			status      int
@@ -54,6 +58,20 @@ func TestMalformedResponseLogging(t *testing.T) {
 			body        string
 			level       string
 		}{
+			{
+				name:        "redirect",
+				status:      http.StatusFound,
+				contentType: "application/json",
+				body:        validBody,
+				level:       "ERROR",
+			},
+			{
+				name:        "object-code",
+				status:      http.StatusForbidden,
+				contentType: "application/json",
+				body:        `{"Code":{"details":"secret-response"},"RequestId":"rid","Message":"denied"}`,
+				level:       "WARN",
+			},
 			{
 				name:        "html",
 				status:      http.StatusForbidden,
@@ -81,6 +99,9 @@ func TestMalformedResponseLogging(t *testing.T) {
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					_, _ = io.Copy(io.Discard, r.Body)
 					w.Header().Set("Content-Type", tc.contentType)
+					if tc.status == http.StatusFound {
+						w.Header().Set("Location", "/new")
+					}
 					w.WriteHeader(tc.status)
 					_, _ = io.WriteString(w, tc.body)
 				}))
