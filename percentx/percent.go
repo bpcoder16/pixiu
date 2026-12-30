@@ -2,7 +2,7 @@ package percentx
 
 import (
 	"errors"
-	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -18,14 +18,23 @@ var (
 // 例如 1000 返回 10%，-1001 返回 -10.01%；支持 int64 完整范围，不使用浮点运算。
 func Format(value int64) string {
 	whole, fraction := value/100, value%100
-	sign := ""
+	// int64 最小值对应 "-92233720368547758.08%"（22 字节），24 字节栈缓冲覆盖全部取值。
+	var buf [24]byte
+	b := buf[:0]
 	if value < 0 {
 		// 拆分后再取反，避免直接对 int64 最小值取反溢出，并保留不足 1% 时的负号。
-		sign = "-"
+		b = append(b, '-')
 		whole, fraction = -whole, -fraction
 	}
-	percentage := fmt.Sprintf("%s%d.%02d", sign, whole, fraction)
-	return strings.TrimRight(strings.TrimRight(percentage, "0"), ".") + "%"
+	b = strconv.AppendInt(b, whole, 10)
+	if fraction != 0 {
+		b = append(b, '.', byte('0'+fraction/10))
+		if rem := fraction % 10; rem != 0 {
+			b = append(b, byte('0'+rem))
+		}
+	}
+	b = append(b, '%')
+	return string(b)
 }
 
 // Parse 将带 % 后缀的百分比字符串转换为万分之一整数，例如 -10.01% 返回 -1001。
@@ -42,22 +51,53 @@ func Parse(value string) (int64, error) {
 	if whole == "" || (hasDot && (fraction == "" || len(fraction) > 2)) {
 		return 0, ErrInvalidPercent
 	}
-	for _, part := range []string{whole, fraction} {
+
+	limit := uint64(math.MaxInt64)
+	if negative {
+		// 负数的最大绝对值比正数上限大 1。
+		limit = uint64(math.MaxInt64) + 1
+	}
+
+	var scaled uint64
+	overflow := false
+	// 发生溢出时不提前返回，继续校验剩余字节，保证 ErrInvalidPercent 优先于 ErrPercentOverflow。
+	for _, part := range [2]string{whole, fraction} {
 		for i := range len(part) {
-			if part[i] < '0' || part[i] > '9' {
+			c := part[i]
+			if c < '0' || c > '9' {
 				return 0, ErrInvalidPercent
+			}
+			if !overflow {
+				d := uint64(c - '0')
+				if scaled > (limit-d)/10 {
+					overflow = true
+				} else {
+					scaled = scaled*10 + d
+				}
 			}
 		}
 	}
-	// 小数补齐两位后直接解析为万分之一整数；保留负号以覆盖 int64 最小值。
-	fraction += strings.Repeat("0", 2-len(fraction))
-	scaled := whole + fraction
-	if negative {
-		scaled = "-" + scaled
-	}
-	result, err := strconv.ParseInt(scaled, 10, 64)
-	if err != nil {
+	if overflow {
 		return 0, ErrPercentOverflow
 	}
-	return result, nil
+
+	// 小数不足两位时按万分之一补齐倍率（0 位乘 100，1 位乘 10）。
+	switch len(fraction) {
+	case 0:
+		if scaled > limit/100 {
+			return 0, ErrPercentOverflow
+		}
+		scaled *= 100
+	case 1:
+		if scaled > limit/10 {
+			return 0, ErrPercentOverflow
+		}
+		scaled *= 10
+	}
+
+	if negative {
+		// 使用无符号取补再转为 int64，统一覆盖负零与 math.MinInt64。
+		return int64(-scaled), nil
+	}
+	return int64(scaled), nil
 }
