@@ -28,27 +28,30 @@ func (s *Scheduler) execute(job Job) {
 	}
 	defer cancel()
 	started := time.Now()
-	// 超时立即告警，但等待回调结束后才输出最终结果；收尾等待告警本身，避免日志关闭后迟到写入。
-	warningDone := make(chan bool, 1)
-	stopWarning := context.AfterFunc(ctx, func() {
-		timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
-		if timedOut {
-			logit.Warn(ctx, "CronJobTimeout", logit.Dur("duration", time.Since(started)))
-		}
-		warningDone <- timedOut
-	})
+	var stopWarning func() bool
+	var warningDone chan struct{}
+	if job.Timeout > 0 {
+		warningDone = make(chan struct{})
+		stopWarning = context.AfterFunc(ctx, func() {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				logit.Warn(ctx, "CronJobTimeout", logit.Dur("duration", time.Since(started)))
+			}
+			close(warningDone)
+		})
+	}
 	err, panicked, stack := invoke(ctx, job.Handler)
-	// 结果以业务实际返回时为准，后续日志等待不增加执行耗时，也不改变取消归类。
-	ended, ctxErr := time.Now(), ctx.Err()
+	ended := time.Now()
+	// 先停止尚未触发的告警，再读取取消状态，避免同一轮已告警却记为成功。
+	stopped := stopWarning == nil || stopWarning()
+	ctxErr := ctx.Err()
 	// 定时器可能还未获调度；只补判尚未观察到取消的任务。
 	if deadline, ok := ctx.Deadline(); ok && ctxErr == nil && !ended.Before(deadline) {
 		ctxErr = context.DeadlineExceeded
 	}
-	warned := false
-	if !stopWarning() {
-		warned = <-warningDone
-	}
-	if !warned && errors.Is(ctxErr, context.DeadlineExceeded) {
+	if !stopped {
+		// 等已触发的回调写完再记录结果，等待时间不计入业务耗时。
+		<-warningDone
+	} else if errors.Is(ctxErr, context.DeadlineExceeded) {
 		logit.Warn(ctx, "CronJobTimeout", logit.Dur("duration", ended.Sub(started)))
 	}
 	status, level := "success", job.SuccessLevel
@@ -56,9 +59,17 @@ func (s *Scheduler) execute(job Job) {
 	case panicked:
 		status, level = "panic", logit.ErrorLevel
 	case errors.Is(ctxErr, context.DeadlineExceeded):
-		status, level, err = "timeout", logit.WarnLevel, errors.Join(err, ctxErr)
+		status, level = "timeout", logit.WarnLevel
+		if err == nil {
+			err = ctxErr
+		} else if !matchesCancellation(err, ctxErr) {
+			err = errors.Join(err, ctxErr)
+		}
 	case ctxErr != nil && (err == nil || matchesCancellation(err, ctxErr)):
-		status, level, err = "canceled", logit.DebugLevel, errors.Join(err, ctxErr)
+		status, level = "canceled", logit.DebugLevel
+		if err == nil {
+			err = ctxErr
+		}
 	case err != nil:
 		status, level = "error", logit.ErrorLevel
 	}

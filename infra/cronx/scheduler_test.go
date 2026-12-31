@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bpcoder16/pixiu/logit"
@@ -91,6 +92,31 @@ func TestConfiguration(t *testing.T) {
 		_ = stopAndWait(s.Stop, s.Wait, s.Cancel)
 		t.Fatal("应拒绝重复任务")
 	}
+}
+
+func TestNewRegistrationFailure(t *testing.T) {
+	// 先成功登记一个任务，后续登记失败时由 synctest 检查引擎 goroutine 是否退出。
+	synctest.Test(t, func(t *testing.T) {
+		records := recordLogs(t)
+		handler := func(context.Context) error { return nil }
+		s, err := New(Config{}, Job{
+			Name:    "valid",
+			Every:   time.Second,
+			Handler: handler,
+		}, Job{
+			Name:    "impossible",
+			Cron:    "0 0 0 31 2 *",
+			Handler: handler,
+		})
+		if s != nil || !errors.Is(err, gocron.ErrCronJobInvalid) {
+			t.Fatalf("构造失败应返回空实例并保留注册错误: schedulerNil=%v err=%v", s == nil, err)
+		}
+		for _, record := range records() {
+			if strings.Contains(record, "CronStopped") {
+				t.Fatalf("注册失败不应输出停机日志: %s", record)
+			}
+		}
+	})
 }
 
 func TestMinimumInterval(t *testing.T) {
@@ -307,18 +333,20 @@ func TestDrainAllowsCompletionAndUnlock(t *testing.T) {
 }
 
 func TestLateLockDuringShutdownNeverRuns(t *testing.T) {
-	acquiring, release, unlocked := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	acquiring, release := make(chan struct{}), make(chan struct{})
 	finish := sync.OnceFunc(func() { close(release) })
 	defer finish()
-	var runs atomic.Int32
-	locker := lockerFunc(func(context.Context, string) (gocron.Lock, error) {
+	var runs, unlocks atomic.Int32
+	lockCtxCh := make(chan context.Context, 1)
+	locker := lockerFunc(func(ctx context.Context, _ string) (gocron.Lock, error) {
+		lockCtxCh <- ctx
 		close(acquiring)
 		<-release
 		return lockFunc(func(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			close(unlocked)
+			unlocks.Add(1)
 			return nil
 		}), nil
 	})
@@ -332,6 +360,7 @@ func TestLateLockDuringShutdownNeverRuns(t *testing.T) {
 		},
 	})
 	<-acquiring
+	lockCtx := <-lockCtxCh
 	result := make(chan error, 1)
 	go func() { result <- stopAndWait(s.Stop, s.Wait, s.Cancel) }()
 	waitFor(t, s.closing.Load)
@@ -339,9 +368,183 @@ func TestLateLockDuringShutdownNeverRuns(t *testing.T) {
 	if err := <-result; err != nil {
 		t.Fatal(err)
 	}
-	<-unlocked
 	if runs.Load() != 0 {
 		t.Fatal("关闭后获锁不得进入 Handler")
+	}
+	if unlocks.Load() != 1 {
+		t.Fatalf("迟到获锁应解锁一次，实际次数: %d", unlocks.Load())
+	}
+	if !errors.Is(lockCtx.Err(), context.Canceled) {
+		t.Fatalf("迟到获锁解锁结束后持锁 context 应已释放: %v", lockCtx.Err())
+	}
+}
+
+func TestLockContextLifecycleDuringDrainAndCancel(t *testing.T) {
+	holderEntered := make(chan context.Context, 1)
+	holderFinish := make(chan struct{})
+	holderUnlocking := make(chan struct{})
+	holderUnlock := make(chan struct{})
+	acquiring := make(chan struct{})
+	acquireCanceled := make(chan struct{})
+	finishTask := sync.OnceFunc(func() { close(holderFinish) })
+	finishUnlock := sync.OnceFunc(func() { close(holderUnlock) })
+	defer finishTask()
+	defer finishUnlock()
+
+	holderLockCtxCh := make(chan context.Context, 1)
+	acquireLockCtxCh := make(chan context.Context, 1)
+	var holderUnlocks, acquireRuns atomic.Int32
+
+	locker := lockerFunc(func(ctx context.Context, name string) (gocron.Lock, error) {
+		switch name {
+		case "holder":
+			holderLockCtxCh <- ctx
+			return lockFunc(func(unlockCtx context.Context) error {
+				deadline, ok := unlockCtx.Deadline()
+				if unlockCtx.Err() != nil || !ok || time.Until(deadline) > time.Second {
+					t.Errorf("解锁应使用独立未取消的 1s context: err=%v ok=%v", unlockCtx.Err(), ok)
+				}
+				if ctx.Err() != nil {
+					t.Errorf("解锁完成前持锁 context 不应提前取消: %v", ctx.Err())
+				}
+				holderUnlocks.Add(1)
+				close(holderUnlocking)
+				<-holderUnlock
+				return nil
+			}), nil
+		case "acquirer":
+			acquireLockCtxCh <- ctx
+			close(acquiring)
+			<-ctx.Done()
+			close(acquireCanceled)
+			return nil, ctx.Err()
+		default:
+			return nil, errors.New("unexpected job")
+		}
+	})
+
+	s, ran := runScheduler(t, Config{Locker: locker},
+		Job{
+			Name:    "holder",
+			Every:   100 * time.Millisecond,
+			Timeout: 5 * time.Second,
+			Handler: func(ctx context.Context) error {
+				holderEntered <- ctx
+				<-holderFinish
+				return ctx.Err()
+			},
+		},
+		Job{
+			Name:    "acquirer",
+			Every:   100 * time.Millisecond,
+			Timeout: 5 * time.Second,
+			Handler: func(context.Context) error {
+				acquireRuns.Add(1)
+				return nil
+			},
+		},
+	)
+
+	var taskCtx context.Context
+	select {
+	case taskCtx = <-holderEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("持锁任务未进入 Handler")
+	}
+	holderLockCtx := <-holderLockCtxCh
+	select {
+	case <-acquiring:
+	case <-time.After(3 * time.Second):
+		t.Fatal("竞争任务未进入 Lock")
+	}
+	acquireLockCtx := <-acquireLockCtxCh
+
+	if err := s.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	// acquirer 收到取消信号，证明引擎已取消各任务的获锁 context。
+	select {
+	case <-acquireCanceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("停机期间获取锁未收到引擎取消信号")
+	}
+	if !errors.Is(acquireLockCtx.Err(), context.Canceled) {
+		t.Fatalf("获锁失败后 context 应已取消: %v", acquireLockCtx.Err())
+	}
+	if holderLockCtx.Err() != nil {
+		t.Fatalf("已获锁任务在 Stop 排空期间持锁 context 不应被取消: %v", holderLockCtx.Err())
+	}
+	if taskCtx.Err() != nil {
+		t.Fatalf("Stop 排空期间业务 context 不应被取消: %v", taskCtx.Err())
+	}
+	if holderUnlocks.Load() != 0 {
+		t.Fatal("Handler 未返回前不得解锁")
+	}
+
+	s.Cancel()
+	select {
+	case <-taskCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("Cancel 后业务未收到取消信号")
+	}
+	if holderLockCtx.Err() != nil {
+		t.Fatalf("Cancel 后在 Handler 实际返回前持锁 context 仍应保持有效: %v", holderLockCtx.Err())
+	}
+	if holderUnlocks.Load() != 0 {
+		t.Fatal("Cancel 后在 Handler 实际返回前不得提前解锁")
+	}
+
+	finishTask()
+	select {
+	case <-holderUnlocking:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Handler 返回后未触发 Unlock")
+	}
+	finishUnlock()
+
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelWait()
+	if err := s.Wait(waitCtx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-ran; err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(holderLockCtx.Err(), context.Canceled) {
+		t.Fatalf("Unlock 完成后持锁 context 应已释放: %v", holderLockCtx.Err())
+	}
+	if acquireRuns.Load() != 0 {
+		t.Fatal("获锁被取消的任务不得进入 Handler")
+	}
+}
+
+func TestLockAcquireFailureReleasesContext(t *testing.T) {
+	failed := make(chan context.Context, 1)
+	once := sync.Once{}
+	locker := lockerFunc(func(ctx context.Context, _ string) (gocron.Lock, error) {
+		once.Do(func() { failed <- ctx })
+		return nil, errors.New("lock busy")
+	})
+	s, _ := runScheduler(t, Config{Locker: locker}, Job{
+		Name:    "job",
+		Every:   100 * time.Millisecond,
+		Timeout: time.Second,
+		Handler: func(context.Context) error { return nil },
+	})
+	var lockCtx context.Context
+	select {
+	case lockCtx = <-failed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("任务未尝试获取锁")
+	}
+	// 不停机，确认获锁失败本身就会立即释放派生的持锁 context。
+	select {
+	case <-lockCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("获锁失败后未释放派生 context")
+	}
+	if err := stopAndWait(s.Stop, s.Wait, s.Cancel); err != nil {
+		t.Fatal(err)
 	}
 }
 

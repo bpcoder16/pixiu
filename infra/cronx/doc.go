@@ -48,15 +48,21 @@
 // 固定间隔 Every 和随机间隔 RandomEvery.Min 最短均为 100ms，小于下限时构造报错。
 // 固定及随机间隔首次等待，不立即执行。
 // 随机间隔为 [Min, Max)，不会按本轮完成时间重新起算；重叠触发跳过、不排队。
+// 持续重叠时引擎仍会维护已跳过的调度时间。请按任务耗时选择间隔，避免高频触发长任务。
+// 长任务建议设置 Timeout，及时响应取消并为下游调用设置超时。
 // 各任务独立并行，每轮生成新的 logId 并隔离日志字段。CronJobResult 独立记录整轮耗时。
 // Handler 默认不累计下游耗时，单次调用日志不受影响。需要整轮汇总时，在首次下游调用前
 // 执行 ctx = logit.WithStart(ctx)，用该 ctx 调用下游，结束时调用 logit.InfoDuration；
 // 分批汇总时每次从原任务 ctx 派生（如 batchCtx := logit.WithStart(ctx)），避免覆盖原 ctx 导致跨批累计。
 // Handler 返回错误或 panic 不终止 Scheduler。Timeout 只取消 context，实际返回后才释放执行位置。
-// 执行结果通过日志观察，不提供状态统计接口；重叠跳过不单独输出日志。
+// 执行结果通过日志观察，停机取消的 canceled 结果使用 logit.DebugLevel。
+// 不提供状态统计接口，重叠跳过不单独输出日志。
 // Handler 必须等待其子工作完成，不得使用 runtime.Goexit 或同步等待自身关闭。
 //
 // Config.Locker 可直接接收 gocron.Locker；所有任务共享该锁策略，并须设置正 Timeout。
+// Lock 返回 nil 错误时须返回非 nil 的锁。获取锁期间跟随引擎停机取消。
+// 已进入 Handler 的任务，其持锁 context 与引擎取消隔离，底层 Unlock 返回后立即取消。
+// 停收后才获锁的任务只解锁，不进入 Handler。此时获锁 context 可能已取消，解锁应使用传给 Unlock 的独立 context。
 // gocron-redis-lock 的连接、键前缀、租期与续租间隔由宿主配置。
 // 获取锁失败跳过本轮；解锁使用独立 1s context 并记录错误，等实际业务返回后才释放。
 // 租约有效时提供同名任务互斥，不保证每个时间点集群只执行一次；各节点独立调度。

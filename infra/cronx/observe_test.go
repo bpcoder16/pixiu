@@ -227,15 +227,22 @@ func TestTimeoutWhenHandlerOutrunsTimer(t *testing.T) {
 
 func TestTimeoutWarningAndUnlockFailure(t *testing.T) {
 	records := make(chan string, 128)
+	var holdCtx context.Context
 	captureLogs(t, func(p []byte) (int, error) {
-		records <- string(p)
+		record := string(p)
+		// 在同步写入入口检查，确保慢 Writer 不会延长持锁续租。
+		if strings.Contains(record, "CronUnlockFailed") && holdCtx.Err() != context.Canceled {
+			t.Error("写入解锁失败日志前应已取消持锁 context")
+		}
+		records <- record
 		return len(p), nil
 	})
 	release := make(chan struct{})
 	returned := make(chan struct{})
 	finish := sync.OnceFunc(func() { close(release) })
 	defer finish()
-	locker := lockerFunc(func(context.Context, string) (gocron.Lock, error) {
+	locker := lockerFunc(func(lockCtx context.Context, _ string) (gocron.Lock, error) {
+		holdCtx = lockCtx
 		return lockFunc(func(ctx context.Context) error {
 			deadline, ok := ctx.Deadline()
 			if ctx.Err() != nil || !ok || time.Until(deadline) > time.Second {
@@ -329,6 +336,48 @@ func TestCallbackErrorFormattingKeepsSchedulerRunning(t *testing.T) {
 	}
 }
 
+func TestTimeoutResultError(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		result func(context.Context) error
+		want   string
+	}{
+		{
+			name:   "deadline",
+			result: func(ctx context.Context) error { return ctx.Err() },
+			want:   "context deadline exceeded",
+		},
+		{
+			name:   "wrapped-deadline",
+			result: func(ctx context.Context) error { return fmt.Errorf("job stopped: %w", ctx.Err()) },
+			want:   "job stopped: context deadline exceeded",
+		},
+		{
+			name:   "business-error",
+			result: func(context.Context) error { return errors.New("save checkpoint failed") },
+			want:   `save checkpoint failed\ncontext deadline exceeded`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			records := recordLogs(t)
+			s := &Scheduler{ctx: t.Context()}
+			s.execute(Job{
+				Name:    tc.name,
+				Timeout: time.Millisecond,
+				Handler: func(ctx context.Context) error {
+					<-ctx.Done()
+					return tc.result(ctx)
+				},
+			})
+			got := records()
+			if len(got) != 2 || !strings.Contains(got[0], "CronJobTimeout") ||
+				countResults(got, "timeout") != 1 || !strings.Contains(got[1], "err=["+tc.want+"]") {
+				t.Fatalf("超时应告警一次，结果保留原错误且不重复追加超时原因: %v", got)
+			}
+		})
+	}
+}
+
 func TestShutdownPreservesBusinessFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -344,7 +393,7 @@ func TestShutdownPreservesBusinessFailure(t *testing.T) {
 			},
 			status: "error",
 			level:  "ERROR",
-			want:   "save checkpoint failed",
+			want:   "err=[save checkpoint failed]",
 		},
 		{
 			name:   "typed-nil",
@@ -354,13 +403,20 @@ func TestShutdownPreservesBusinessFailure(t *testing.T) {
 			want:   "err=[<nil>]",
 		},
 		{
+			name:   "cancellation",
+			result: func(ctx context.Context) error { return ctx.Err() },
+			status: "canceled",
+			level:  "DEBUG",
+			want:   "err=[context canceled]",
+		},
+		{
 			name: "wrapped-cancellation",
 			result: func(ctx context.Context) error {
 				return fmt.Errorf("job stopped: %w", ctx.Err())
 			},
 			status: "canceled",
 			level:  "DEBUG",
-			want:   "job stopped",
+			want:   "err=[job stopped: context canceled]",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

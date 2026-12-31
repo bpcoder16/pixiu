@@ -47,8 +47,10 @@ type Config struct {
 	// Location 为 nil 时加载 Asia/Shanghai，失败则返回构造错误；非 nil 时保留对象的完整规则。
 	Location   *time.Location
 	LoggerName string
-	// Locker 可选。Lock、Unlock 及其返回错误的 Error 方法不得 panic，
-	// 这些调用不在 Handler 的 panic 恢复范围内。
+	// Locker 可选。Lock 返回 nil 错误时须提供非 nil 的锁。获锁期间跟随引擎停机取消。
+	// 已进入 Handler 的任务，其持锁 context 与引擎取消隔离，底层 Unlock 返回后立即取消。
+	// 停收后才获锁时只解锁，原 context 可能已取消，应使用传给 Unlock 的独立 context。
+	// Lock、Unlock 及其返回错误的 Error 方法不得 panic，均在 Handler 恢复范围之外。
 	Locker gocron.Locker
 }
 
@@ -127,8 +129,10 @@ func New(cfg Config, jobs ...Job) (*Scheduler, error) {
 		}
 		_, err = engine.NewJob(definitions[i], gocron.NewTask(func() { s.execute(job) }), jobOptions...)
 		if err != nil {
-			s.Cancel()
-			_ = s.Wait(context.Background())
+			// 尚未启动调度，只需等引擎退出，不输出正常停机日志。
+			_ = engine.ShutdownWithContext(context.Background())
+			<-s.engineStopped
+			s.cancel()
 			return nil, fmt.Errorf("cronx: register job %q: %w", job.Name, err)
 		}
 	}
