@@ -7,12 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -886,6 +889,80 @@ func TestRestyOptionConfiguresDuringNew(t *testing.T) {
 	}
 }
 
+func TestCookieJar(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/login" {
+			w.Header().Set("Set-Cookie", "session=alice; Path=/")
+			return
+		}
+		_, _ = io.WriteString(w, req.Header.Get("Cookie"))
+	})
+	first := httptest.NewServer(handler)
+	defer first.Close()
+	// Cookie 不按端口隔离，同一主机上的两个节点能检验集群是否沿用了上次会话。
+	second := httptest.NewServer(handler)
+	defer second.Close()
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enableJar := httpcall.OptResty(func(r *resty.Client) {
+		r.SetCookieJar(jar)
+	})
+	for _, tc := range []struct {
+		name   string
+		target httpcall.Option
+		option httpcall.Option
+		want   string
+	}{
+		{"普通客户端默认关闭", httpcall.OptBaseURL(first.URL), nil, ""},
+		{"集群默认关闭", httpcall.OptCluster(httpcall.ClusterConfig{
+			BaseURLs: []string{first.URL, second.URL},
+		}), nil, ""},
+		{"显式启用", httpcall.OptBaseURL(first.URL), enableJar, "session=alice"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newTestClient(t, "session", tc.target, tc.option, httpcall.OptLogRequests(false))
+			defer client.Close()
+			ctx, cancel := context.WithCancel(t.Context())
+			_, err := client.Request(ctx).Get("/login")
+			cancel()
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := client.Request(t.Context()).Get("/account")
+			if err != nil || resp.String() != tc.want {
+				t.Fatalf("后续请求 Cookie = %q，期望 %q，错误 %v", resp, tc.want, err)
+			}
+		})
+	}
+}
+
+func TestExplicitCookiesWithoutJar(t *testing.T) {
+	client := newTestClient(t, "explicit", httpcall.OptLogRequests(false), httpcall.OptResty(func(r *resty.Client) {
+		r.SetCookie(&http.Cookie{
+			Name:  "client",
+			Value: "shared",
+		})
+		r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			for name, want := range map[string]string{"client": "shared", "request": "current"} {
+				if cookie, err := req.Cookie(name); err != nil || cookie.Value != want {
+					t.Errorf("显式 Cookie %s = %v，期望 %q，错误 %v", name, cookie, want, err)
+				}
+			}
+			return response(req, http.StatusOK), nil
+		}))
+	}))
+	defer client.Close()
+	_, err := client.Request(t.Context()).SetCookie(&http.Cookie{
+		Name:  "request",
+		Value: "current",
+	}).Get("https://example.test/account")
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRequireConfiguredTarget(t *testing.T) {
 	requireTarget := httpcall.OptRequireConfiguredTarget()
 	if client, err := httpcall.New("orders", requireTarget); err == nil || client != nil {
@@ -1182,6 +1259,53 @@ func TestRequestDeadlineCoversBothNodes(t *testing.T) {
 		if strings.Join(hosts, ",") != "example.test,backup.test" {
 			t.Fatalf("请求应切换到备用节点: %v", hosts)
 		}
+	})
+}
+
+func TestDefaultSummaryResponseBodyTimeout(t *testing.T) {
+	check := func(t *testing.T, target string, want error, configure func(*resty.Client)) {
+		t.Helper()
+		buf := captureLogs(t)
+		client := newTestClient(t, "download", httpcall.OptResty(configure))
+		defer client.Close()
+		_, err := client.Request(t.Context()).Get(target)
+		if !errors.Is(err, want) {
+			t.Fatalf("读取响应体错误 = %v，期望 %v", err, want)
+		}
+		logs := records(t, buf)
+		if len(logs) != 1 || logs[0]["level"] != "ERROR" {
+			t.Fatalf("读取超时应只记录一条错误日志: %v", logs)
+		}
+		details := downstreamDetails(t, logs[0])
+		if details["status"] != float64(http.StatusOK) || details["err"] != "request timed out" {
+			t.Fatalf("读取超时应保留已收到的状态码并记录超时摘要: %v", details)
+		}
+	}
+
+	t.Run("客户端超时", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		}))
+		defer server.Close()
+		check(t, server.URL, context.DeadlineExceeded, func(r *resty.Client) {
+			r.SetTimeout(200 * time.Millisecond)
+		})
+	})
+	t.Run("连接读取超时", func(t *testing.T) {
+		check(t, "https://example.test/download", os.ErrDeadlineExceeded, func(r *resty.Client) {
+			r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				resp := response(req, http.StatusOK)
+				err := &net.OpError{
+					Op:  "read",
+					Net: "tcp",
+					Err: os.ErrDeadlineExceeded,
+				}
+				resp.Body = io.NopCloser(iotest.ErrReader(err))
+				return resp, nil
+			}))
+		})
 	})
 }
 

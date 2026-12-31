@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -256,6 +257,10 @@ func resultError(err error, detailed bool) string {
 			return "request timed out"
 		}
 		return "transport error"
+	}
+	// 读取响应体时，连接超时错误可能没有 *url.Error 包装。
+	if networkErr, ok := errors.AsType[net.Error](err); ok && networkErr.Timeout() {
+		return "request timed out"
 	}
 	return "request failed"
 }

@@ -153,12 +153,14 @@ func stopRedirect(*http.Request, []*http.Request) error {
 }
 
 // New 创建下游客户端。默认每次 HTTP 尝试最长 60 秒，只有集群模式可切换一次节点。
+// 默认关闭 CookieJar。需要跨请求维持会话时，通过 OptResty 调用 SetCookieJar。
 // 配置无效时返回错误。调用方回调的 panic 原样传播。
 func New(name string, opts ...Option) (*Client, error) {
 	c := &Client{
 		name:           name,
 		durationPrefix: downstreamHTTPMessage + "_" + name,
 		resty: resty.New().
+			SetCookieJar(nil).
 			SetTimeout(time.Minute).
 			SetRetryWaitTime(0).
 			SetRetryMaxWaitTime(0).

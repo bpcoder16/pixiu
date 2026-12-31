@@ -1,5 +1,5 @@
 // Package httpcall 提供可复用的 HTTP 下游客户端，统一记录调用日志与耗时。
-// 它位于基础功能层，依赖 logit 和 Resty v2。
+// 它位于基础功能层，依赖 logit、Resty v2 和 golang.org/x/net/http2。
 //
 // # 独立客户端与连接池
 //
@@ -12,6 +12,7 @@
 //	    httpcall.OptLogDetails(true), // 按需记录请求和响应的详细信息
 //	    httpcall.OptPropagateLogID(true), // 按需向下游传递已有 logId
 //	    httpcall.OptResty(func(r *resty.Client) {
+//	        // CookieJar 默认关闭。需要维持同一会话时可调用 r.SetCookieJar(jar)。
 //	        // 克隆默认 Transport，保留 Resty 的其他传输配置。
 //	        transport := r.GetClient().Transport.(*http.Transport).Clone()
 //	        transport.MaxIdleConns = 100 // 所有目标合计的空闲连接上限
@@ -42,7 +43,11 @@
 // 在 OptResty 中直接设置 Resty 的 BaseURL 或 HostURL 会导致构造失败。
 // 构造后不得修改这两个字段。通过 OptResty 注册的前置回调执行后，
 // 客户端在拼接 URL 前检查基地址，发现改动时返回错误，不发送请求。
-// 省略 SetTimeout 时，每次 HTTP 尝试最长 60 秒。
+// 每次 HTTP 尝试默认限时 60 秒，包含读取响应体的时间。
+// 大文件下载或长流可在 OptResty 中调长超时，或用 SetTimeout(0) 关闭客户端级上限，
+// 改由请求 context 设置截止时间。
+// 使用 SetDoNotParseResponse(true) 时，调用方须检查读取错误，及时关闭 resp.RawBody()，
+// 并在关闭前保持请求 context 有效。
 // 连接池示例数值应按下游负载调整，所有上限按该客户端的 Transport 分别计算。
 // 默认客户端通过 TLS 协商 HTTP/2 或 HTTP/1.1，明文 HTTP 默认使用 HTTP/1.1。
 // MaxConnsPerHost 限制每个目标的物理连接总数。设为 1 时，HTTP/1.1 请求依次使用连接，
@@ -122,6 +127,7 @@
 //				HealthPath:    "/health",
 //			}),
 //			httpcall.OptResty(func(r *resty.Client) {
+//				// 命名客户端也默认关闭 CookieJar，不自动保存响应中的 Cookie。
 //				r.SetTimeout(time.Second) // 单次尝试的超时
 //			}),
 //		)
@@ -178,6 +184,7 @@
 // # 多节点轮询与故障恢复
 //
 // 集群请求使用相对路径。多节点集群中，节点域名不存在、连接故障、传输超时和响应体读取意外中断会摘除节点。
+// HTTP/2 流错误中，仅 INTERNAL_ERROR 按传输故障处理，其他错误码不触发摘除或切换。
 // 收到 HTTP 502、503、504 时，仅当 err == nil 才允许换节点重试。
 // 若同时发生响应处理错误，原样返回响应和错误。两种情况均不摘除节点。
 // 没有其他可用节点时保留最后一次结果。
@@ -185,7 +192,9 @@
 // 标准 *http.Transport 设置 MaxConnsPerHost 后，等待池内连接超时可换节点，但不摘除原节点。
 // 单节点集群不切换、不摘除节点，不重置黑名单，也不启动后台探测。
 // 单节点集群不进入 Resty 重试流程，也不产生该流程的诊断日志，调用结果日志不变。
-// 多节点集群默认每 60 秒探测已摘除节点，默认 TCP，设置 HealthPath 时只接受 HTTP GET 2xx。
+// 多节点集群默认每 60 秒探测已摘除节点。HealthPath 为空时，TCP 探测直连节点的 host:port，
+// 不使用 Transport.Proxy 或自定义 DialContext。
+// 依赖这些配置时应设置 HealthPath，探测将共用业务 Transport 发起 HTTP GET，仅 2xx 视为恢复。
 // 最后一个节点被摘除时立即清空黑名单，每次请求仍会跳过已尝试的节点。
 // 多节点设置 DisableRetry 后，所有请求只尝试一次，仍轮询、登记故障并探测已摘除的节点。
 // 同一客户端的所有 HTTP 方法共用这项配置。无法保证幂等的写入可使用独立客户端。
@@ -218,13 +227,14 @@
 // 仅复用 Client；每次调用必须创建新 Request，每个 Request 只执行一次，
 // 不得重复或并发执行，也不应改写 Attempt；同次执行内的节点切换由 httpcall 管理。
 // HTTP 4xx/5xx 遵循 Resty 语义，不自动返回 Go error，业务应检查响应状态。
+// 用 SetBody 传入 io.Reader 时，Resty 可能在发送前将整个请求体读入内存。
+// 客户端超时和 context 取消不保证中断阻塞的 Read，调用方须确保数据源能及时停止读取并释放资源。
 // 请勿用 GenerateCurlCommand() 预检请求。正常发送时，地址校验或前置回调失败会返回错误。
 // Resty v2.17.2 预生成 curl 时会忽略这些错误，若 RawRequest 尚未构造则可能 panic。
 // 集群换节点沿用 Resty 原生行为。v2.17.2 可能复用请求级或客户端级 SetError 目标，
 // 最终错误对象可能保留前一次响应的字段，甚至纯文本 200 响应的 resp.Error() 也可能非 nil。
 // 先处理 Go 错误，再按最终 HTTP 状态码判断结果。需要准确的 JSON 错误字段时，避免设置
 // SetError，将最终 resp.Body() 解码到新声明的零值对象，并检查解码错误。
-// OptResty 中的 SetTimeout(0) 可关闭客户端级上限，此时应通过请求 context 设置截止时间。
 // 超时参数遵循 Resty 自身语义。OptResty 可在 New 时配置认证和传输器等底层参数；
 // 使用 OptResty(nil) 时，New、NewNamed 和 NewDefault 均返回错误。配置回调的 panic 原样传播。
 // Client.Resty() 已废弃，暂时保留。业务请求请通过 Client.Request(ctx) 创建。
@@ -235,9 +245,15 @@
 // 直接换回原始 context 或使用 context.Background() 可能丢失取消信号、计时起点和集群路由状态。
 // 公共认证和请求头可在 OptResty 中通过 SetAuthToken、SetHeader 设置；
 // 仅针对单次调用的值应设置在 Request(ctx) 返回的请求上。
+// 并发复用客户端时请勿使用 Resty 的 Client.SetDigestAuth 或 Request.SetDigestAuth，
+// 两者都会改写共享的 Transport，可能引发数据竞争。
+// 即使串行复用客户端，也应避免使用 Request.SetDigestAuth，以免后续请求沿用该凭据。
+// 默认关闭 CookieJar 不影响客户端或请求显式设置的 Cookie。不同 context 不隔离共享的 Jar，
+// 多用户共用客户端时请在各自的 Request(ctx) 上设置用户 Cookie。
 // OptPropagateLogID 默认关闭；开启后从 context 的 meta 读取已有 logId，
 // 经 TraceHeader（PIXIU-Log-Id）传给下游，与 ginx 的入口约定一致。
-// 请求或客户端显式设置的同名 Header 优先，含空值，键名忽略大小写；
+// 判断是否补充 logId 时忽略键名大小写，请求或客户端显式设置的同名 Header（含空值）优先。
+// 两处请统一用 SetHeader 或 Header.Set，直接写入大小写不同的同名键可能导致多个值同时发出。
 // 不生成 ID 或改写调用方的日志作用域，重试沿用请求 Header。
 // 请求 context 可设置更短的截止时间，但不能放宽单次尝试的上限。
 // 集群切换时，整次调用可能超过单次尝试上限。需要总截止时间时为请求 context 设置超时。

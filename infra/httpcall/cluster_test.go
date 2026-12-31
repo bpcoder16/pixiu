@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	"github.com/bpcoder16/pixiu/infra/httpcall"
 	"github.com/bpcoder16/pixiu/logit"
 	"github.com/go-resty/resty/v2"
+	"golang.org/x/net/http2"
 )
 
 // 按服务端实际收到请求的顺序记录节点，避免把客户端选址误当成实际发送。
@@ -645,6 +647,117 @@ func TestClusterTruncatedResponseCanRetry(t *testing.T) {
 			}
 			if got := strings.Join(hosts, ","); got != "one.test,two.test,two.test" {
 				t.Fatalf("读取中断应摘除节点: %s", got)
+			}
+		})
+	}
+}
+
+func TestClusterHTTP2StreamInterruption(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		status       int
+		disableRetry bool
+	}{
+		{"响应头前中断", 0, false},
+		{"正文中断", 200, false},
+		{"响应头前中断且禁止切换", 0, true},
+		{"正文中断且禁止切换", 200, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.ProtoMajor != 2 {
+					t.Errorf("期望使用 HTTP/2，实际为 %s", r.Proto)
+				}
+				if tc.status != 0 {
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, "partial")
+					w.(http.Flusher).Flush()
+				}
+				panic(http.ErrAbortHandler)
+			}))
+			first.EnableHTTP2 = true
+			first.StartTLS()
+			defer first.Close()
+
+			var hits clusterHits
+			client := newTestClient(t, "orders", httpcall.OptCluster(httpcall.ClusterConfig{
+				BaseURLs:     []string{first.URL, hits.node(t, "B", 204)},
+				DisableRetry: tc.disableRetry,
+			}), httpcall.OptResty(func(r *resty.Client) {
+				r.SetTransport(first.Client().Transport.(*http.Transport).Clone())
+			}))
+			defer client.Close()
+			const path = "/items?q=test"
+			req := client.Request(t.Context())
+			resp, err := req.Get(path)
+			if tc.disableRetry {
+				// 响应头前的错误经 net/http 包装，读正文时直接返回流错误。
+				streamErr, ok := errors.AsType[http2.StreamError](err)
+				_, wrapped := errors.AsType[*url.Error](err)
+				if !ok || streamErr.Code != http2.ErrCodeInternal || wrapped != (tc.status == 0) ||
+					req.Attempt != 1 || resp == nil || resp.StatusCode() != tc.status {
+					t.Fatalf("应保留首次中断结果: attempts=%d resp=%v err=%v", req.Attempt, resp, err)
+				}
+			} else if err != nil || req.Attempt != 2 || resp.StatusCode() != 204 {
+				t.Fatalf("中断后应切换到备用节点: attempts=%d resp=%v err=%v", req.Attempt, resp, err)
+			}
+			// 即使禁止切换，之后的轮询也应跳过故障节点。
+			for range 2 {
+				resp, err := client.Request(t.Context()).Get(path)
+				if err != nil || resp.Request.Attempt != 1 || resp.StatusCode() != 204 {
+					t.Fatalf("故障节点未摘除: resp=%v err=%v", resp, err)
+				}
+			}
+		})
+	}
+}
+
+func TestClusterHTTP2StreamErrorPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		code     http2.ErrCode
+		cancel   bool
+		attempts int
+		want     string
+	}{
+		{"两次中断", http2.ErrCodeInternal, false, 2, "a,b,c,c,c"},
+		{"对端取消流", http2.ErrCodeCancel, false, 1, "a,b,c,a"},
+		{"调用方取消", http2.ErrCodeInternal, true, 1, "a,b,c,a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var hosts []string
+			var lastURL string
+			client := newTestClient(t, "orders", httpcall.OptCluster(httpcall.ClusterConfig{
+				BaseURLs: []string{"https://a", "https://b", "https://c"},
+			}), httpcall.OptResty(func(r *resty.Client) {
+				r.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					hosts = append(hosts, req.URL.Host)
+					if req.URL.Path == "/fail" {
+						lastURL = req.URL.String()
+						if tc.cancel {
+							cancel()
+						}
+						return nil, http2.StreamError{Code: tc.code}
+					}
+					return response(req, http.StatusOK), nil
+				}))
+			}))
+			defer client.Close()
+			req := client.Request(ctx)
+			_, err := req.Get("/fail")
+			urlErr, ok := errors.AsType[*url.Error](err)
+			if !ok || urlErr.URL != lastURL || req.Attempt != tc.attempts {
+				t.Fatalf("应返回最后一次错误: attempts=%d err=%v", req.Attempt, err)
+			}
+			for range 3 {
+				if _, err := client.Request(t.Context()).Get("/items"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := strings.Join(hosts, ","); got != tc.want {
+				t.Fatalf("节点访问顺序为 %s，期望 %s", got, tc.want)
 			}
 		})
 	}

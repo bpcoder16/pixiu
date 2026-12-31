@@ -16,6 +16,8 @@ Pixiu 是一个按包使用的 Go 后端基础库。可以从一条结构化日�
 
 **Cron 耗时统计的兼容性例外**　从 v1.0.22 或更早版本升级时，[`cronx`](infra/cronx/doc.go) 默认只在任务结果中记录整轮耗时，不再累计每次下游调用的耗时。该变化不会触发编译错误；原先依赖 `logit.InfoDuration` 汇总的 Handler 需排查并在首次下游调用前执行 `ctx = logit.WithStart(ctx)`（分批汇总时每次从原任务 `ctx` 派生，如 `batchCtx := logit.WithStart(ctx)`）。单次下游调用日志不受影响。
 
+**HTTP CookieJar 的兼容性例外**　从 v1.0.26 或更早版本升级时，[`httpcall`](infra/httpcall/doc.go) 默认关闭 CookieJar，复用客户端不会自动保存响应中的 `Set-Cookie`。依赖 Cookie 维持会话的应用须在 `OptResty` 中调用 `r.SetCookieJar(jar)`，不同用户不要共享同一个 Jar。客户端和请求显式设置的 Cookie 仍会发送。
+
 **JSON 解码与 Elasticsearch 响应的兼容性例外**
 
 - 原先使用的 `jsonx.DecodeOne` 已随包移除。处理完整报文时，先检查读取错误，再用标准库 `encoding/json` 的 `json.Unmarshal` 解码。连续读取多个值时，复用同一个 `json.Decoder`。

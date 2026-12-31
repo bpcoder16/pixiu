@@ -25,7 +25,7 @@ Pixiu 采用 [Apache License 2.0](LICENSE)。本文列出 [Pixiu v1.0.0](README.
 | `github.com/gorilla/websocket` | `v1.5.3` | BSD-2-Clause · [2013 The Gorilla WebSocket Authors](https://github.com/gorilla/websocket/blob/v1.5.3/LICENSE) | WebSocket 握手与读写 |
 | `github.com/prometheus/client_golang` | `v1.25.0` | [Apache-2.0](https://github.com/prometheus/client_golang/blob/v1.25.0/LICENSE) · [2012–2015 The Prometheus Authors](https://github.com/prometheus/client_golang/blob/v1.25.0/NOTICE) | Prometheus 注册表、Go 和进程采集器、HTTP 指标导出 |
 | `github.com/swaggo/swag` | `v1.16.6` | MIT · [2017 Eason Lin](https://github.com/swaggo/swag/blob/v1.16.6/license) | `with_openapi` 构建中的文档注册与读取 |
-| `golang.org/x/net` | `v0.63.0` | BSD-3-Clause · [2009 The Go Authors](https://github.com/golang/net/blob/v0.63.0/LICENSE) | Gin CORS 中间件的 HTTP 头字段校验 |
+| `golang.org/x/net` | `v0.63.0` | BSD-3-Clause · [2009 The Go Authors](https://github.com/golang/net/blob/v0.63.0/LICENSE) | Gin CORS 中间件的 HTTP 头字段校验、httpcall 的 HTTP/2 流错误识别 |
 
 ### 配置、缓存和调度
 

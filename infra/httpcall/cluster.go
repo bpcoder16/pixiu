@@ -17,6 +17,7 @@ import (
 
 	"github.com/bpcoder16/pixiu/logit"
 	"github.com/go-resty/resty/v2"
+	"golang.org/x/net/http2"
 )
 
 // ClusterConfig 配置一组可互换的 HTTP 下游节点。
@@ -342,6 +343,10 @@ func retryableTransportError(resp *resty.Response, err error) bool {
 	}
 	if errors.Is(err, io.ErrUnexpectedEOF) || (status == 0 && errors.Is(err, io.EOF)) {
 		return true
+	}
+	// HTTP/2 在响应头前或读正文时均可能中断流，CANCEL 等其他错误码不摘除节点。
+	if streamErr, ok := errors.AsType[http2.StreamError](err); ok {
+		return streamErr.Code == http2.ErrCodeInternal
 	}
 	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
 		errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ENETUNREACH) ||
