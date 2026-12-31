@@ -17,24 +17,28 @@ var (
 	ErrStarted = errors.New("httpserver: already started")
 )
 
-// Config 配置监听地址和网络期限,零值使用普通 API 默认配置。
-// 仅 ReadTimeout、WriteTimeout 允许负值,表示不设上限。
+// Config 配置监听地址、网络超时和请求头上限。各字段的零值使用默认配置。
+// 仅 ReadTimeout 和 WriteTimeout 允许负值。网络超时不替代业务 context 的执行期限。
 type Config struct {
-	// Addr 是 Run 使用的监听地址,空值默认使用 :8888。
+	// Addr 是 Run 使用的监听地址，默认为 :8888。
 	Addr string `mapstructure:"addr"`
-	// ReadHeaderTimeout 是读取请求头的最长时间,零值默认使用 5 秒。
+	// ReadHeaderTimeout 限制读取请求头的时间，默认 5 秒。
+	// 调小 ReadTimeout 或将其设为负值都不会改变此期限。
 	ReadHeaderTimeout time.Duration `mapstructure:"readHeaderTimeout"`
-	// ReadTimeout 是读取完整请求(含请求体)的最长时间,零值默认使用 10 秒,负值不设上限。
+	// ReadTimeout 限制读取完整请求的总时间，默认 10 秒，负值禁用。
+	// 读取请求头的耗时计入总时间，开始读取请求体时不会重新计时。
 	ReadTimeout time.Duration `mapstructure:"readTimeout"`
-	// WriteTimeout 是写入响应的超时时间,零值默认使用 15 秒,负值不设上限。
+	// WriteTimeout 是读完请求头后的响应写入期限，默认 15 秒，负值禁用。
 	WriteTimeout time.Duration `mapstructure:"writeTimeout"`
-	// IdleTimeout 是长连接等待下一次请求的最长时间,零值默认使用 60 秒。
+	// IdleTimeout 是长连接等待下一次请求的最长时间，默认 60 秒。
 	IdleTimeout time.Duration `mapstructure:"idleTimeout"`
-	// MaxHeaderBytes 限制请求行与请求头的总字节数,零值默认使用 64 KiB,不限制请求体。
+	// MaxHeaderBytes 限制请求行与请求头的总字节数，默认 64 KiB。
+	// 请求体大小由 Handler 使用 [http.MaxBytesReader] 等方式另行限制。
 	MaxHeaderBytes int `mapstructure:"maxHeaderBytes"`
 }
 
-// Server 独立管理普通 HTTP 连接;不管理 hijacked 连接。
+// Server 管理普通 HTTP 连接。WebSocket 等已接管的连接由调用方关闭。
+// 零值不可用。须通过 [New] 构造并使用返回的指针，不可复制 Server 值。
 type Server struct {
 	// config 保存已填入默认值的配置,构造完成后不再修改。
 	config Config
@@ -57,7 +61,8 @@ type Server struct {
 	work     sync.WaitGroup
 }
 
-// New 校验配置并构造实例,不启动监听。
+// New 校验配置并构造实例，不启动监听。
+// handler 必须可调用。New 拒绝 nil 接口，调用方还应避免传入带类型的 nil 值。
 func New(cfg Config, handler http.Handler) (*Server, error) {
 	if handler == nil {
 		return nil, errors.New("httpserver: nil handler")
@@ -88,7 +93,6 @@ func New(cfg Config, handler http.Handler) (*Server, error) {
 		config: cfg,
 		http: &http.Server{
 			Addr:              cfg.Addr,
-			Handler:           handler,
 			ReadHeaderTimeout: cfg.ReadHeaderTimeout,
 			ReadTimeout:       cfg.ReadTimeout,
 			WriteTimeout:      cfg.WriteTimeout,
@@ -143,7 +147,9 @@ func (s *Server) serve(listener net.Listener) error {
 	return err
 }
 
-// Run 监听配置地址并阻塞运行,由 Stop 发起停收，Wait 等待业务排空。
+// Run 监听配置地址并阻塞运行。监听失败时返回包装后的监听错误，允许重试。
+// 监听前和监听成功后都会检查实例状态。已开始停收时返回 [ErrClosed]，已启动且未停收时返回 [ErrStarted]。
+// 通过启动检查后，因正常停收退出时返回 nil。仍需调用 [Server.Wait] 确认请求排空。
 func (s *Server) Run() error {
 	// 先返回已确定的生命周期错误,避免被监听错误掩盖;监听后仍需检查并发状态变更。
 	s.mu.Lock()
@@ -176,7 +182,8 @@ func (s *Server) Run() error {
 	return s.serve(ln)
 }
 
-// Stop 封闭普通请求入口并启动排空，不等待已有 Handler；可先于 Run 调用。
+// Stop 停止接纳新请求并异步启动排空，不等待在途 Handler 返回。
+// 可在 [Server.Run] 之前或与其并发调用。重复调用复用同一次排空。
 func (s *Server) Stop() error {
 	s.mu.Lock()
 	if s.closing {
@@ -200,7 +207,9 @@ func (s *Server) Stop() error {
 	return nil
 }
 
-// Wait 等待启动过程、连接排空以及实际 Handler 返回，ctx 到期只结束本次等待。
+// Wait 等待启动过程收尾、普通连接排空及在途 Handler 返回。返回 nil 才能确认排空完成。
+// Wait 不发起停收。若始终未调用 [Server.Stop] 或 [Server.Cancel]，传入不可取消的 ctx 会一直阻塞。
+// ctx 到期或被取消只结束本次等待，不会取消在途请求。
 func (s *Server) Wait(ctx context.Context) error {
 	if ctx == nil {
 		return errors.New("httpserver: nil wait context")
@@ -218,7 +227,10 @@ func (s *Server) Wait(ctx context.Context) error {
 	}
 }
 
-// Cancel 先复用 Stop，再通知剩余请求取消；普通连接由排空协程强关，不管理 hijacked 连接。
+// Cancel 先调用 [Server.Stop]，再同步取消在途请求的父 context。剩余普通连接由排空协程异步强制关闭。
+// 忽略取消信号的 Handler 仍可继续运行。若 Handler 在取消后先于连接关闭返回，
+// 服务端会通过 panic(http.ErrAbortHandler) 中止响应，避免补发默认 200。
+// 已发送的数据无法撤回，尚未刷出的数据可能无法送达。
 func (s *Server) Cancel() {
 	_ = s.Stop()
 	s.cancel()

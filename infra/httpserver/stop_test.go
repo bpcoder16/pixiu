@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
@@ -22,6 +23,69 @@ func stopAndWait(stop func() error, wait func(context.Context) error, cancel fun
 		cancel()
 	}
 	return errors.Join(err, waitErr)
+}
+
+func TestStopRejectsNewRequests(t *testing.T) {
+	s, err := New(Config{}, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("停收后仍执行了业务 Handler")
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Stop(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 直接进入请求包装层，避免监听器先关闭而无法验证拒绝分支。
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	s.http.Handler.ServeHTTP(w, req)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("停收后响应状态 = %d，期望 503", w.Code)
+	}
+	if got := w.Body.String(); got != "server stopping\n" {
+		t.Errorf("停收后响应正文 = %q，期望 %q", got, "server stopping\n")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := s.Wait(ctx); err != nil {
+		t.Fatal("停收后排空失败", err)
+	}
+}
+
+func TestCancelAbortsResponse(t *testing.T) {
+	entered := make(chan struct{})
+	s, err := New(Config{}, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(entered)
+		select {
+		case <-r.Context().Done():
+		case <-time.After(time.Second):
+			t.Error("Handler 未收到取消通知")
+		}
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 直接调用包装层会绕过 BaseContext，显式关联服务端的取消信号。
+	req := httptest.NewRequestWithContext(s.ctx, http.MethodGet, "/", nil)
+	recovered := make(chan any, 1)
+	go func() {
+		defer func() { recovered <- recover() }()
+		s.http.Handler.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+	awaitResult(t, entered)
+	s.Cancel()
+	if got := awaitResult(t, recovered); got != http.ErrAbortHandler {
+		t.Errorf("取消后捕获的 panic = %v，期望 http.ErrAbortHandler", got)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := s.Wait(ctx); err != nil {
+		t.Fatal("中止响应后排空失败", err)
+	}
 }
 
 func TestCancelBeforeRun(t *testing.T) {
