@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"strings"
 	"testing"
 	"time"
@@ -144,6 +145,12 @@ func TestTrustedProxies(t *testing.T) {
 	}
 }
 
+func TestCanonicalTraceHeader(t *testing.T) {
+	if want := textproto.CanonicalMIMEHeaderKey(TraceHeader); canonicalTraceHeader != want {
+		t.Fatalf("日志 ID 请求头规范键为 %q，预期 %q", canonicalTraceHeader, want)
+	}
+}
+
 func TestTraceHeaderPropagation(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
@@ -266,10 +273,15 @@ func TestRequireLogID(t *testing.T) {
 			for _, h := range tc.header {
 				req.Header.Add(TraceHeader, h)
 			}
+			originalID := req.Header.Get(TraceHeader)
 			w := httptest.NewRecorder()
 			r.ServeHTTP(w, req)
-			if w.Code != tc.status || w.Header().Get(TraceHeader) == "" {
+			responseID := w.Header().Get(TraceHeader)
+			if w.Code != tc.status || responseID == "" {
 				t.Fatalf("响应状态 %d，响应头 %v", w.Code, w.Header())
+			}
+			if originalID != "" && responseID != originalID {
+				t.Errorf("响应未保留原始日志 ID，得到 %q，预期 %q", responseID, originalID)
 			}
 			if w.Code == http.StatusBadRequest && !strings.Contains(w.Body.String(), TraceHeader) {
 				t.Errorf("响应应指明缺少的请求头，得到 %q", w.Body.String())

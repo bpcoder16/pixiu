@@ -19,6 +19,9 @@ import (
 
 const TraceHeader = "PIXIU-Log-Id"
 
+// 内部读写使用规范键，避免 net/http 每次转换大小写时分配字符串。
+const canonicalTraceHeader = "Pixiu-Log-Id"
+
 // OpenAPIModule 声明一份命名 Swag 文档；Name 同时用作文档实例名和 URL 中的模块名。
 // Name 只允许 ASCII 字母、数字、下划线和连字符；Title 为空时使用 Name。
 type OpenAPIModule struct {
@@ -34,8 +37,9 @@ type Config struct {
 	// LoggerName 指定请求使用的命名 Logger;为空时沿用请求 context 的 Logger 路由。
 	LoggerName string
 
-	// RequireLogID 要求入站请求携带非空的 PIXIU-Log-Id，缺少时返回 HTTP 400。
-	// Middlewares 中的 CORS 策略处理的预检和 RegisterOpenAPI 的文档请求可省略此头。
+	// RequireLogID 要求入站请求携带 PIXIU-Log-Id，缺失、为空或仅含空白时返回 HTTP 400。
+	// 若 Gin 收到的值仅含空白，响应头和请求日志作用域仍保留该值。
+	// Middlewares 中的 NewCORS 接管的预检和 RegisterOpenAPI 的文档请求可省略此头。
 	RequireLogID bool
 
 	// DisableAccessLog 关闭 HTTP 访问日志,不影响 Observe 回调或 panic 错误日志。
@@ -51,7 +55,8 @@ type Config struct {
 	// 进入观察中间件时请求 Logger 未启用 Info 则跳过采集,后续开启也不补采。
 	LogResponseInfo bool
 
-	// Middlewares 在内置请求作用域、结果观察和 Recovery 之后按顺序注册;元素不能为 nil。
+	// Middlewares 在内置请求作用域、结果观察和 Recovery 之后按顺序注册，元素不能为 nil。
+	// 启用 RequireLogID 时，若鉴权等中间件在此提前终止预检，日志 ID 后置校验将无法执行。
 	Middlewares []gin.HandlerFunc
 
 	// Observe 在请求处理结束时同步接收结果;为 nil 时不调用。
@@ -85,13 +90,15 @@ func New(cfg Config) (*gin.Engine, error) {
 		return nil, err
 	}
 	r.Use(requestContext(cfg.LoggerName), observe(cfg), recovery())
+	// 只有配置的中间件可能接管预检时，才需要暂缓日志 ID 校验。
+	deferPreflightCheck := cfg.RequireLogID && len(cfg.Middlewares) > 0
 	if cfg.RequireLogID {
 		// 校验调用方的原始头，响应头可能已经由 requestContext 生成。拒绝结果仍由 observe 采集。
 		r.Use(func(c *gin.Context) {
-			if strings.TrimSpace(c.GetHeader(TraceHeader)) != "" || c.GetBool(openAPIRouteKey{}) {
+			if strings.TrimSpace(c.GetHeader(canonicalTraceHeader)) != "" || c.GetBool(openAPIRouteKey{}) {
 				return
 			}
-			if isCORSPreflight(c.Request) {
+			if deferPreflightCheck && isCORSPreflight(c.Request) {
 				// 浏览器仅声明正式请求的头名，先让配置的 CORS 中间件答复预检。
 				c.Set(preflightMissingLogIDKey{}, true)
 				return
@@ -100,7 +107,7 @@ func New(cfg Config) (*gin.Engine, error) {
 		})
 	}
 	r.Use(cfg.Middlewares...)
-	if cfg.RequireLogID {
+	if deferPreflightCheck {
 		r.Use(func(c *gin.Context) {
 			// CORS 未接管的预检仍须在进入路由前按原始请求头校验。
 			if c.GetBool(preflightMissingLogIDKey{}) {
@@ -117,7 +124,7 @@ func rejectMissingLogID(c *gin.Context) {
 
 func requestContext(loggerName string) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		id := c.GetHeader(TraceHeader)
+		id := c.GetHeader(canonicalTraceHeader)
 		if id == "" {
 			id = logit.NewLogID()
 		}
@@ -126,7 +133,7 @@ func requestContext(loggerName string) gin.HandlerFunc {
 			ctx = logit.WithLoggerName(ctx, loggerName)
 		}
 		c.Request = c.Request.WithContext(ctx)
-		c.Header(TraceHeader, id)
+		c.Header(canonicalTraceHeader, id)
 		c.Next()
 	}
 }

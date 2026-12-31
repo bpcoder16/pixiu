@@ -151,6 +151,41 @@ func TestRegisterIgnoredRoute(t *testing.T) {
 	}
 }
 
+func TestRegisterIgnoredRouteRequiresLogID(t *testing.T) {
+	output := captureAccessLogs(t)
+	router, err := New(Config{
+		RequireLogID: true,
+		Observe: func(context.Context, RequestResult) {
+			t.Error("忽略路由仍触发 Observe")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls int
+	RegisterIgnoredRoute(&router.RouterGroup, http.MethodGet, "/healthz", func(c *gin.Context) {
+		calls++
+		c.Status(http.StatusNoContent)
+	})
+
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if w.Code != http.StatusBadRequest || calls != 0 {
+		t.Fatalf("缺少日志 ID 时状态码为 %d，业务调用 %d 次", w.Code, calls)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req.Header.Set(TraceHeader, "probe")
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusNoContent || calls != 1 {
+		t.Fatalf("携带日志 ID 时状态码为 %d，业务调用 %d 次", w.Code, calls)
+	}
+	if output.Len() != 0 {
+		t.Errorf("忽略路由仍输出访问日志：%s", output)
+	}
+}
+
 func TestRegisterIgnoredRouteRecovery(t *testing.T) {
 	for _, outcome := range []string{"error", "panic", "committed-panic", "abort"} {
 		t.Run(outcome, func(t *testing.T) {

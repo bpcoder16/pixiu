@@ -47,8 +47,10 @@ type corsPolicy struct {
 	maxAge        string
 }
 
-// NewCORS 校验并复制策略，返回可挂载到 Config.Middlewares 的 Engine 级中间件。
-// 匹配范围内的预检直接结束；实际请求继续经过路由和鉴权。空规则集直接放行。
+// NewCORS 校验并复制策略，返回 Engine 级中间件，建议放在 Config.Middlewares 首位。
+// 仅挂在路由组会漏掉进入 NoRoute 或 NoMethod 的预检。启用 RequireLogID 时，
+// 通过 router.Use 追加的 CORS 中间件无法接管缺少日志 ID 的预检。
+// 匹配范围内的预检直接结束，实际请求继续经过路由和鉴权。空规则集直接放行。
 func NewCORS(rules ...CORSRule) (gin.HandlerFunc, error) {
 	policies := make([]corsPolicy, 0, len(rules))
 	for i, rule := range rules {

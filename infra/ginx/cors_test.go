@@ -123,6 +123,24 @@ func TestCORS(t *testing.T) {
 	}
 }
 
+func TestRequireLogIDPreflightWithoutMiddleware(t *testing.T) {
+	engine, err := New(Config{RequireLogID: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.OPTIONS("/items", func(*gin.Context) {
+		t.Fatal("缺少日志 ID 的预检进入了业务路由")
+	})
+	req := httptest.NewRequest(http.MethodOptions, "/items", nil)
+	req.Header.Set("Origin", "https://web.example.com")
+	req.Header.Set("Access-Control-Request-Method", http.MethodPost)
+	w := httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), TraceHeader) {
+		t.Fatalf("缺少日志 ID 的预检返回 %d，正文 %q", w.Code, w.Body.String())
+	}
+}
+
 func TestCORSPreflightWithRequiredLogID(t *testing.T) {
 	const origin = "https://web.example.com"
 	cors, err := NewCORS(CORSRule{
@@ -141,6 +159,11 @@ func TestCORSPreflightWithRequiredLogID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 业务鉴权注册在内置校验之后，只有携带日志 ID 的正式请求会到达这里。
+	var authCalled bool
+	engine.Use(func(c *gin.Context) {
+		authCalled = true
+	})
 	handler := func(c *gin.Context) { c.String(http.StatusOK, "handled") }
 	engine.POST("/api/items", handler)
 	engine.OPTIONS("/outside", handler)
@@ -167,8 +190,12 @@ func TestCORSPreflightWithRequiredLogID(t *testing.T) {
 			if tc.logID != "" {
 				req.Header.Set(TraceHeader, tc.logID)
 			}
+			authCalled = false
 			w := httptest.NewRecorder()
 			engine.ServeHTTP(w, req)
+			if authCalled != (tc.status == http.StatusOK) {
+				t.Errorf("业务鉴权执行情况与预期不符，执行=%t", authCalled)
+			}
 			h := w.Result().Header
 			if w.Code != tc.status || h.Get("Access-Control-Allow-Origin") != tc.allowOrigin {
 				t.Fatalf("响应 %d，头 %v", w.Code, h)

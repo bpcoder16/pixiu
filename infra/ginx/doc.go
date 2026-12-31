@@ -2,10 +2,9 @@
 //
 // 以下示例需导入 github.com/gin-gonic/gin 和 github.com/bpcoder16/pixiu/infra/ginx：
 //
+//	// 请求和响应详情默认关闭，可按需开启 LogRequestInfo 或 LogResponseInfo。
 //	router, err := ginx.New(ginx.Config{
-//		TrustedProxies:  []string{"127.0.0.1"},
-//		LogRequestInfo:  true,
-//		LogResponseInfo: true,
+//		TrustedProxies: []string{"127.0.0.1"},
 //	})
 //	if err != nil {
 //		return err
@@ -42,9 +41,12 @@
 // 自行重新开启 Gin 自动重定向会绕过内置中间件,不产生访问日志、Observe 或日志 ID 响应头。
 // 通过 TraceHeader(PIXIU-Log-Id)接收并回写日志 ID;非空值原样使用,缺失或为空时生成。
 // 服务间接口可设置 Config.RequireLogID；缺少该请求头、值为空或仅含空白时，返回 HTTP 400 并跳过业务处理。
-// 将 NewCORS 加入 Config.Middlewares 后，匹配路径的浏览器预检由 CORS 策略答复，预检本身可省略日志 ID。
+// 若 Gin 收到的日志 ID 仅含空白，响应头和访问日志仍保留该值。
+// 与 RequireLogID 联用时，须通过 Config.Middlewares 注册 NewCORS，建议放在首位。
+// NewCORS 接管的预检和 RegisterOpenAPI 注册的文档请求可省略日志 ID。
+// 正式请求、普通 OPTIONS 和未被接管的预检仍须校验。
 // 浏览器要在正式请求中发送日志 ID，规则的 AllowHeaders 须包含 TraceHeader。
-// 正式请求、普通 OPTIONS 和超出规则路径的预检仍执行校验。RegisterOpenAPI 注册的文档请求可省略日志 ID。
+// 鉴权和限流建议放在业务路由组。router.Use 注册的全局鉴权也会应用于随后在根组注册的 OpenAPI 路由。
 // 每个请求在读取或生成日志 ID 后开始独立计时，父 context 和其他请求的下游耗时分别汇总。
 // 访问日志统一使用 logit.InfoDuration,不随状态码改变 Info 级别。
 // route 为路由模板，未匹配时为 unmatched。path 记录进入观察中间件时的 URL.EscapedPath()，
@@ -72,6 +74,7 @@
 //	})
 //
 // 匹配沿用 Gin 的方法、路由模板和组前缀，仅影响本次登记的路由；不按后缀或响应状态推断。
+// RegisterIgnoredRoute 不豁免 Config.RequireLogID 校验。无法携带日志 ID 的健康探针可使用独立管理端口。
 // 请求日志作用域、原组和业务中间件、Recovery 及独立 panic 日志仍执行；未匹配的 404/405 仍正常观察。
 // 不增加配置文件字段；与其他 Gin 路由一样，服务开始处理请求后不再注册。
 //
@@ -101,7 +104,8 @@
 // 文档页面使用内联图标，不占用宿主的 /favicon.ico 路由。
 // 不注册旧 /elements 路径，也不提供重定向。
 // Elements 使用 hash 导航，刷新详情页不需要服务端路径回退。
-// 也可传 router.Group("/internal")，文档与资源 URL 随组前缀调整；组中间件负责访问控制。
+// 可使用 router.Group("/internal") 等静态前缀，由组中间件负责访问控制。
+// 文档与资源 URL 在注册时生成，不会替换 :tenant 等路径参数。
 // 全部模块通过校验且读取成功后才注册路由，文档缺失时返回错误且不添加路由；生成物须由应用自行维护。
 // 文档内容在注册路由时固定，应用须在此之前完成文档元信息设置。
 // 页面按浏览器获取文档的地址补齐 Swagger 2.0 缺省的 host/schemes，保留 basePath 与显式配置；

@@ -27,6 +27,7 @@ var elementsLoader []byte
 var openAPIModuleName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 // RegisterOpenAPI 注册 Swag 文档与 Elements 页面。
+// 请使用根路由组或静态前缀。文档和资源 URL 在注册时生成，不会替换 :tenant 等路径参数。
 // 未传 modules 时提供默认文档的 /openapi/doc.json 和 /docs。
 // 传入模块时提供 /openapi/<Name>.json、/docs/<Name> 和模块导航，/docs 展示首个模块。
 // 页面与静态资源均位于 /docs 下，不注册 /elements 或重定向。
