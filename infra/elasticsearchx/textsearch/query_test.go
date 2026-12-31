@@ -159,6 +159,10 @@ func TestQueryDeduplicatesOnlyIdenticalSegments(t *testing.T) {
 			text:     "apple  \tiph",
 			segments: []string{"apple", "iph"},
 		},
+		{
+			text:     "苹果\u3000手机\u00a0苹果 手机壳",
+			segments: []string{"苹果", "手机", "手机壳"},
+		},
 	} {
 		got := mustQuery(t, "query_text", tc.text)
 		should := got["bool"].(map[string]any)["should"].([]any)
@@ -367,7 +371,7 @@ func TestQueryValidationAndComposition(t *testing.T) {
 					t.Fatalf("空白查询应返回 nil, nil：%v，%v", got, err)
 				}
 			}
-			for _, field := range []string{"", " ", "query text", "query_text.*", "query?", "title\x00", "\xff"} {
+			for _, field := range []string{"", " ", "query text", "标题\u3000原文", "query_text.*", "query?", "title\x00", "title\u0081", "\xff"} {
 				got, err := build(field, "private search")
 				if got != nil || !errors.Is(err, textsearch.ErrInvalidField) || strings.Contains(err.Error(), "private search") {
 					t.Fatalf("非法字段应报错且不泄漏查询：%v，%v", got, err)

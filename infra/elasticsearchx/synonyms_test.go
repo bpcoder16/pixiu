@@ -298,9 +298,12 @@ func TestReloadSearchAnalyzersRejectsInvalidResponses(t *testing.T) {
 			`{"_shards":{"total":2,"successful":2,"failed":1}}`,
 		}
 		if stage == "reload" {
+			responses = append(responses, reloadSearchAnalyzersResponse+" trailing")
 			for _, details := range []string{"", `,"reload_details":null`, `,"reload_details":{}`, `,"reload_details":[null]`, `,"reload_details":[{"index":"products"}]`} {
 				responses = append(responses, `{"_shards":{"total":2,"successful":2,"failed":0}`+details+`}`)
 			}
+		} else {
+			responses = append(responses, clearRequestCacheResponse+" trailing")
 		}
 		for _, response := range responses {
 			t.Run(stage+"/"+response, func(t *testing.T) {
@@ -324,20 +327,20 @@ func TestReloadSearchAnalyzersRejectsInvalidResponses(t *testing.T) {
 	}
 }
 
-func TestReloadSearchAnalyzersAllowsEmptyDetailsAndTrailingContent(t *testing.T) {
+func TestReloadSearchAnalyzersAllowsEmptyDetailsAndWhitespace(t *testing.T) {
 	for _, details := range []string{`[]`, `[{"index":"products","reloaded_analyzers":[],"reloaded_node_ids":[]}]`} {
 		t.Run(details, func(t *testing.T) {
 			calls := 0
 			client := newLoggingTestClient(t, func(req *http.Request) (*http.Response, error) {
 				calls++
-				response := `{"_shards":{"total":0,"successful":0,"failed":0},"reload_details":` + details + `} trailing`
+				response := `{"_shards":{"total":0,"successful":0,"failed":0},"reload_details":` + details + `}`
 				if calls == 2 {
-					response = clearRequestCacheResponse + ` trailing`
+					response = clearRequestCacheResponse
 				}
-				return jsonResponse(req, 200, response), nil
+				return jsonResponse(req, 200, "\t "+response+"\r\n"), nil
 			})
 			if _, err := client.ReloadSearchAnalyzers(context.Background(), "products"); err != nil || calls != 2 {
-				t.Fatalf("拒绝合法空结果或检查了尾部: err=%v calls=%d", err, calls)
+				t.Fatalf("拒绝合法空结果或 JSON 前后空白: err=%v calls=%d", err, calls)
 			}
 		})
 	}

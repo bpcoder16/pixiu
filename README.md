@@ -16,6 +16,12 @@ Pixiu 是一个按包使用的 Go 后端基础库。可以从一条结构化日�
 
 **Cron 耗时统计的兼容性例外**　从 v1.0.22 或更早版本升级时，[`cronx`](infra/cronx/doc.go) 默认只在任务结果中记录整轮耗时，不再累计每次下游调用的耗时。该变化不会触发编译错误；原先依赖 `logit.InfoDuration` 汇总的 Handler 需排查并在首次下游调用前执行 `ctx = logit.WithStart(ctx)`（分批汇总时每次从原任务 `ctx` 派生，如 `batchCtx := logit.WithStart(ctx)`）。单次下游调用日志不受影响。
 
+**JSON 解码与 Elasticsearch 响应的兼容性例外**
+
+- 原先使用的 `jsonx.DecodeOne` 已随包移除。处理完整报文时，先检查读取错误，再用标准库 `encoding/json` 的 `json.Unmarshal` 解码。连续读取多个值时，复用同一个 `json.Decoder`。
+- [`elasticsearchx`](infra/elasticsearchx/doc.go) 需要解码的响应只允许一个完整 JSON 值及前后空白。启动验活和业务请求的非 2xx 响应超过 64 KiB 时返回错误。业务请求的 2xx 响应会完整读入内存，调用方应控制响应规模。
+- Bulk 响应无效或顶层 `errors` 与逐项结果矛盾时返回零值和错误，日志省略逐项统计。此时无法确认哪些动作已执行，不应盲目整批重试。有效的逐项失败仍返回结果和 `*BulkError`。
+
 所有公开包共用一个 Go 模块 `github.com/bpcoder16/pixiu`。顶层包彼此独立，生产代码只依赖 Go 标准库。`infra/` 提供可以组合使用的客户端、服务和中间件。应用负责选择组件、传入配置和管理资源生命周期。
 
 ## 快速开始
@@ -76,7 +82,6 @@ func main() {
 | [`conc`](conc/doc.go) | 有界并发遍历切片，或按名称汇总并发任务的结果和错误 |
 | [`lifecycle`](lifecycle/doc.go) | 在统一的超时预算内，按登记的逆序关闭资源 |
 | [`moneyx`](moneyx/doc.go) · [`percentx`](percentx/doc.go) | 精确换算金额和百分比，例如 `YuanToCent("19.90")` 得到 1990 分，`Parse("10.01%")` 得到 1001 个万分之一 |
-| [`jsonx`](jsonx/doc.go) | 解码流中的首个 JSON 值，保留解码期间遇到的底层读取错误 |
 | [`cryptox`](cryptox/doc.go) | 使用 HMAC-SHA256、AES-GCM 和密码学安全随机数 |
 | [`httpobs`](httpobs/doc.go) | 在 HTTP 服务端与统计模块间共享请求结果和观察回调 |
 | [`netx`](netx/doc.go) · [`validx`](validx/doc.go) | 查询本机 IPv4、IPv6 地址，校验 IP、HTTP URL、邮箱和中国大陆手机号等格式 |
@@ -118,8 +123,8 @@ func main() {
 
 | 包 | 用途 |
 | --- | --- |
-| [`infra/elasticsearchx`](infra/elasticsearchx/doc.go) | 通过统一接口搜索、计数和读写文档。按服务端主版本选择 [v7](infra/elasticsearchx/v7/doc.go)、[v8](infra/elasticsearchx/v8/doc.go) 或 [v9](infra/elasticsearchx/v9/doc.go) 创建客户端 |
-| [`infra/elasticsearchx/textsearch`](infra/elasticsearchx/textsearch/doc.go) | 为短文本、编号和混合输入构建 Elasticsearch 查询子句 |
+| [`infra/elasticsearchx`](infra/elasticsearchx/doc.go) | 搜索、计数、读取和整篇写入文档，用 `Update` 部分更新、`Delete` 删除单篇文档或用 `Bulk` 批量操作。按服务端主版本选择 [v7](infra/elasticsearchx/v7/doc.go)、[v8](infra/elasticsearchx/v8/doc.go) 或 [v9](infra/elasticsearchx/v9/doc.go) 创建客户端 |
+| [`infra/elasticsearchx/textsearch`](infra/elasticsearchx/textsearch/doc.go) | 用 `Query` 构建短文本和编号查询，需要组合跨词同义词与编号时用 `QueryExpanded`。两个入口只构造子句，不发送请求 |
 | [`infra/aliyun/ossx`](infra/aliyun/ossx/doc.go) · [`infra/aliyun/stsx`](infra/aliyun/stsx/doc.go) | 上传和管理 OSS 对象，或通过 STS 获取临时凭据 |
 | [`infra/aliyun/esx`](infra/aliyun/esx/doc.go) | 查询阿里云 Elasticsearch 实例信息，读取和更新同义词词典 |
 

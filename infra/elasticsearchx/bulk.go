@@ -6,10 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-
-	"github.com/bpcoder16/pixiu/jsonx"
 )
 
 // bulkKind 指定服务端的批量操作语义。
@@ -144,7 +141,9 @@ func (e *BulkError) Error() string {
 	return fmt.Sprintf("elasticsearchx: %d bulk actions failed", e.Failed)
 }
 
-// Bulk 执行一批动作；部分成功时同时返回结果和 BulkError。
+// Bulk 执行一批动作。逐项失败时同时返回结果和 *BulkError。
+// 响应无效或 errors 与逐项结果矛盾时返回零值和错误，不能据此判断哪些动作已执行。
+// 响应校验通过后，即使关闭响应体失败也保留结果。
 func (c *Client) Bulk(ctx context.Context, index string, actions []BulkAction) (BulkResult, error) {
 	if len(actions) == 0 {
 		return BulkResult{}, nil
@@ -160,44 +159,72 @@ func (c *Client) Bulk(ctx context.Context, index string, actions []BulkAction) (
 		bulk:         &result,
 		failedShards: &result.FailedShards,
 	}
-	err = c.request(ctx, http.MethodPost, "_bulk", op, body, "application/x-ndjson", func(reader io.Reader) error {
+	err = c.request(ctx, http.MethodPost, "_bulk", op, body, "application/x-ndjson", func(data []byte) error {
 		var err error
-		result, err = decodeBulk(reader, actions)
+		result, err = decodeBulk(data, actions)
 		return err
 	})
 	return result, err
 }
 
+// 请求元数据和响应项使用相同的动作名，每项只对应一个动作。
+type bulkItem[T any] struct {
+	Index  *T `json:"index,omitempty"`
+	Create *T `json:"create,omitempty"`
+	Update *T `json:"update,omitempty"`
+	Delete *T `json:"delete,omitempty"`
+}
+
+type bulkMetadata struct {
+	ID          string      `json:"_id"`
+	Version     *int64      `json:"version,omitempty"` // 显式版本 0 也要发送。
+	VersionType VersionType `json:"version_type,omitempty"`
+}
+
+type bulkUpdateBody struct {
+	Doc         any  `json:"doc"`
+	DocAsUpsert bool `json:"doc_as_upsert,omitempty"`
+	Upsert      any  `json:"upsert,omitempty"`
+}
+
 func encodeBulk(actions []BulkAction) ([]byte, error) {
 	var body bytes.Buffer
+	// 按小文档混合批次估算初始容量，大文档由 Buffer 按需扩容。
+	body.Grow(len(actions) * 80)
 	encoder := json.NewEncoder(&body)
-	for _, action := range actions {
+	// Encode 同步写完一行，每次用完整赋值重置可选字段，避免跨动作残留。
+	var metadata bulkMetadata
+	var line bulkItem[bulkMetadata]
+	var update bulkUpdateBody
+	for i := range actions {
+		action := &actions[i]
 		if action.id == "" {
 			return nil, errors.New("elasticsearchx: bulk action requires document ID")
 		}
+		metadata = bulkMetadata{ID: action.id}
 		switch action.kind {
-		case bulkIndex, bulkCreate, bulkUpdate:
-			if action.document == nil {
-				return nil, errors.New("elasticsearchx: bulk action requires document")
-			}
+		case bulkIndex:
+			line = bulkItem[bulkMetadata]{Index: &metadata}
+		case bulkCreate:
+			line = bulkItem[bulkMetadata]{Create: &metadata}
+		case bulkUpdate:
+			line = bulkItem[bulkMetadata]{Update: &metadata}
 		case bulkDelete:
+			line = bulkItem[bulkMetadata]{Delete: &metadata}
 		default:
 			return nil, errors.New("elasticsearchx: invalid bulk action kind")
 		}
-		if action.updateMode == bulkUpdateWithInitial && action.initialDocument == nil {
-			return nil, errors.New("elasticsearchx: bulk upsert requires initial document")
+		if action.kind != bulkDelete && action.document == nil {
+			return nil, errors.New("elasticsearchx: bulk action requires document")
 		}
 		if action.hasExternalVersion {
 			if (action.kind != bulkIndex && action.kind != bulkDelete) || action.version < 0 || (action.versionType != VersionExternal && action.versionType != VersionExternalGTE) {
 				return nil, errors.New("elasticsearchx: invalid bulk external version")
 			}
+			metadata.Version = &action.version
+			metadata.VersionType = action.versionType
 		}
-		metadata := map[string]any{"_id": action.id}
-		if action.hasExternalVersion {
-			metadata["version"] = action.version
-			metadata["version_type"] = action.versionType
-		}
-		if err := encoder.Encode(map[bulkKind]any{action.kind: metadata}); err != nil {
+		if err := encoder.Encode(&line); err != nil {
 			return nil, fmt.Errorf("elasticsearchx: encode bulk metadata: %w", err)
 		}
 		switch action.kind {
@@ -205,18 +232,21 @@ func encodeBulk(actions []BulkAction) ([]byte, error) {
 			// delete 只有元数据行，额外写入文档行会破坏后续动作的 NDJSON 边界。
 			continue
 		case bulkUpdate:
-			update := map[string]any{"doc": action.document}
+			update = bulkUpdateBody{Doc: action.document}
 			switch action.updateMode {
 			case bulkUpdateOnly:
 				// 普通更新只发送 doc，不附带插入选项。
 			case bulkUpdateDocAsUpsert:
-				update["doc_as_upsert"] = true
+				update.DocAsUpsert = true
 			case bulkUpdateWithInitial:
-				update["upsert"] = action.initialDocument
+				if action.initialDocument == nil {
+					return nil, errors.New("elasticsearchx: bulk upsert requires initial document")
+				}
+				update.Upsert = action.initialDocument
 			default:
 				return nil, errors.New("elasticsearchx: invalid bulk update mode")
 			}
-			if err := encoder.Encode(update); err != nil {
+			if err := encoder.Encode(&update); err != nil {
 				return nil, fmt.Errorf("elasticsearchx: encode bulk update: %w", err)
 			}
 		default:
@@ -228,38 +258,53 @@ func encodeBulk(actions []BulkAction) ([]byte, error) {
 	return body.Bytes(), nil
 }
 
-func decodeBulk(reader io.Reader, actions []BulkAction) (BulkResult, error) {
-	var payload struct {
-		Errors *bool `json:"errors"`
-		Items  []map[bulkKind]struct {
-			ID     string `json:"_id"`
-			Status int    `json:"status"`
-			Shards struct {
-				Failed int `json:"failed"`
-			} `json:"_shards"`
-			Error *struct {
-				Type   string `json:"type"`
-				Reason string `json:"reason"`
-			} `json:"error"`
-		} `json:"items"`
+type bulkItemResult struct {
+	ID     string `json:"_id"`
+	Status int    `json:"status"`
+	Shards struct {
+		Failed int `json:"failed"`
+	} `json:"_shards"`
+	Error *struct {
+		Type   string `json:"type"`
+		Reason string `json:"reason"`
+	} `json:"error"`
+}
+
+// 只接受与原动作匹配的非空结果，其他已知动作必须为空。
+func (item bulkItem[T]) match(kind bulkKind) *T {
+	switch {
+	case kind == bulkIndex && item.Create == nil && item.Update == nil && item.Delete == nil:
+		return item.Index
+	case kind == bulkCreate && item.Index == nil && item.Update == nil && item.Delete == nil:
+		return item.Create
+	case kind == bulkUpdate && item.Index == nil && item.Create == nil && item.Delete == nil:
+		return item.Update
+	case kind == bulkDelete && item.Index == nil && item.Create == nil && item.Update == nil:
+		return item.Delete
 	}
-	if err := jsonx.DecodeOne(reader, &payload); err != nil {
+	return nil
+}
+
+func decodeBulk(data []byte, actions []BulkAction) (BulkResult, error) {
+	var payload struct {
+		Errors *bool                      `json:"errors"`
+		Items  []bulkItem[bulkItemResult] `json:"items"`
+	}
+	payload.Items = make([]bulkItem[bulkItemResult], 0, len(actions))
+	if err := json.Unmarshal(data, &payload); err != nil {
 		return BulkResult{}, fmt.Errorf("elasticsearchx: decode bulk response: %w", err)
 	}
 	if payload.Errors == nil {
-		err := errors.New("elasticsearchx: bulk errors flag missing")
-		return BulkResult{}, err
+		return BulkResult{}, errors.New("elasticsearchx: bulk errors flag missing")
 	}
 	if len(payload.Items) != len(actions) {
-		err := errors.New("elasticsearchx: bulk item count mismatch")
-		return BulkResult{}, err
+		return BulkResult{}, errors.New("elasticsearchx: bulk item count mismatch")
 	}
 	result := BulkResult{}
 	for i, item := range payload.Items {
-		value, ok := item[actions[i].kind]
-		if !ok || value.Status == 0 {
-			err := errors.New("elasticsearchx: malformed bulk item")
-			return BulkResult{}, err
+		value := item.match(actions[i].kind)
+		if value == nil || value.Status < 100 || value.Status > 599 || value.Shards.Failed < 0 {
+			return BulkResult{}, errors.New("elasticsearchx: malformed bulk item")
 		}
 		succeeded := value.Status >= 200 && value.Status < 300
 		// delete 的 404 在无 error 时视为已完成，不依赖 result 的具体值。
@@ -269,9 +314,7 @@ func decodeBulk(reader io.Reader, actions []BulkAction) (BulkResult, error) {
 		if succeeded && value.Error == nil {
 			result.Succeeded++
 			// 主分片写入已完成，副本恢复由 ES 负责，不将副本异常视为动作失败。
-			if value.Shards.Failed > 0 {
-				result.FailedShards += value.Shards.Failed
-			}
+			result.FailedShards += value.Shards.Failed
 			continue
 		}
 		failure := BulkFailure{
@@ -288,12 +331,10 @@ func decodeBulk(reader io.Reader, actions []BulkAction) (BulkResult, error) {
 		result.Failures = append(result.Failures, failure)
 	}
 	if *payload.Errors != (len(result.Failures) > 0) {
-		err := errors.New("elasticsearchx: inconsistent bulk response")
-		return result, err
+		return BulkResult{}, errors.New("elasticsearchx: inconsistent bulk response")
 	}
 	if len(result.Failures) != 0 {
-		err := &BulkError{Failed: len(result.Failures)}
-		return result, err
+		return result, &BulkError{Failed: len(result.Failures)}
 	}
 	return result, nil
 }

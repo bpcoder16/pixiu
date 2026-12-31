@@ -6,13 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"unicode"
 	"unicode/utf8"
-
-	"github.com/bpcoder16/pixiu/jsonx"
 )
 
 // CreateIndexResult 是完整解析的创建响应；未确认不等于索引未创建，不应直接重试。
@@ -41,13 +38,13 @@ func (c *Client) CreateIndex(ctx context.Context, index string, definition any) 
 		name:  "create_index",
 		index: index,
 	}
-	err := c.jsonRequest(ctx, http.MethodPut, "", op, definition, func(reader io.Reader) error {
+	err := c.jsonRequest(ctx, http.MethodPut, "", op, definition, func(data []byte) error {
 		var payload struct {
 			Index              string `json:"index"`
 			Acknowledged       *bool  `json:"acknowledged"`
 			ShardsAcknowledged *bool  `json:"shards_acknowledged"`
 		}
-		if err := jsonx.DecodeOne(reader, &payload); err != nil {
+		if err := json.Unmarshal(data, &payload); err != nil {
 			return fmt.Errorf("elasticsearchx: decode create index response: %w", err)
 		}
 		if payload.Index != index || payload.Acknowledged == nil || payload.ShardsAcknowledged == nil {
@@ -76,11 +73,11 @@ func (c *Client) DeleteIndex(ctx context.Context, index string) error {
 		name:  "delete_index",
 		index: index,
 	}
-	return c.request(ctx, http.MethodDelete, "", op, nil, "", func(reader io.Reader) error {
+	return c.request(ctx, http.MethodDelete, "", op, nil, "", func(data []byte) error {
 		var payload struct {
 			Acknowledged *bool `json:"acknowledged"`
 		}
-		if err := jsonx.DecodeOne(reader, &payload); err != nil {
+		if err := json.Unmarshal(data, &payload); err != nil {
 			return fmt.Errorf("elasticsearchx: decode delete index response: %w", err)
 		}
 		if payload.Acknowledged == nil || !*payload.Acknowledged {
@@ -117,8 +114,8 @@ func (c *Client) Analyze(ctx context.Context, index, analyzer, text string) (Ana
 		name:  "analyze",
 		index: index,
 	}
-	err := c.jsonRequest(ctx, http.MethodPost, "_analyze", op, request, func(reader io.Reader) error {
-		if err := jsonx.DecodeOne(reader, &payload); err != nil {
+	err := c.jsonRequest(ctx, http.MethodPost, "_analyze", op, request, func(data []byte) error {
+		if err := json.Unmarshal(data, &payload); err != nil {
 			return fmt.Errorf("elasticsearchx: decode analyze response: %w", err)
 		}
 		tokens := bytes.TrimSpace(payload.Tokens)

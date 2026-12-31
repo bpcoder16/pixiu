@@ -1,7 +1,6 @@
 package elasticsearchx
 
 import (
-	"context"
 	"errors"
 	"net/http"
 	"time"
@@ -25,16 +24,10 @@ func (c *Client) resultLevel(err error, duration time.Duration) logit.Level {
 	return logit.InfoLevel
 }
 
-func (c *Client) detailsEnabled(ctx context.Context) bool {
-	if !c.logRequests || !c.logDetails {
-		return false
-	}
-	logger := logit.LoggerFromContext(ctx)
-	// 读取、解析或关闭响应仍可能失败，不能仅按预期成功级别决定是否采集正文。
-	return logger.Enabled(logit.InfoLevel) || logger.Enabled(logit.WarnLevel) || logger.Enabled(logit.ErrorLevel)
-}
-
 func (c *Client) logResult(req *http.Request, op operation, res *http.Response, err error, duration time.Duration, requestBody, responseBody []byte) {
+	if !c.logRequests {
+		return
+	}
 	ctx := req.Context()
 	level := c.resultLevel(err, duration)
 	failedShards := 0
@@ -45,7 +38,7 @@ func (c *Client) logResult(req *http.Request, op operation, res *http.Response, 
 	if failedShards > 0 && level == logit.InfoLevel {
 		level = logit.WarnLevel
 	}
-	if !c.logRequests || !logit.LoggerFromContext(ctx).Enabled(level) {
+	if !logit.LoggerFromContext(ctx).Enabled(level) {
 		return
 	}
 	status := 0
@@ -79,9 +72,10 @@ func (c *Client) logResult(req *http.Request, op operation, res *http.Response, 
 		"status":     status,
 		"error_type": errorType,
 	}
-	if op.bulk != nil && status >= 200 && status < 300 {
-		details["succeeded"] = op.bulk.Succeeded
-		details["failed"] = len(op.bulk.Failures)
+	// 空批次不发请求，两项计数都为零表示未取得可信的逐项结果。
+	if bulk := op.bulk; bulk != nil && (bulk.Succeeded > 0 || len(bulk.Failures) > 0) {
+		details["succeeded"] = bulk.Succeeded
+		details["failed"] = len(bulk.Failures)
 	}
 	if failedShards > 0 {
 		details["failed_shards"] = failedShards

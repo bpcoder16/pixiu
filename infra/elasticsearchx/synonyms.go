@@ -5,10 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-
-	"github.com/bpcoder16/pixiu/jsonx"
 )
 
 // ReloadDetail 是服务端报告的单个索引重载详情，空分析器数组不代表同义词已更新。
@@ -41,12 +38,12 @@ func (c *Client) ReloadSearchAnalyzers(ctx context.Context, index string) (Reloa
 		name:  "reload_search_analyzers",
 		index: index,
 	}
-	reloadErr := c.request(ctx, http.MethodPost, "_reload_search_analyzers", op, nil, "", func(reader io.Reader) error {
+	reloadErr := c.request(ctx, http.MethodPost, "_reload_search_analyzers", op, nil, "", func(data []byte) error {
 		var payload struct {
 			Shards        synonymShards  `json:"_shards"`
 			ReloadDetails []ReloadDetail `json:"reload_details"`
 		}
-		if err := jsonx.DecodeOne(reader, &payload); err != nil {
+		if err := json.Unmarshal(data, &payload); err != nil {
 			return fmt.Errorf("elasticsearchx: decode reload search analyzers response: %w", err)
 		}
 		shards, err := payload.Shards.info()
@@ -77,11 +74,11 @@ func (c *Client) ReloadSearchAnalyzers(ctx context.Context, index string) (Reloa
 		return result, errors.Join(reloadErr, err)
 	}
 	op.name = "clear_request_cache"
-	cacheErr := c.request(ctx, http.MethodPost, "_cache/clear?request=true", op, nil, "", func(reader io.Reader) error {
+	cacheErr := c.request(ctx, http.MethodPost, "_cache/clear?request=true", op, nil, "", func(data []byte) error {
 		var payload struct {
 			Shards synonymShards `json:"_shards"`
 		}
-		if err := jsonx.DecodeOne(reader, &payload); err != nil {
+		if err := json.Unmarshal(data, &payload); err != nil {
 			return fmt.Errorf("elasticsearchx: decode clear request cache response: %w", err)
 		}
 		shards, err := payload.Shards.info()

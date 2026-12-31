@@ -163,6 +163,21 @@ func TestRequestsWithoutHTTPDoNotRecordDuration(t *testing.T) {
 	if _, err := client.Count(ctx, "products", make(chan int)); err == nil {
 		t.Fatal("普通请求未拒绝无法编码的请求体")
 	}
+	if err := client.Delete(ctx, "products", ""); err == nil {
+		t.Fatal("Delete 未拒绝空 ID")
+	}
+	if err := client.Delete(ctx, "invalid/index", "1"); err == nil {
+		t.Fatal("Delete 未拒绝无效索引")
+	}
+	if err := client.Update(ctx, "products", "", map[string]int{"stock": 8}); err == nil {
+		t.Fatal("Update 未拒绝空 ID")
+	}
+	if err := client.Update(ctx, "products", "1", nil); err == nil {
+		t.Fatal("Update 未拒绝空补丁")
+	}
+	if err := client.Update(ctx, "products", "1", make(chan int)); err == nil {
+		t.Fatal("Update 未拒绝无法编码的补丁")
+	}
 	if _, err := client.Bulk(ctx, "products", nil); err != nil {
 		t.Fatalf("空批次未直接返回: %v", err)
 	}
@@ -332,6 +347,13 @@ func TestBulkDetailsAndDurationAreRecordedOnce(t *testing.T) {
 		{name: "成功", status: 200, response: `{"errors":false,"items":[{"index":{"_id":"1","status":201}}]}` + "\n", level: "INFO"},
 		{name: "逐项失败", status: 200, response: `{"errors":true,"items":[{"index":{"_id":"1","status":429,"error":{"type":"rejected"}}}]}`, level: "ERROR", wantErr: true},
 		{name: "畸形响应", status: 200, response: `{"errors":false,"items":[]}`, level: "ERROR", wantErr: true},
+		{
+			name:     "矛盾响应",
+			status:   200,
+			response: `{"errors":true,"items":[{"index":{"status":201,"_shards":{"failed":1}}}]}`,
+			level:    "ERROR",
+			wantErr:  true,
+		},
 		{name: "HTTP 失败", status: 503, response: `{"error":{"type":"unavailable"}}`, level: "ERROR", wantErr: true},
 		{name: "HTTP 4xx", status: 429, response: `{"error":{"type":"rejected"}}`, level: "WARN", wantErr: true},
 		{name: "传输失败", level: "ERROR", wantErr: true, err: transportErr},
@@ -355,7 +377,7 @@ func TestBulkDetailsAndDurationAreRecordedOnce(t *testing.T) {
 			}, OptLogRequests(true), OptLogDetails(true))
 			buf.Reset()
 			ctx := logit.WithStart(context.Background())
-			_, err := client.Bulk(ctx, "products", []BulkAction{NewBulkIndex("1", map[string]any{"name": "first"})})
+			result, err := client.Bulk(ctx, "products", []BulkAction{NewBulkIndex("1", map[string]any{"name": "first"})})
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("Bulk 返回错误: %v", err)
 			}
@@ -373,6 +395,18 @@ func TestBulkDetailsAndDurationAreRecordedOnce(t *testing.T) {
 			}
 			if details["request_body"] != requestBody || details["response_body"] != tt.response || details["response_proto"] != proto || details["response_status_text"] != http.StatusText(tt.status) {
 				t.Fatalf("Bulk 详情丢失: %v", details)
+			}
+			var bulkErr *BulkError
+			if err == nil || errors.As(err, &bulkErr) {
+				if details["succeeded"] != float64(result.Succeeded) || details["failed"] != float64(len(result.Failures)) {
+					t.Fatalf("有效结果的逐项统计错误: %v", details)
+				}
+			} else {
+				for _, key := range []string{"succeeded", "failed", "failed_shards"} {
+					if _, ok := details[key]; ok {
+						t.Fatalf("未取得有效结果时不应记录 %s: %v", key, details)
+					}
+				}
 			}
 			buf.Reset()
 			logit.InfoDuration(ctx, "done")
@@ -436,6 +470,38 @@ func TestTransportErrorLogsAfterCleanup(t *testing.T) {
 				t.Fatalf("传输失败未记录耗时: %v", records)
 			}
 		})
+	}
+}
+
+// 在关闭响应时切换级别，确定性地覆盖请求执行期间放开日志过滤的情形。
+type enableInfoOnCloseBody struct{ io.Reader }
+
+func (enableInfoOnCloseBody) Close() error {
+	return logit.SetMinLevel(logit.Default(), logit.InfoLevel)
+}
+
+func TestLogDetailsUseFinalLevelAfterClose(t *testing.T) {
+	buf := captureElasticsearchLogs(t)
+	if err := logit.SetMinLevel(logit.Default(), logit.FatalLevel); err != nil {
+		t.Fatal(err)
+	}
+	const response = `{"count":7}`
+	client := newLoggingTestClient(t, func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: 200,
+			Body:       enableInfoOnCloseBody{strings.NewReader(response)},
+		}, nil
+	}, OptLogRequests(true), OptLogDetails(true))
+	if count, err := client.Count(context.Background(), "products", map[string]any{}); err != nil || count != 7 {
+		t.Fatalf("调整日志级别影响了业务结果: count=%d err=%v", count, err)
+	}
+	records := readLogRecords(t, buf)
+	if len(records) != 1 || records[0]["level"] != "INFO" {
+		t.Fatalf("未按关闭后的级别输出一条结果日志: %v", records)
+	}
+	details := records[0][logit.DownstreamDetailsKey].(map[string]any)
+	if details["request_body"] != "{}" || details["response_body"] != response {
+		t.Fatalf("最终输出的日志缺少请求或响应正文: %v", details)
 	}
 }
 

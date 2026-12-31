@@ -4,9 +4,9 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -14,8 +14,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/bpcoder16/pixiu/jsonx"
 )
 
 // Config 配置一个可复用的 Elasticsearch 连接。
@@ -58,9 +56,8 @@ func OptLogRequests(enabled bool) Option {
 	return func(c *Client) { c.logRequests = enabled }
 }
 
-// OptLogDetails 控制是否采集请求体和响应详情，默认关闭；需同时开启请求日志开关，
-// 且 ctx 选中的 Logger 至少启用 Info、Warn、Error 之一才采集，最终仍按实际级别过滤。
-// 所有操作在解析和收尾完成后输出日志，响应体只包含实际读取的内容。
+// OptLogDetails 控制是否在请求结果日志中输出请求体和响应详情，默认关闭。
+// 需同时开启 OptLogRequests，且响应关闭后最终日志级别可见。正文未经脱敏。
 func OptLogDetails(enabled bool) Option {
 	return func(c *Client) { c.logDetails = enabled }
 }
@@ -218,19 +215,23 @@ func (c *Client) verify(ctx context.Context, major int) (resultErr error) {
 			resultErr = errors.Join(resultErr, fmt.Errorf("elasticsearchx: close startup response: %w", err))
 		}
 	}()
+	data, err := readLimitedResponse(res.Body)
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return fmt.Errorf("elasticsearchx: startup check: HTTP %d", res.StatusCode)
+		return errors.Join(fmt.Errorf("elasticsearchx: startup check: HTTP %d", res.StatusCode), err)
+	}
+	if err != nil {
+		return fmt.Errorf("elasticsearchx: read startup response: %w", err)
 	}
 	var info struct {
 		Version struct {
 			Number string `json:"number"`
 		} `json:"version"`
 	}
-	if err := jsonx.DecodeOne(io.LimitReader(res.Body, 64<<10), &info); err != nil {
+	if err = json.Unmarshal(data, &info); err != nil {
 		return fmt.Errorf("elasticsearchx: decode startup check: %w", err)
 	}
 	var found int
-	if _, err := fmt.Sscanf(info.Version.Number, "%d.", &found); err != nil || found != major {
+	if _, err = fmt.Sscanf(info.Version.Number, "%d.", &found); err != nil || found != major {
 		return versionError(major, info.Version.Number)
 	}
 	return nil

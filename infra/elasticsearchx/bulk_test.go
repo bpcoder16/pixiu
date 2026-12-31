@@ -43,6 +43,30 @@ func TestBulkOfficialActionsUseNDJSON(t *testing.T) {
 	}
 }
 
+func TestBulkMixedActionsKeepOptionsLocal(t *testing.T) {
+	doc := map[string]int{"v": 1}
+	body, err := encodeBulk([]BulkAction{
+		NewBulkIndex("a\"\nb", doc).WithExternalVersion(0, VersionExternal),
+		NewBulkDelete("2"),
+		NewBulkUpsert("3", doc),
+		NewBulkUpsertWithInitial("4", doc, map[string]int{"v": 2}),
+		NewBulkUpdate("5", doc),
+	})
+	const want = `{"index":{"_id":"a\"\nb","version":0,"version_type":"external"}}
+{"v":1}
+{"delete":{"_id":"2"}}
+{"update":{"_id":"3"}}
+{"doc":{"v":1},"doc_as_upsert":true}
+{"update":{"_id":"4"}}
+{"doc":{"v":1},"upsert":{"v":2}}
+{"update":{"_id":"5"}}
+{"doc":{"v":1}}
+`
+	if err != nil || string(body) != want {
+		t.Fatalf("混合批次的版本、更新选项或行边界错误: body=%q err=%v", body, err)
+	}
+}
+
 func TestBulkFailuresPreservePositionWithDuplicateIDs(t *testing.T) {
 	for _, failedPosition := range []int{0, 1} {
 		t.Run(fmt.Sprint(failedPosition), func(t *testing.T) {
@@ -126,6 +150,51 @@ func TestBulkReplicaFailuresDoNotFailWrite(t *testing.T) {
 	}
 }
 
+func TestBulkRejectsMalformedItem(t *testing.T) {
+	actions := []BulkAction{NewBulkDelete("1"), NewBulkIndex("2", map[string]int{"v": 1})}
+	for _, tt := range []struct {
+		name string
+		item string
+	}{
+		{"未知动作", `{"unknown":{"status":429}}`},
+		{"动作错位", `{"delete":{"status":429}}`},
+		{"目标为空", `{"index":null}`},
+		{"多个动作", `{"index":{"status":429},"create":{"status":201}}`},
+		{"状态过小", `{"index":{"status":99}}`},
+		{"状态过大", `{"index":{"status":600}}`},
+		{"分片失败数为负", `{"index":{"status":429,"_shards":{"failed":-1}}}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// 第一项已经成功，后续项无效时不能保留任何统计。
+			data := `{"errors":true,"items":[{"delete":{"status":200,"_shards":{"failed":1}}},` + tt.item + `]}`
+			result, err := decodeBulk([]byte(data), actions)
+			var bulkErr *BulkError
+			if err == nil || errors.As(err, &bulkErr) || result.Succeeded != 0 || result.Failures != nil || result.FailedShards != 0 {
+				t.Fatalf("无效响应不应返回逐项结果: result=%+v err=%v", result, err)
+			}
+		})
+	}
+}
+
+func TestBulkStatusBoundsAndExtensions(t *testing.T) {
+	data := []byte(`{"errors":true,"items":[
+		{"delete":{"status":404},"index":null,"extension":{}},
+		{"delete":{"status":100}},
+		{"delete":{"status":599,"_shards":{"failed":1}}},
+		{"delete":{"status":200,"error":{"type":"failure"}}}
+	]}`)
+	result, err := decodeBulk(data, []BulkAction{
+		NewBulkDelete("1"),
+		NewBulkDelete("2"),
+		NewBulkDelete("3"),
+		NewBulkDelete("4"),
+	})
+	var bulkErr *BulkError
+	if !errors.As(err, &bulkErr) || bulkErr.Failed != 3 || result.Succeeded != 1 || len(result.Failures) != 3 || result.FailedShards != 0 {
+		t.Fatalf("合法边界或扩展字段影响结果: result=%+v err=%v", result, err)
+	}
+}
+
 func TestBulkRejectsInconsistentErrorsFlag(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
@@ -144,11 +213,14 @@ func TestBulkRejectsInconsistentErrorsFlag(t *testing.T) {
 			c := newLoggingTestClient(t, func(req *http.Request) (*http.Response, error) {
 				return jsonResponse(req, http.StatusOK, tt.response), nil
 			})
-			_, err := c.Bulk(context.Background(), "products", []BulkAction{
+			result, err := c.Bulk(context.Background(), "products", []BulkAction{
 				NewBulkIndex("1", map[string]int{"value": 1}),
 			})
 			if err == nil || !strings.Contains(err.Error(), "inconsistent bulk response") {
 				t.Fatalf("矛盾的顶层标记未被拒绝: err=%v", err)
+			}
+			if result.Succeeded != 0 || result.Failures != nil || result.FailedShards != 0 {
+				t.Fatalf("矛盾响应不应保留逐项结果: %+v", result)
 			}
 		})
 	}

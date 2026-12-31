@@ -19,10 +19,12 @@
 // v8/v9 的 SDK 后台恢复任务由 Close 收尾；v7 没有对应关闭接口，
 // 已安排的恢复定时器仍会触发，但仅更新连接状态，不主动发起探测请求。
 // 请求结果日志默认关闭，OptLogRequests(true) 显式开启；OptLogDetails 默认关闭详情日志。
-// 两个开关均开启且 ctx 选中的 Logger 至少启用 Info、Warn、Error 之一时才复制响应正文。
-// 未配置 logit 或这些级别均关闭时跳过日志正文采集，业务读取和解析保持不变。
+// 详情复用业务读取的正文，日志开关和级别过滤不影响响应读取和解析。
 // 启动验活不输出请求结果日志或登记下游耗时，失败时仍返回错误。
-// JSON 响应只解析首个值，忽略后续内容且不额外确认 EOF；已观察到的读取错误仍返回。
+// 需要解码的响应只接受一个完整 JSON 值及前后空白。读到 EOF 后用 encoding/json 解码，
+// 读取失败时不采信已读结果。启动验活和业务请求的非 2xx 响应体上限为 64 KiB，超限返回错误。
+// 业务请求的 2xx 响应会完整读入内存。调用方应设置请求期限，控制单篇文档大小、查询返回规模和 Bulk 批量。
+// 使用已成功创建的客户端，传入有效索引名。Config.Name 会进入日志和耗时字段，宜使用稳定的实例名称。
 //
 // Search 返回扁平结果，Total 为 nil 表示未统计总数；非 nil 时 Relation 为 eq 表示
 // 准确数量，gte 表示下限。
@@ -32,7 +34,13 @@
 // Count 无法携带分片状态，分片失败时返回零值及错误，避免接受部分计数。
 // Search 拒绝非数组的 hits.hits；Get 要求成功响应含 found: true，存在的 _source 必须为对象。
 // 文档存在但索引禁用 _source 时，Get 返回 (nil, nil)；文档 404 仍返回 ErrNotFound。
-// Index 校验成功响应，仅副本失败时仍返回成功，不应据此重试；副本恢复由 ES 负责。
+// Index 整篇写入，Update 仅更新已有文档并要求索引启用 _source，无变化也视为成功。
+// Index、Update、Delete 均支持可写别名，要求显式文档 ID。
+// 单文档操作和 Bulk 均不提供独立的 routing 参数，调用方须确保读写使用相同的路由。
+// 写别名滚动到新索引后，更新或删除历史文档应指定文档实际所在的索引。
+// Delete 返回 nil 只表示目标索引和路由下的文档已删除或不存在。
+// 索引缺失、未确认的 404、更新文档缺失或版本冲突均保留 *HTTPError。
+// 单文档写入仅副本失败时仍返回成功，不应据此重试；副本恢复由 ES 负责。
 // 开启请求日志时记 Warn 和 failed_shards；Body 关闭等独立错误仍正常返回并记 Error。
 // 未分配副本不算失败，ingest pipeline 丢弃文档产生的 noop 仍按成功处理。
 // 使用 terminate_after 时可检查 TerminatedEarly，未返回标记时为 nil。
@@ -102,7 +110,7 @@
 //	    IdleConnTimeout:     90 * time.Second,                             // 可选：空闲连接保留时间
 //	},
 //	    elasticsearchx.OptLogRequests(true), // 可选：显式开启请求结果日志
-//	    elasticsearchx.OptLogDetails(true), // 可选：采集请求体和必要响应信息
+//	    elasticsearchx.OptLogDetails(true), // 可选：记录请求体和响应详情
 //	)
 //	if err != nil {
 //	    return err
@@ -130,6 +138,15 @@
 //	_ = result.Aggregations
 //	return nil
 //
+// Update 接收补丁本身，客户端自动包装为 doc，不提供脚本、自动插入或冲突重试。
+// 文档和补丁应编码为 JSON 对象，不能传入带类型的 nil，调用完成前不要修改。
+// 以下分别更新商品库存、删除指定商品，client 为已创建的客户端。
+//
+//	if err := client.Update(ctx, "products", "1", map[string]int{"stock": 0}); err != nil {
+//	    return err
+//	}
+//	return client.Delete(ctx, "products", "2")
+//
 // Bulk 支持 index、create、update、delete，可在同一索引的一次请求内混用。
 // 所有动作均通过构造函数创建并要求显式 ID；零值 BulkAction 不可用。
 // NewBulkIndex 新增或整篇覆盖，NewBulkCreate 仅新增（ID 已存在时失败），
@@ -140,7 +157,8 @@
 // BulkAction 的字段均为内部实现；三个 update 构造函数均编码为官方 update 动作。
 // 构造函数只组装动作，必要参数在 Bulk 发送前校验；缺少初始文档不会退化为普通更新。
 // index/delete 可调用 WithExternalVersion 设置外部版本，该方法返回动作副本，原动作不变；
-// 文档不做深拷贝，create/update 不接受外部版本。
+// create/update 不接受外部版本。文档、补丁和初始文档应编码为 JSON 对象，不能传入带类型的 nil。
+// 动作引用的文档不做深拷贝，Bulk 返回前不要修改批次及其中的文档。
 // 例如，client 为已创建的客户端：
 //
 //	result, err := client.Bulk(ctx, "products", []elasticsearchx.BulkAction{
@@ -180,6 +198,9 @@
 //
 // Succeeded 表示成功完成的动作数，也包含 delete 返回 404 且无 error 的情况，不依赖 result 字段。
 // 动作失败返回 BulkError，并保留 result.Failures；仅副本失败不影响成功数或返回错误。
+// 每项必须按位置匹配唯一的非空已知动作，status 为 100～599，_shards.failed 不能为负。
+// 逐项结果无效或与顶层 errors 矛盾时返回零值和响应错误，不能据此推断写入结果或整批重试。
+// 日志仅在取得有效结果时记录 succeeded 和 failed。此后关闭响应体失败仍保留结果和统计。
 // failure.Position 是原始批次中从 0 开始的下标，可通过 actions[failure.Position] 定位原动作。
 // result.FailedShards 按成功动作累加副本失败数，不对物理分片去重，仅用于观测，不应据此重试。
 // 开启请求日志时，副本异常记 Warn 和 failed_shards；若还有动作或关闭错误则仍记 Error。
@@ -239,15 +260,18 @@
 //
 // OptLogRequests(true) 开启请求结果日志，OptLogRequests(false) 关闭结果及详情日志。
 // 单独设置 OptLogDetails(true) 不会开启请求结果日志。
-// 详情采集只由这两个开关决定，日志级别在最终输出时判断。
+// 两个开关均开启时，响应关闭后按最终日志级别判断是否输出详情。
+// 仅在输出详情时将已编码的请求体和已读取的响应体转为字符串。
 // 详情仅增加 request_body、response_proto、response_body、response_status_text，
-// 不记录 Header；Body 不主动脱敏或截断。请求详情复用已编码的请求体，
-// 响应详情随操作解析采集；解析失败时可能只包含已读取部分。
+// 不记录 Header，正文不主动脱敏。读取失败时仅记录已读部分，超限的错误体仅记录前 64 KiB。
 // Client 仅公开封装好的基础操作，不直接接入官方 esapi；
 // 各操作在完成解析和 Body 关闭后，按最终结果统一输出一次日志。
-// 成功及文档不存在为 Info，慢操作和 HTTP 4xx 为 Warn；
-// 网络、HTTP 5xx、解析、收尾及 Search 部分结果错误为 Error。error_type 保留服务端错误类型，
-// 其余情况使用 document_not_found、bulk_error、partial_search_error、transport_error 或 response_error。
+// 成功以及 Get、Delete 确认文档不存在时通常记 Info，慢调用或副本失败记 Warn。
+// 确认文档不存在时保留 status=404，Get 的 error_type 为 document_not_found，Delete 为空。
+// 其他 HTTP 4xx（包括 Update 的文档缺失与版本冲突）记 Warn。HTTP 错误保留服务端类型，缺失时用 http_error。
+// 网络、HTTP 5xx、解析、收尾、Bulk 逐项失败及 Search 部分结果错误记 Error。
+// Bulk 逐项失败和 Search 部分结果错误分别标记为 bulk_error、partial_search_error。
+// 传输错误标记为 transport_error，其余响应处理错误标记为 response_error。
 // ctx 已调用 logit.WithStart 时，每次实际业务请求还记录 elasticsearch_<Name>_<序号>
 // 下游耗时，独立于日志开关和级别过滤；业务可调用 logit.InfoDuration 汇总，
 // 例如 Name 为 catalog 时输出 elasticsearch_catalog_1_duration_ms。

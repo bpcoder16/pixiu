@@ -2,6 +2,7 @@ package textsearch
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -34,9 +35,13 @@ func QueryExpanded(field, text string) (map[string]any, error) {
 }
 
 func query(field, text string, expanded bool) (map[string]any, error) {
-	if field == "" || !utf8.ValidString(field) || strings.ContainsAny(field, "*?") ||
-		strings.ContainsFunc(field, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+	if field == "" || !utf8.ValidString(field) {
 		return nil, ErrInvalidField
+	}
+	for _, r := range field {
+		if r == '*' || r == '?' || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return nil, ErrInvalidField
+		}
 	}
 	if !utf8.ValidString(text) {
 		return nil, ErrInvalidUTF8
@@ -50,10 +55,17 @@ func query(field, text string, expanded bool) (map[string]any, error) {
 
 func textQuery(field, text string, expanded bool) map[string]any {
 	whole := singleQuery(field, text)
-	segments := splitSegments(text)
-	// 仅原输入为单片段或超出分段预算时省略分段路径；重复片段去重后仍须参与召回。
-	if len(segments) == 0 || (len(segments) == 1 && segments[0] == text) {
-		return whole
+	// 片段数有上限，直接在有序切片中去重，省去临时 map。
+	segments := make([]string, 0, maxSegments)
+	for part := range strings.FieldsSeq(text) {
+		if slices.Contains(segments, part) {
+			continue
+		}
+		// 只有原文为单段或超过预算时才省略分段路径，重复词仍保留分段召回。
+		if part == text || len(segments) == maxSegments {
+			return whole
+		}
+		segments = append(segments, part)
 	}
 	var blocks []string
 	if expanded {
@@ -132,12 +144,14 @@ func hasSymbol(text string) bool {
 
 func singleQuery(field, text string) map[string]any {
 	count := utf8.RuneCountInString(text)
-	containsField := field + ".contains"
+	suffix := ".contains"
 	if count < 3 {
-		containsField = field + ".contains_unigram"
+		suffix = ".contains_unigram"
 	}
-	contains := map[string]any{"match_phrase": map[string]any{containsField: map[string]any{
-		"query": text,
+	// 全文和包含分支共用一次 string 到 any 的转换。
+	value := any(text)
+	contains := map[string]any{"match_phrase": map[string]any{field + suffix: map[string]any{
+		"query": value,
 		"slop":  0,
 	}}}
 	// 单字符不依赖分词；含标点、符号时禁止全文分支忽略这些字符后扩大召回。
@@ -147,28 +161,11 @@ func singleQuery(field, text string) map[string]any {
 	return map[string]any{"bool": map[string]any{
 		"should": []any{
 			map[string]any{"match": map[string]any{field: map[string]any{
-				"query":    text,
+				"query":    value,
 				"operator": "and",
 			}}},
 			contains,
 		},
 		"minimum_should_match": 1,
 	}}
-}
-
-func splitSegments(text string) []string {
-	var segments []string
-	seen := make(map[string]bool)
-	for part := range strings.FieldsSeq(text) {
-		if seen[part] {
-			continue
-		}
-		if len(segments) == maxSegments {
-			// 超出时仅保留完整输入的整句查询，不截断或丢弃后续关键词。
-			return nil
-		}
-		seen[part] = true
-		segments = append(segments, part)
-	}
-	return segments
 }

@@ -6,11 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
-
-	"github.com/bpcoder16/pixiu/jsonx"
 )
 
 // ErrNotFound 表示 Get 查询的文档不存在。
@@ -66,10 +63,9 @@ type ShardsInfo struct {
 // 超时或分片失败时与 PartialSearchError 一起返回，调用方按业务要求处理部分结果。
 // 提前终止本身不产生 PartialSearchError，调用方按需检查 TerminatedEarly。
 type SearchResult struct {
-	Total        *Total // 未统计总数时为 nil，与零命中区分。
-	Hits         json.RawMessage
-	Aggregations json.RawMessage
-	// Took int64 // 服务端耗时，单位毫秒。
+	Total           *Total // 未统计总数时为 nil，与零命中区分。
+	Hits            json.RawMessage
+	Aggregations    json.RawMessage
 	TimedOut        bool
 	Shards          ShardsInfo
 	TerminatedEarly *bool // 服务端未返回提前终止标记时为 nil。
@@ -87,22 +83,21 @@ func (c *Client) Search(ctx context.Context, index string, dsl any) (SearchResul
 			Total *Total          `json:"total"`
 			Hits  json.RawMessage `json:"hits"`
 		} `json:"hits"`
-		Aggregations json.RawMessage `json:"aggregations"`
-		// Took int64 `json:"took"`
-		TimedOut        bool       `json:"timed_out"`
-		Shards          ShardsInfo `json:"_shards"`
-		TerminatedEarly *bool      `json:"terminated_early"`
+		Aggregations    json.RawMessage `json:"aggregations"`
+		TimedOut        bool            `json:"timed_out"`
+		Shards          ShardsInfo      `json:"_shards"`
+		TerminatedEarly *bool           `json:"terminated_early"`
 	}
 	var partialErr *PartialSearchError
 	op := operation{
 		name:  "search",
 		index: index,
 	}
-	err := c.jsonRequest(ctx, http.MethodPost, "_search", op, dsl, func(reader io.Reader) error {
-		if err := jsonx.DecodeOne(reader, &payload); err != nil {
+	err := c.jsonRequest(ctx, http.MethodPost, "_search", op, dsl, func(data []byte) error {
+		if err := json.Unmarshal(data, &payload); err != nil {
 			return fmt.Errorf("elasticsearchx: decode search response: %w", err)
 		}
-		// DecodeOne 已确认 JSON 语法完整；检查类型而不重新解码或丢失整数精度。
+		// 只检查已解码的原始值类型，避免重复解码或丢失整数精度。
 		hits := bytes.TrimSpace(payload.Hits.Hits)
 		if len(hits) == 0 || hits[0] != '[' {
 			return errors.New("elasticsearchx: missing or invalid search hits array")
@@ -121,10 +116,9 @@ func (c *Client) Search(ctx context.Context, index string, dsl any) (SearchResul
 		return SearchResult{}, err
 	}
 	return SearchResult{
-		Total:        payload.Hits.Total,
-		Hits:         payload.Hits.Hits,
-		Aggregations: payload.Aggregations,
-		// Took: payload.Took,
+		Total:           payload.Hits.Total,
+		Hits:            payload.Hits.Hits,
+		Aggregations:    payload.Aggregations,
 		TimedOut:        payload.TimedOut,
 		Shards:          payload.Shards,
 		TerminatedEarly: payload.TerminatedEarly,
@@ -144,8 +138,8 @@ func (c *Client) Count(ctx context.Context, index string, dsl any) (int64, error
 		name:  "count",
 		index: index,
 	}
-	err := c.jsonRequest(ctx, http.MethodPost, "_count", op, dsl, func(reader io.Reader) error {
-		if err := jsonx.DecodeOne(reader, &payload); err != nil {
+	err := c.jsonRequest(ctx, http.MethodPost, "_count", op, dsl, func(data []byte) error {
+		if err := json.Unmarshal(data, &payload); err != nil {
 			return fmt.Errorf("elasticsearchx: decode count response: %w", err)
 		}
 		if payload.Count == nil {
@@ -176,8 +170,8 @@ func (c *Client) Get(ctx context.Context, index, id string) (json.RawMessage, er
 		name:  "get",
 		index: index,
 	}
-	err := c.request(ctx, http.MethodGet, "_doc/"+url.PathEscape(id), op, nil, "", func(reader io.Reader) error {
-		if err := jsonx.DecodeOne(reader, &payload); err != nil {
+	err := c.request(ctx, http.MethodGet, "_doc/"+url.PathEscape(id), op, nil, "", func(data []byte) error {
+		if err := json.Unmarshal(data, &payload); err != nil {
 			return fmt.Errorf("elasticsearchx: decode get response: %w", err)
 		}
 		if payload.Found == nil || !*payload.Found {
@@ -202,35 +196,85 @@ func (c *Client) Index(ctx context.Context, index, id string, document any) erro
 	if id == "" || document == nil {
 		return errors.New("elasticsearchx: empty document ID or content")
 	}
-	var payload struct {
-		Result string `json:"result"`
-		Shards struct {
-			Total      *int `json:"total"`
-			Successful *int `json:"successful"`
-			Failed     *int `json:"failed"`
-		} `json:"_shards"`
-	}
 	var failedShards int
 	op := operation{
 		name:         "index",
 		index:        index,
 		failedShards: &failedShards,
 	}
-	return c.jsonRequest(ctx, http.MethodPut, "_doc/"+url.PathEscape(id), op, document, func(reader io.Reader) error {
-		if err := jsonx.DecodeOne(reader, &payload); err != nil {
-			return fmt.Errorf("elasticsearchx: decode index response: %w", err)
+	return c.jsonRequest(ctx, http.MethodPut, "_doc/"+url.PathEscape(id), op, document, op.decodeWrite)
+}
+
+// Delete 按 ID 删除文档。确认文档已不存在时返回 nil，索引缺失仍返回 *HTTPError。
+func (c *Client) Delete(ctx context.Context, index, id string) error {
+	if id == "" {
+		return errors.New("elasticsearchx: empty document ID")
+	}
+	var failedShards int
+	op := operation{
+		name:         "delete",
+		index:        index,
+		failedShards: &failedShards,
+	}
+	return c.request(ctx, http.MethodDelete, "_doc/"+url.PathEscape(id), op, nil, "", op.decodeWrite)
+}
+
+// Update 按 ID 部分更新已有文档，内容无变化也视为成功。索引须启用 _source。
+// patch 应编码为 JSON 对象。文档缺失或版本冲突返回 *HTTPError，不自动插入或重试。
+func (c *Client) Update(ctx context.Context, index, id string, patch any) error {
+	if id == "" || patch == nil {
+		return errors.New("elasticsearchx: empty document ID or patch")
+	}
+	var failedShards int
+	op := operation{
+		name:         "update",
+		index:        index,
+		failedShards: &failedShards,
+	}
+	body := struct {
+		Doc any `json:"doc"`
+	}{Doc: patch}
+	return c.jsonRequest(ctx, http.MethodPost, "_update/"+url.PathEscape(id), op, &body, op.decodeWrite)
+}
+
+type writeResponse struct {
+	Result string `json:"result"`
+	Shards struct {
+		Total      *int `json:"total"`
+		Successful *int `json:"successful"`
+		Failed     *int `json:"failed"`
+	} `json:"_shards"`
+}
+
+func (op operation) decodeWrite(data []byte) error {
+	var payload writeResponse
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return fmt.Errorf("elasticsearchx: decode %s response: %w", op.name, err)
+	}
+	// Index 保留非空结果，包括 ingest pipeline 丢弃文档时的 noop。
+	switch op.name {
+	case "delete":
+		if payload.Result != "deleted" {
+			return errors.New("elasticsearchx: invalid delete result")
 		}
-		if payload.Result == "" || payload.Shards.Total == nil || payload.Shards.Successful == nil || payload.Shards.Failed == nil {
-			return errors.New("elasticsearchx: incomplete index response")
+	case "update":
+		if payload.Result != "updated" && payload.Result != "noop" {
+			return errors.New("elasticsearchx: invalid update result")
 		}
-		total, successful, failed := *payload.Shards.Total, *payload.Shards.Successful, *payload.Shards.Failed
-		// 未分配副本不计为失败，pipeline 丢弃文档也可能返回零分片。
-		// 使用减法检查上界，避免不可信计数相加溢出。
-		if total < 0 || successful < 0 || failed < 0 || successful > total || failed > total-successful {
-			return errors.New("elasticsearchx: invalid index shard counts")
-		}
-		// 成功响应中的副本失败只用于观测，不改变主分片写入成功的结果。
-		failedShards = failed
-		return nil
-	})
+	}
+	return op.checkWriteShards(payload)
+}
+
+func (op operation) checkWriteShards(payload writeResponse) error {
+	if payload.Result == "" || payload.Shards.Total == nil || payload.Shards.Successful == nil || payload.Shards.Failed == nil {
+		return fmt.Errorf("elasticsearchx: incomplete %s response", op.name)
+	}
+	total, successful, failed := *payload.Shards.Total, *payload.Shards.Successful, *payload.Shards.Failed
+	// 未分配副本不计为失败，noop 允许零分片。用减法检查上界，避免计数相加溢出。
+	if total < 0 || successful < 0 || failed < 0 || successful > total || failed > total-successful {
+		return fmt.Errorf("elasticsearchx: invalid %s shard counts", op.name)
+	}
+	// 副本失败只用于观测，不改变主分片写入成功的结果。
+	*op.failedShards = failed
+	return nil
 }
