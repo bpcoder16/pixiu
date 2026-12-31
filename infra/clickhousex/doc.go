@@ -1,7 +1,7 @@
 // Package clickhousex 提供基于 GORM 的 ClickHouse 多节点连接池和统一查询日志。
 //
 // 创建入口只接收 Config，客户端由应用通过 Close 或 CloseAll 显式关闭。
-// 各节点共用 InitTimeout 初始化预算，默认 10 秒。实际操作由请求 context 控制。
+// 各节点共用 InitTimeout 初始化预算，默认 10 秒。业务操作应通过请求 context 设置期限。
 // 应用启动时创建客户端，查询时传入请求 context；以下示例需导入
 // github.com/ClickHouse/clickhouse-go/v2 和
 // github.com/bpcoder16/pixiu/infra/clickhousex：
@@ -30,7 +30,8 @@
 // 一个客户端共用一个连接池。驱动新建连接时默认轮换起始节点，建连失败后可在剩余
 // 时间内尝试其他地址。当前驱动在进程内共享建连序号，单个客户端不保证严格轮询。
 // 连接池会复用连接，副本异步复制可能导致写后读取存在延迟。
-// 建连后的 Ping 或 SQL 仍可能失败。模块不额外重放请求。
+// 建连后的 Ping 或 SQL 仍可能失败。模块不额外重试，但 database/sql 遇到坏连接时
+// 可能重试事务外的 Exec 或查询。非幂等写入需考虑重复执行的风险。
 //
 // session_timezone 控制所有节点上查询使用的会话时区。
 // 时间列需要固定时区时，应在表结构中声明 DateTime('UTC') 或 DateTime64(3, 'UTC')。
@@ -61,12 +62,15 @@
 //	// 停止使用命名客户端的任务后，统一关闭连接池，最后关闭日志。
 //	return stack.Close()
 //
+// DryRun 下的 Create 返回 gorm.ErrDryRunModeUnsupported，不发送 INSERT。查询仍可使用 DryRun。
+//
 // Create 依赖默认事务的 Commit 发送批次，不要设置 SkipDefaultTransaction=true。
 // 提交错误由 Create.Error 返回；此机制不提供 MySQL 式的多语句回滚保证。
 //
-// 单条或单批写入使用 client.DB(ctx).Create(&rows)。当前 ClickHouse 驱动在同一事务中
-// 只保留最后一次 Prepare 的发送操作。直接用 GORM 的 CreateInBatches、Session.CreateBatchSize
-// 拆批，或在同一事务内多次 Create，可能返回成功却只写入最后一批，也可能收到协议错误。
+// 单条或单批写入使用 client.DB(ctx).Create(&rows)。同一事务只能准备一个插入批次，
+// 再次 Prepare 会报错且该事务无法提交。不要在同一事务内多次 Create，也不要使用
+// GORM 的 CreateInBatches 或 Session.CreateBatchSize 拆批。Hook 可给当前行赋值，
+// 应避免额外写入或自动保存关联。
 // 跨批写入请使用 [Client.CreateInBatches]。以下示例还需导入 fmt，rows 为模型切片。
 //
 //	confirmed, err := client.CreateInBatches(ctx, rows, 1000)
@@ -75,11 +79,14 @@
 //	}
 //
 // 每批独立提交，遇到错误停止。confirmed 只统计已确认提交的输入行数。
-// 传输中断时，重试前需核对出错批次是否已写入。
+// 超时、取消或传输中断后，重试前需核对出错批次是否已写入。
+// 写入密集时优先使用默认的原生协议，HTTP 默认每批还要执行一次 DESCRIBE TABLE。
 //
-// GORM 的 Info、Warn、Error 诊断消息按对应级别记录；慢查询和错误总会记录 SQL，
-// InterpolateSQL 默认关闭，以保留占位符。ctx 已调用 logit.WithStart 时，每次
-// GORM Trace 以 ClickHouse_<Name> 为前缀自动编号登记下游耗时，供 logit.InfoDuration 汇总。
+// LogSQL 只控制普通查询日志，Debug() 不会绕过此开关。慢查询、错误和诊断消息仍受级别过滤。
+// db.Scan 即使不输出日志也可能提前格式化 SQL，InterpolateSQL 默认关闭以保留占位符。
+// 使用 Row().Scan 时须检查 Scan 返回的错误，GORM Trace 无法记录随后才返回的错误。
+// ctx 已调用 logit.WithStart 时，每次 GORM Trace 都以 ClickHouse_<Name> 为前缀
+// 自动编号登记下游耗时，供 logit.InfoDuration 汇总。
 //
 // 单个逻辑下游可显式初始化默认客户端，省去每次按名称查询。cfg 已由应用构造：
 //

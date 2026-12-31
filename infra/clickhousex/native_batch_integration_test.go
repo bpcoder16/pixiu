@@ -3,6 +3,7 @@ package clickhousex
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"net"
 	"os"
 	"strconv"
@@ -96,6 +97,11 @@ func TestNativeCreateInBatches(t *testing.T) {
 			SampledAt: stamp,
 			Labels:    []string{"alpha", "beta"},
 		}
+	}
+	// 同一事务拆批应在第二次 Prepare 时被拒绝，随后独立分批仍能正常写入。
+	rejected := []nativeBatchEvent{event(11), event(12)}
+	if err := db.CreateInBatches(&rejected, 1).Error; !errors.Is(err, errMultipleBatches) {
+		t.Fatalf("同一事务内拆批返回错误: %v", err)
 	}
 	rows := []nativeBatchEvent{event(1), event(2), event(3), event(4), event(5)}
 	if confirmed, err := client.CreateInBatches(ctx, rows, 2); err != nil || confirmed != len(rows) {

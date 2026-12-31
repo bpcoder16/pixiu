@@ -103,7 +103,7 @@ func TestPrepareConnectionAndPool(t *testing.T) {
 	})
 	if err != nil || defaults.options.Addr[0] != "localhost:9000" || defaults.pool.MaxOpenConns != 100 ||
 		defaults.pool.MaxIdleConns != 10 || defaults.pool.ConnMaxLifetime != 3*time.Minute ||
-		defaults.pool.ConnMaxIdleTime != time.Minute {
+		defaults.pool.ConnMaxIdleTime != time.Minute || defaults.options.ConnMaxLifetime != 0 {
 		t.Fatalf("原生协议与连接池默认值错误: %+v err=%v", defaults, err)
 	}
 	httpDefault, err := prepare(Config{
@@ -114,6 +114,34 @@ func TestPrepareConnectionAndPool(t *testing.T) {
 	})
 	if err != nil || httpDefault.options.Addr[0] != "localhost:8123" {
 		t.Fatalf("HTTP 默认端口错误: %+v err=%v", httpDefault, err)
+	}
+}
+
+func TestPrepareConnMaxLifetime(t *testing.T) {
+	for _, tc := range []struct {
+		protocol   clickhouse.Protocol
+		lifetime   time.Duration
+		wantDriver time.Duration
+	}{
+		{clickhouse.Native, 30 * time.Minute, 0},
+		{clickhouse.Native, time.Hour, 0},
+		{clickhouse.Native, 2 * time.Hour, 2 * time.Hour},
+		{clickhouse.HTTP, 2 * time.Hour, 0},
+	} {
+		prepared, err := prepare(Config{
+			Nodes:    []Node{{Host: "localhost"}},
+			Database: "default",
+			Username: "default",
+			Protocol: tc.protocol,
+			Pool:     Pool{ConnMaxLifetime: tc.lifetime},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if prepared.pool.ConnMaxLifetime != tc.lifetime || prepared.options.ConnMaxLifetime != tc.wantDriver {
+			t.Errorf("协议 %v 的 ConnMaxLifetime: 连接池=%v 驱动=%v，预期 %v/%v",
+				tc.protocol, prepared.pool.ConnMaxLifetime, prepared.options.ConnMaxLifetime, tc.lifetime, tc.wantDriver)
+		}
 	}
 }
 
@@ -381,6 +409,30 @@ func newDryRunDB(t *testing.T, l logger.Interface) *gorm.DB {
 	}
 	db.Config.Logger = l
 	return db
+}
+
+func TestDebugRespectsLogSQL(t *testing.T) {
+	buf, ctx := captureRecords(t)
+	for _, logSQL := range []bool{false, true} {
+		buf.Reset()
+		l := newTraceLogger(Config{
+			Name:          "analytics",
+			SlowThreshold: time.Hour,
+			LogSQL:        logSQL,
+		})
+		// 从 Warn 开始，确认 Debug 能启用 Info，但不能绕过 LogSQL。
+		db := newDryRunDB(t, l.LogMode(logger.Warn)).Session(&gorm.Session{DryRun: true})
+		if err := db.WithContext(ctx).Debug().Find(&[]testRow{}).Error; err != nil {
+			t.Fatal(err)
+		}
+		records := parseRecords(t, buf)
+		if !logSQL && len(records) != 0 {
+			t.Fatalf("Debug 绕过了 LogSQL=false: %v", records)
+		}
+		if logSQL && (len(records) != 1 || records[0]["level"] != "INFO") {
+			t.Fatalf("LogSQL=true 时 Debug 应输出一条 Info 查询日志: %v", records)
+		}
+	}
 }
 
 func TestGORMParameterFilter(t *testing.T) {

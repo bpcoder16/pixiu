@@ -21,6 +21,37 @@ import (
 	"gorm.io/gorm"
 )
 
+func TestDryRunRejectsCreateBeforeTransaction(t *testing.T) {
+	type event struct {
+		ID uint64
+	}
+	client := newHTTPWriteClient(t, func(_ http.ResponseWriter, ids []uint64) {
+		t.Errorf("DryRun 意外发送 INSERT: %v", ids)
+	})
+	db := client.DB(t.Context()).Session(&gorm.Session{DryRun: true})
+	rows := []event{{ID: 1}, {ID: 2}}
+	for _, value := range []any{&rows[0], &rows} {
+		if err := db.Create(value).Error; !errors.Is(err, gorm.ErrDryRunModeUnsupported) {
+			t.Errorf("DryRun Create(%T) 返回错误: %v", value, err)
+		}
+	}
+	if err := db.CreateInBatches(&rows, 1).Error; !errors.Is(err, gorm.ErrDryRunModeUnsupported) {
+		t.Errorf("DryRun 拆批写入返回错误: %v", err)
+	}
+	query := db.Find(&[]event{})
+	if query.Error != nil || !strings.HasPrefix(query.Statement.SQL.String(), "SELECT") {
+		t.Errorf("DryRun 查询失败: SQL=%q, err=%v", query.Statement.SQL.String(), query.Error)
+	}
+
+	// 关闭连接池后仍应得到同一错误，确保普通 Create 在默认事务借用连接前被拒绝。
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&rows[0]).Error; !errors.Is(err, gorm.ErrDryRunModeUnsupported) {
+		t.Errorf("连接池关闭后 DryRun Create 返回错误: %v", err)
+	}
+}
+
 func TestCreateSendsBatchAndReturnsCommitError(t *testing.T) {
 	type event struct {
 		ID uint64
@@ -103,12 +134,92 @@ func TestSinglePreparedBatchCanRollbackAndCommit(t *testing.T) {
 	if err := tx.Rollback().Error; err != nil {
 		t.Fatal(err)
 	}
+	if idle := client.pool.Stats().Idle; idle != 0 {
+		t.Fatalf("回滚已关闭底层连接，池中仍有 %d 条空闲连接", idle)
+	}
 	rows := []event{{ID: 2}, {ID: 3}}
 	if err := db.Create(&rows).Error; err != nil {
 		t.Fatal(err)
 	}
 	if len(writes) != 1 || !slices.Equal(<-writes, []uint64{2, 3}) {
 		t.Fatal("服务端应只收到随后成功提交的单批数据")
+	}
+	if idle := client.pool.Stats().Idle; idle != 1 {
+		t.Fatalf("成功提交的连接应保留复用，空闲连接数=%d", idle)
+	}
+}
+
+func TestRejectMultiplePreparedBatches(t *testing.T) {
+	type event struct {
+		ID uint64
+	}
+	client := newHTTPWriteClient(t, func(_ http.ResponseWriter, ids []uint64) {
+		t.Errorf("同一事务准备多批时不应提交 INSERT: %v", ids)
+	})
+	db := client.DB(t.Context())
+	rows := []event{{ID: 1}, {ID: 2}}
+	tx := db.Begin()
+	if err := tx.Create(&rows[0]).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Create(&rows[1]).Error; !errors.Is(err, errMultipleBatches) {
+		t.Errorf("同一事务内第二次 Create 返回错误: %v", err)
+	}
+	if err := tx.Commit().Error; !errors.Is(err, errMultipleBatches) {
+		t.Errorf("重复准备批次后 Commit 返回错误: %v", err)
+	}
+	if err := db.CreateInBatches(&rows, 1).Error; !errors.Is(err, errMultipleBatches) {
+		t.Errorf("GORM CreateInBatches 拆批返回错误: %v", err)
+	}
+	if err := db.Session(&gorm.Session{CreateBatchSize: 1}).Create(&rows).Error; !errors.Is(err, errMultipleBatches) {
+		t.Errorf("CreateBatchSize 拆批返回错误: %v", err)
+	}
+
+	type parent struct {
+		ID    uint64
+		Child event `gorm:"foreignKey:ID"`
+	}
+	parents := []parent{{ID: 1, Child: event{ID: 1}}}
+	if n, err := client.CreateInBatches(t.Context(), parents, 1); n != 0 || !errors.Is(err, errMultipleBatches) {
+		t.Errorf("自动保存关联时 confirmed=%d err=%v", n, err)
+	}
+}
+
+type hookBatchEvent struct {
+	ID       uint64
+	BeforeID uint64 `gorm:"-"`
+	AfterID  uint64 `gorm:"-"`
+}
+
+func (e *hookBatchEvent) BeforeCreate(tx *gorm.DB) error {
+	if e.BeforeID != 0 {
+		return tx.Create(&hookBatchEvent{ID: e.BeforeID}).Error
+	}
+	return nil
+}
+
+func (e *hookBatchEvent) AfterCreate(tx *gorm.DB) error {
+	if e.AfterID != 0 {
+		// 模拟 Hook 忽略内部写入错误，外层 Commit 仍须拒绝当前批。
+		_ = tx.Create(&hookBatchEvent{ID: e.AfterID}).Error
+	}
+	return nil
+}
+
+func TestCreateInBatchesRejectsHookWrites(t *testing.T) {
+	for _, row := range []hookBatchEvent{{ID: 2, BeforeID: 20}, {ID: 2, AfterID: 20}} {
+		writes := make(chan []uint64, 4)
+		client := newHTTPWriteClient(t, func(_ http.ResponseWriter, ids []uint64) {
+			writes <- ids
+		})
+		rows := []hookBatchEvent{{ID: 1}, row, {ID: 3}}
+		confirmed, err := client.CreateInBatches(t.Context(), rows, 1)
+		if confirmed != 1 || !errors.Is(err, errMultipleBatches) {
+			t.Errorf("Hook 额外写入 %+v: confirmed=%d err=%v", row, confirmed, err)
+		}
+		if len(writes) != 1 || !slices.Equal(<-writes, []uint64{1}) {
+			t.Errorf("Hook 额外写入 %+v: 只应提交第一批", row)
+		}
 	}
 }
 

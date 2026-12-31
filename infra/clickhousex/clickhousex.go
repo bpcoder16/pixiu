@@ -38,7 +38,7 @@ const (
 	ConnOpenRoundRobin ConnOpenStrategy = "round_robin"
 	// ConnOpenInOrder 每次新建连接都从首个节点开始，失败后按配置顺序尝试后续节点。
 	ConnOpenInOrder ConnOpenStrategy = "in_order"
-	// ConnOpenRandom 在每次建连尝试时随机选择节点，可能重复选中同一节点。
+	// ConnOpenRandom 每次新建连接时随机选择起点，失败后按配置顺序循环尝试其余地址。
 	ConnOpenRandom ConnOpenStrategy = "random"
 )
 
@@ -50,7 +50,7 @@ type Config struct {
 	Nodes []Node
 	// ConnOpenStrategy 默认轮换建连起点，复用连接时不会重新选择节点。
 	ConnOpenStrategy ConnOpenStrategy
-	// InitTimeout 限制建连和验活的总耗时，零值默认 10 秒。
+	// InitTimeout 限制初始化时所有节点建连和验活的总耗时，零值默认 10 秒。
 	InitTimeout time.Duration
 	// Database 是必填的数据库名。
 	Database string
@@ -60,11 +60,12 @@ type Config struct {
 	Password string
 	// Protocol 零值为原生 TCP，也可设置为 clickhouse.HTTP。
 	Protocol clickhouse.Protocol
-	// TLS 非 nil 时启用 TLS，调用方应配置证书验证所需的参数。
+	// TLS 非 nil 时启用 TLS。调用方应配置证书验证，创建客户端后不得修改此配置。
 	TLS *tls.Config
-	// DialTimeout 是建立连接的超时，零值沿用驱动默认值。
+	// DialTimeout 限制单次拨号，零值沿用驱动默认的 30 秒。
 	DialTimeout time.Duration
-	// ReadTimeout 是读取数据的超时，零值沿用驱动默认值。
+	// ReadTimeout 控制原生协议读取或 HTTP 等待响应头的超时，零值默认 300 秒。
+	// 整次操作的期限由调用方通过 ctx 设置。
 	ReadTimeout time.Duration
 	// Settings 透传至官方驱动；创建客户端后不得修改。
 	Settings clickhouse.Settings
@@ -74,13 +75,16 @@ type Config struct {
 	Pool Pool
 	// SlowThreshold 零值为 200 毫秒，严格超过时记录 Warn。
 	SlowThreshold time.Duration
-	// LogSQL 控制正常查询的 Info SQL 日志；错误和慢查询始终记录 SQL。
+	// LogSQL 控制普通查询的 Info 日志，不影响慢查询和错误日志。
+	// 查询日志仍受 GORM 和 logit 的日志级别过滤。
 	LogSQL bool
 	// InterpolateSQL 开启后会在诊断 SQL 中展开参数，可能记录业务数据。
 	InterpolateSQL bool
 }
 
-// Client 持有一个 GORM 实例和所有节点共享的连接池。
+// Client 持有一个 GORM 实例和所有节点共享的连接池，支持并发获取会话。
+// 零值不可用。通过 New、NewNamed 或 NewDefault 创建，复用返回的指针，不要复制 Client 值。
+// 所有使用方结束后，New 创建的实例由创建者调用 Close，命名和默认实例由 CloseAll 统一关闭。
 type Client struct {
 	db       *gorm.DB
 	pool     *sql.DB
@@ -122,7 +126,7 @@ func New(cfg Config) (*Client, error) {
 	if prepared.options.Protocol == clickhouse.Native {
 		connector = nativeConnector{Connector: connector, options: prepared.options}
 	}
-	sqlDB := sql.OpenDB(connector)
+	sqlDB := sql.OpenDB(batchConnector{Connector: connector})
 	if err = gormcore.ConfigureAndPing(ctx, sqlDB, prepared.pool); err != nil {
 		return nil, fmt.Errorf("clickhousex: ping: %w", err)
 	}
@@ -135,6 +139,16 @@ func New(cfg Config) (*Client, error) {
 	}), newTraceLogger(cfg))
 	if err != nil {
 		return nil, fmt.Errorf("clickhousex: initialize: %w", err)
+	}
+	// 当前方言在 DryRun 下仍会准备插入批次，须在默认事务借用连接前拦截。
+	err = db.Callback().Create().Before("gorm:begin_transaction").Register("pixiu:reject_dry_run_create", func(tx *gorm.DB) {
+		if tx.DryRun && tx.Error == nil {
+			tx.AddError(gorm.ErrDryRunModeUnsupported)
+		}
+	})
+	if err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("clickhousex: register dry run guard: %w", err)
 	}
 	return &Client{
 		db:   db,
@@ -205,6 +219,10 @@ func prepare(cfg Config) (preparedConfig, error) {
 		Settings:    cfg.Settings,
 		Compression: cfg.Compression,
 	}
+	// Native 在 Prepare 时也检查连接年龄，只放宽驱动默认的 1 小时上限，较短寿命交给连接池。
+	if cfg.Protocol == clickhouse.Native && pool.ConnMaxLifetime > time.Hour {
+		options.ConnMaxLifetime = pool.ConnMaxLifetime
+	}
 	return preparedConfig{
 		options: options,
 		pool:    pool,
@@ -220,8 +238,9 @@ func normalizePool(pool Pool) (Pool, error) {
 	})
 }
 
-// DB 返回绑定 ctx 的 GORM 会话，读写共用连接池。
-// 跨批写入请使用 [Client.CreateInBatches]，避免 GORM 拆批共用事务导致漏写。
+// DB 返回绑定当前请求 ctx 的 GORM 会话，读写共用连接池。传入 nil 会 panic。
+// 每次独立操作应重新获取会话，不要跨请求复用查询链。
+// 同一事务只能准备一个插入批次，跨批写入请使用 [Client.CreateInBatches]。
 func (c *Client) DB(ctx context.Context) *gorm.DB {
 	if ctx == nil {
 		panic("clickhousex: nil context")
