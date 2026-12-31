@@ -4,6 +4,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -130,6 +131,35 @@ func TestHasAndDeleteAllDoNotLoad(t *testing.T) {
 	}
 }
 
+func TestHasPreservesLRUAndTTL(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache, err := New(Config[string, int]{
+			Capacity:        2,
+			TTL:             3 * time.Second,
+			RefreshTTLOnGet: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cache.Set("a", 1)
+		cache.Set("b", 2)
+		time.Sleep(2 * time.Second)
+		if !cache.Has("a") {
+			t.Fatal("a 提前过期")
+		}
+		cache.Set("c", 3)
+		if cache.Has("a") || !cache.Has("b") {
+			t.Fatal("Has 改变了 LRU 淘汰顺序")
+		}
+
+		// 第 2 秒查询过 b，第 4 秒应已超过写入时的 TTL。
+		time.Sleep(2 * time.Second)
+		if cache.Has("b") {
+			t.Fatal("Has 延长了 b 的 TTL")
+		}
+	})
+}
+
 func TestGetOrSetAndGetOrSetFunc(t *testing.T) {
 	cache, err := New[string, int](Config[string, int]{Capacity: 2})
 	if err != nil {
@@ -167,6 +197,39 @@ func TestGetOrSetAndGetOrSetFunc(t *testing.T) {
 	}); existed || value != 4 || calls != 1 {
 		t.Fatalf("new GetOrSetFunc = %d, %v, calls=%d", value, existed, calls)
 	}
+}
+
+func TestGetOrSetHitsUpdateLRUAndRespectTTL(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, refresh := range []bool{false, true} {
+			cache, err := New(Config[string, int]{
+				Capacity:        3,
+				TTL:             3 * time.Second,
+				RefreshTTLOnGet: refresh,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cache.Set("a", 1)
+			cache.Set("b", 2)
+			cache.Set("c", 3)
+			time.Sleep(2 * time.Second)
+			cache.GetOrSet("a", 10)
+			cache.GetOrSetFunc("b", func() int { return 20 })
+			cache.Set("d", 4)
+			if cache.Has("c") || !cache.Has("a") || !cache.Has("b") {
+				t.Fatalf("RefreshTTLOnGet=%t，命中 a、b 后应淘汰 c", refresh)
+			}
+
+			// 此时已超过原期限，但尚未到达命中续期后的期限。
+			time.Sleep(2 * time.Second)
+			for _, key := range []string{"a", "b"} {
+				if got := cache.Has(key); got != refresh {
+					t.Fatalf("RefreshTTLOnGet=%t，Has(%q) = %t", refresh, key, got)
+				}
+			}
+		}
+	})
 }
 
 func TestGetOrSetMethodsSkipLoader(t *testing.T) {
@@ -244,6 +307,38 @@ func TestGetAndDeleteDoesNotLoad(t *testing.T) {
 	if loads != 0 {
 		t.Fatal("GetAndDelete triggered Loader")
 	}
+	if stats := cache.Stats(); stats.Hits != 1 || stats.Misses != 1 || stats.Evictions != 1 {
+		t.Fatalf("GetAndDelete 统计异常，得到 %+v", stats)
+	}
+}
+
+func TestGetAndDeleteWithRefreshTTLAndLoader(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache, err := New(Config[string, int]{
+			Capacity:        1,
+			TTL:             time.Second,
+			RefreshTTLOnGet: true,
+			Loader: func(string) (int, bool) {
+				t.Fatal("GetAndDelete 不应触发 Loader")
+				return 0, false
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cache.Set("key", 7)
+		time.Sleep(2 * time.Second)
+		if value, found := cache.GetAndDelete("key"); found || value != 0 {
+			t.Fatalf("过期条目应返回零值和 false，得到 %d, %t", value, found)
+		}
+		cache.Set("key", 8)
+		if value, found := cache.GetAndDelete("key"); !found || value != 8 || cache.Has("key") {
+			t.Fatalf("重新写入后应读取并删除条目，得到 %d, %t", value, found)
+		}
+		if stats := cache.Stats(); stats.Hits != 1 || stats.Misses != 1 || stats.Evictions != 2 {
+			t.Fatalf("过期清理和命中删除应各计一次淘汰，得到 %+v", stats)
+		}
+	})
 }
 
 func TestKeysAndItems(t *testing.T) {
@@ -429,6 +524,61 @@ func TestExpiredItemsAreRemovedBeforeCapacityEviction(t *testing.T) {
 	if got := cache.Len(); got != 2 {
 		t.Fatalf("Len() = %d, want 2", got)
 	}
+}
+
+func TestSetClearsExpiredItemWithNoDefaultTTL(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache, err := New(Config[string, int]{Capacity: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 先写入长期有效条目，跳过过期清理时它会被 LRU 误淘汰。
+		cache.Set("live", 1)
+		// 通过副本首次设置正数 TTL，原实例写入时也应清理过期条目。
+		writer := *cache
+		if err := writer.SetWithTTL("short", 2, time.Second); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Second)
+		cache.Set("new", 3)
+		if !cache.Has("live") || !cache.Has("new") || cache.Has("short") {
+			t.Fatalf("满容量写入后应只保留 live 和 new，得到 %v", cache.Items())
+		}
+	})
+}
+
+func TestLoaderClearsExpiredItemsAfterConcurrentSetWithTTL(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const workers = 8
+		cache, err := New(Config[int, int]{
+			Capacity: workers + 1,
+			Loader: func(key int) (int, bool) {
+				return key, true
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cache.Set(0, 0)
+		var wg sync.WaitGroup
+		for key := 1; key <= workers; key++ {
+			wg.Go(func() {
+				if err := cache.SetWithTTL(key, key, time.Second); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+		time.Sleep(2 * time.Second)
+
+		const missing = workers + 1
+		if value, ok := cache.Get(missing); !ok || value != missing {
+			t.Fatalf("回源结果错误，得到 %d, %t", value, ok)
+		}
+		if !cache.Has(0) || !cache.Has(missing) || cache.Stats().Evictions != workers {
+			t.Fatalf("回填时应清理全部过期条目并保留有效条目，得到 %v，统计为 %+v", cache.Items(), cache.Stats())
+		}
+	})
 }
 
 func TestDeleteAndStats(t *testing.T) {

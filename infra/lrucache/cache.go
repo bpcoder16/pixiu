@@ -2,6 +2,7 @@ package lrucache
 
 import (
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/jellydator/ttlcache/v3"
@@ -9,10 +10,13 @@ import (
 
 // Config 配置单个缓存实例。
 type Config[K comparable, V any] struct {
-	Capacity        int               // 必填，最大条目数，必须大于 0。
-	TTL             time.Duration     // 可选，默认过期时间；0 表示默认不过期。
-	RefreshTTLOnGet bool              // 可选，命中时重新计算过期时间；默认 false，不续期。
-	Loader          func(K) (V, bool) // 可选，未命中时同步加载；返回 false 表示未找到，须支持并发调用。
+	Capacity        int           // 必填，最大条目数，必须大于 0。
+	TTL             time.Duration // 可选，默认过期时间；0 表示默认不过期。
+	RefreshTTLOnGet bool          // 可选，Get、GetOrSet、GetOrSetFunc 命中时续期，默认 false。
+
+	// Loader 可选，仅在 Get 未命中时于锁外同步调用。返回 false 表示未找到。
+	// 须支持并发调用。由缓存回填结果，请勿自行写入同一实例或对同一键递归调用 Get。
+	Loader func(K) (V, bool)
 }
 
 // Stats 是单个缓存实例创建以来的累计统计。删除和过期清理也计入 Evictions。
@@ -25,8 +29,26 @@ type Stats struct {
 }
 
 // Cache 是并发安全、有界且可按条目设置过期时间的 LRU 缓存。零值不可用，须经 New 创建。
+// 键须能安全比较且满足 key == key，不可使用 NaN 或含 NaN 的复合键。
 type Cache[K comparable, V any] struct {
 	cache *ttlcache.Cache[K, V]
+	state *cacheState[K, V]
+}
+
+// 所有副本和 Loader 共享过期标记，Cache 本身保持可比较。
+type cacheState[K comparable, V any] struct {
+	hasExpiring      atomic.Bool
+	getAndDeleteOpts []ttlcache.Option[K, V]
+}
+
+func (s *cacheState[K, V]) beforeWrite(cache *ttlcache.Cache[K, V], ttl time.Duration) {
+	if s.hasExpiring.Load() {
+		// 底层容量包含尚未清理的过期条目，先清理以免误淘汰有效条目。
+		cache.DeleteExpired()
+	} else if ttl > 0 {
+		// 在首个正数 TTL 条目写入前启用清理，之后不再重置。
+		s.hasExpiring.Store(true)
+	}
 }
 
 // New 创建独立缓存实例。容量必须大于 0，默认 TTL 不得为负。
@@ -38,6 +60,8 @@ func New[K comparable, V any](cfg Config[K, V]) (*Cache[K, V], error) {
 	if cfg.TTL < 0 {
 		return nil, fmt.Errorf("lrucache: TTL must not be negative: %s", cfg.TTL)
 	}
+	state := &cacheState[K, V]{}
+	state.hasExpiring.Store(cfg.TTL > 0)
 	opts := []ttlcache.Option[K, V]{
 		ttlcache.WithCapacity[K, V](uint64(cfg.Capacity)),
 		ttlcache.WithTTL[K, V](cfg.TTL),
@@ -52,19 +76,31 @@ func New[K comparable, V any](cfg Config[K, V]) (*Cache[K, V], error) {
 				if !found {
 					return nil
 				}
-				// 与 Cache.Set 一致，先清理过期条目，避免它们占满容量后淘汰有效条目。
-				c.DeleteExpired()
+				state.beforeWrite(c, ttlcache.DefaultTTL)
 				return c.Set(key, value, ttlcache.DefaultTTL)
 			},
 		)))
 	}
-	return &Cache[K, V]{cache: ttlcache.New[K, V](opts...)}, nil
+	// GetAndDelete 未命中不回源，命中后立即删除，无需续期。
+	if cfg.Loader != nil || cfg.RefreshTTLOnGet {
+		deleteOpts := make([]ttlcache.Option[K, V], 0, 2)
+		if cfg.Loader != nil {
+			deleteOpts = append(deleteOpts, ttlcache.WithLoader[K, V](nil))
+		}
+		if cfg.RefreshTTLOnGet {
+			deleteOpts = append(deleteOpts, ttlcache.WithDisableTouchOnHit[K, V]())
+		}
+		state.getAndDeleteOpts = deleteOpts
+	}
+	return &Cache[K, V]{
+		cache: ttlcache.New[K, V](opts...),
+		state: state,
+	}, nil
 }
 
 // Set 使用实例默认 TTL 写入。覆盖已有键时从本次写入重新计时。
 func (c *Cache[K, V]) Set(key K, value V) {
-	// 底层容量计算会包含尚未物理删除的过期条目，先清理以免误淘汰有效条目。
-	c.cache.DeleteExpired()
+	c.state.beforeWrite(c.cache, ttlcache.DefaultTTL)
 	c.cache.Set(key, value, ttlcache.DefaultTTL)
 }
 
@@ -76,25 +112,26 @@ func (c *Cache[K, V]) SetWithTTL(key K, value V, ttl time.Duration) error {
 	if ttl == 0 {
 		ttl = ttlcache.NoTTL
 	}
-	c.cache.DeleteExpired()
+	c.state.beforeWrite(c.cache, ttl)
 	c.cache.Set(key, value, ttl)
 	return nil
 }
 
 // GetOrSet 返回已有值，或按实例默认 TTL 写入给定值；bool 表示检查时是否存在。
+// 命中时更新 LRU 顺序，是否续期由 RefreshTTLOnGet 决定。此方法不触发 Loader。
 // 检查与写入原子执行，但返回值在解锁后读取，并发 Set 时可能读到后续写入的值。
-// 此方法不会触发 Loader。
 func (c *Cache[K, V]) GetOrSet(key K, value V) (V, bool) {
-	c.cache.DeleteExpired()
+	c.state.beforeWrite(c.cache, ttlcache.DefaultTTL)
 	item, existed := c.cache.GetOrSet(key, value)
 	return item.Value(), existed
 }
 
-// GetOrSetFunc 返回已有值，或在未命中时调用 fn 生成并写入值；bool 表示检查时是否存在。
+// GetOrSetFunc 返回已有值，或按实例默认 TTL 写入 fn 的返回值。bool 表示检查时是否存在。
+// 命中时更新 LRU 顺序，是否续期由 RefreshTTLOnGet 决定。此方法不触发 Loader。
 // 检查与写入原子执行，但返回值在解锁后读取，并发 Set 时可能读到后续写入的值。
-// fn 在缓存锁内执行，须快速完成且不可调用同一缓存的方法；此方法不会触发 Loader。
+// fn 不得为 nil。它仅在未命中时执行，持有实例锁，须快速完成且不可调用同一实例的方法。
 func (c *Cache[K, V]) GetOrSetFunc(key K, fn func() V) (V, bool) {
-	c.cache.DeleteExpired()
+	c.state.beforeWrite(c.cache, ttlcache.DefaultTTL)
 	item, existed := c.cache.GetOrSetFunc(key, fn)
 	return item.Value(), existed
 }
@@ -122,7 +159,7 @@ func (c *Cache[K, V]) Delete(key K) {
 
 // GetAndDelete 原子地读取并删除未过期条目；未命中时不触发 Loader。
 func (c *Cache[K, V]) GetAndDelete(key K) (V, bool) {
-	item, found := c.cache.GetAndDelete(key, ttlcache.WithLoader[K, V](nil))
+	item, found := c.cache.GetAndDelete(key, c.state.getAndDeleteOpts...)
 	if !found {
 		var zero V
 		return zero, false
@@ -136,6 +173,7 @@ func (c *Cache[K, V]) DeleteAll() {
 }
 
 // DeleteExpired 立即删除此实例中已经过期的条目。
+// 清理期间持有实例写锁，条目集中到期时可在低峰期主动调用。
 func (c *Cache[K, V]) DeleteExpired() {
 	c.cache.DeleteExpired()
 }
