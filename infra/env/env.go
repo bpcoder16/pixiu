@@ -27,6 +27,7 @@ var ErrAlreadyInitialized = errors.New("env: environment is already initialized"
 // 不清理路径，不要求目录可写，不递归检查子目录或文件内容读取权限。失败不改变已有环境。
 // LocalIP 非空时校验格式，空值通过 netx 先查询本机 IPv4，失败后查询 IPv6；均失败时保持为空。
 // RootDirPath 自动保存 Init 时的工作目录绝对路径；获取失败返回错误。
+// 启动时如需调用 os.Chdir 或修改 time.Local，应与 Init 串行执行。
 // 并发调用仅一次成功；成功后再次调用返回 ErrAlreadyInitialized。不修改 time.Local。
 func Init(cfg Config) error {
 	if defaultEnv.Load() != nil {
@@ -71,6 +72,7 @@ func AppName() string { return currentEnv().appName }
 func RunMode() string { return currentEnv().runMode }
 
 // TimeLocation 返回解析后的应用时区，不修改进程时区；环境尚未初始化时 panic。
+// 返回的时区对象由环境共享，调用方只读使用。
 func TimeLocation() *time.Location { return currentEnv().location }
 
 // ConfigDirPath 返回初始化时传入的配置目录原值；环境尚未初始化时 panic。

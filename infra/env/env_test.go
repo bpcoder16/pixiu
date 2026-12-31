@@ -69,6 +69,9 @@ func TestInitValidatesBeforePublishing(t *testing.T) {
 		{"relative-directory", func(c *Config) { c.ConfigDirPath = "./conf" }, "configDirPath"},
 		{"invalid-ip", func(c *Config) { c.LocalIP = "not-an-ip" }, "localIP"},
 		{"ip-with-port", func(c *Config) { c.LocalIP = "192.0.2.10:8080" }, "localIP"},
+		{"ip-with-cidr", func(c *Config) { c.LocalIP = "192.0.2.1/24" }, "localIP"},
+		{"ipv6-with-zone", func(c *Config) { c.LocalIP = "fe80::1%en0" }, "localIP"},
+		{"ip-with-spaces", func(c *Config) { c.LocalIP = " 192.0.2.1 " }, "localIP"},
 		{"blank-ip", func(c *Config) { c.LocalIP = " \t" }, "localIP"},
 	}
 	for _, tc := range cases {
@@ -89,8 +92,20 @@ func TestInitValidatesBeforePublishing(t *testing.T) {
 	}
 }
 
+func TestInitPreservesAppNameWhitespace(t *testing.T) {
+	isolateEnvironment(t)
+	cfg := testConfig(t)
+	cfg.AppName = "  example-app  "
+	if err := Init(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := AppName(); got != cfg.AppName {
+		t.Fatalf("应用名应保留首尾空白: got %q, want %q", got, cfg.AppName)
+	}
+}
+
 func TestInitUsesProvidedLocalIP(t *testing.T) {
-	for _, ip := range []string{"192.0.2.10", "2001:0DB8::1"} {
+	for _, ip := range []string{"192.0.2.10", "2001:0DB8::1", "127.0.0.1", "0.0.0.0"} {
 		t.Run(ip, func(t *testing.T) {
 			isolateEnvironment(t)
 			cfg := testConfig(t)
@@ -146,6 +161,22 @@ func TestInitPreservesConfigDirPath(t *testing.T) {
 	}
 }
 
+func TestInitPreservesConfigDirSymlink(t *testing.T) {
+	isolateEnvironment(t)
+	cfg := testConfig(t)
+	link := filepath.Join(t.TempDir(), "config")
+	if err := os.Symlink(cfg.ConfigDirPath, link); err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConfigDirPath = link
+	if err := Init(cfg); err != nil {
+		t.Fatalf("指向有效目录的符号链接应通过校验: %v", err)
+	}
+	if got := ConfigDirPath(); got != link {
+		t.Fatalf("应原样保存符号链接路径: got %q, want %q", got, link)
+	}
+}
+
 func TestInitCapturesRootDirPath(t *testing.T) {
 	isolateEnvironment(t)
 	cfg := testConfig(t)
@@ -197,20 +228,27 @@ func TestInitRejectsUnavailableWorkingDirectory(t *testing.T) {
 }
 
 func TestInitRejectsInvalidConfigDirectory(t *testing.T) {
-	for _, name := range []string{"missing", "file"} {
+	for _, name := range []string{"missing", "file", "dangling-symlink", "symlink-to-file"} {
 		t.Run(name, func(t *testing.T) {
 			isolateEnvironment(t)
 			cfg := testConfig(t)
 			var wantError error
 			switch name {
-			case "missing":
+			case "missing", "dangling-symlink":
 				cfg.ConfigDirPath = filepath.Join(cfg.ConfigDirPath, "missing")
 				wantError = os.ErrNotExist
-			case "file":
+			case "file", "symlink-to-file":
 				cfg.ConfigDirPath = filepath.Join(cfg.ConfigDirPath, "app.yaml")
 				if err := os.WriteFile(cfg.ConfigDirPath, []byte("env: {}"), 0o600); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if name == "dangling-symlink" || name == "symlink-to-file" {
+				link := filepath.Join(t.TempDir(), "config")
+				if err := os.Symlink(cfg.ConfigDirPath, link); err != nil {
+					t.Fatal(err)
+				}
+				cfg.ConfigDirPath = link
 			}
 			err := Init(cfg)
 			if err == nil || !strings.Contains(err.Error(), "configDirPath") {
