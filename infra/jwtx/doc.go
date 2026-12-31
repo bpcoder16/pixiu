@@ -44,11 +44,18 @@
 //	return nil
 //
 // 自定义 claims 推荐按值嵌入 jwt.RegisteredClaims，保留自身 JSON 布局。
+// 若嵌入 *jwt.RegisteredClaims，须在调用 Sign 或 Verify 前初始化该指针，
+// 否则读取标准声明时可能因解引用 nil 指针而 panic。
 // 对于 JSON 整数形式的用户 ID，按业务范围用 int64 或 uint64 字段接收，可精确读取已有 token。
 // jwt.MapClaims 默认把数字解码为 float64，超过 2^53 的整数可能舍入；再转成整数也无法恢复丢失的精度。
+//
 // Sign 要求 exp 存在但不修改或验证业务声明；Verify 始终要求 exp 并检查时间。
-// 每次验签须使用新的空 claims 对象，出错时丢弃可能已解码的不可信内容。
+// Verify 在验证签名前会解码 header 和 payload。建议在 HTTP、网关、WebSocket 或消息入口
+// 按业务需要限制原始 token 长度，避免超大输入消耗过多 CPU 和内存。
+// 自定义 UnmarshalJSON 应只负责解码，不写数据库、不发起网络请求、不执行授权。
+// 每次验签须使用新的空 claims 对象。仅在 Verify 返回 nil 后使用身份信息，出错时丢弃不可信内容。
 // 可使用 errors.Is(err, jwt.ErrTokenExpired) 等判断底层错误，HTTP 错误码由应用映射。
+//
 // HS256 密钥至少 32 字节；RS256、PS256 使用至少 2048 位的 RSA 密钥。
 // ES256 只接受 P-256，私钥支持 SEC1 / PKCS#8 PEM，公钥支持 PKIX / 证书 PEM。
 // PS256 沿用 RSA PEM 格式，签发和验签均要求标准的 32 字节盐长度。

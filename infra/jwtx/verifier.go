@@ -100,9 +100,13 @@ func verificationKey(cfg VerifyConfig) (any, error) {
 	}
 }
 
-// Verify 验证签名与声明；仅返回 nil 时 claims 才可信。
-// 每次须传入新的空 claims 指针或已初始化的 jwt.MapClaims，不可并发共享目标。
-// 失败时目标可能已写入不可信内容；raw 是 token 原文，不含 Bearer 前缀。
+// Verify 验证签名与声明。raw 是不含 Bearer 前缀的 token 原文。
+// 验证签名前会解码 header 和 payload，建议调用方在入口按业务需要限制 raw 的长度。
+// 自定义 UnmarshalJSON 应只负责解码，避免外部副作用，不执行授权。
+//
+// 每次须传入指向新建空 claims 对象的非 nil 指针或新建的 jwt.MapClaims{}，不可并发共享目标。
+// 若嵌入 *jwt.RegisteredClaims，须在调用前初始化该指针。
+// 仅在 Verify 返回 nil 后使用 claims。失败时目标可能已写入不可信内容，应丢弃。
 func (v *Verifier) Verify(raw string, claims jwt.Claims) error {
 	if err := checkClaims(claims); err != nil {
 		return err

@@ -52,6 +52,7 @@ type SignConfig struct {
 	// RS256、PS256：RSA 私钥，至少 2048 位，支持 PKCS#1 / PKCS#8 PEM。
 	// ES256：ECDSA 私钥，必须使用 P-256 曲线，支持 SEC1 / PKCS#8 PEM。
 	// 接收完整、未加密的私钥 PEM 内容，不能传入公钥或文件路径。
+	// 仅解析 pem.Decode 返回的首个 PEM 块，不继续查找后续块。
 	PrivateKeyPEM []byte
 }
 
@@ -74,6 +75,8 @@ type VerifyConfig struct {
 	// ES256：ECDSA 公钥，必须使用 P-256 曲线，支持 PKIX PEM。
 	// 均支持证书 PEM，但仅提取公钥，不校验证书链或证书有效期。
 	// 接收与签发私钥配对的完整公钥或证书 PEM 内容，不能传入私钥或文件路径。
+	// 仅解析 pem.Decode 返回的首个 PEM 块，不继续查找后续块。
+	// 传入证书链时，须将用于验签的叶子证书放在首块。
 	PublicKeyPEM []byte
 
 	// Issuer 非空时要求 iss 存在且精确匹配；为空时不校验签发者。
