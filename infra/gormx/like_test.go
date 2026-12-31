@@ -74,13 +74,31 @@ func TestWhereLikeContains(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			query := db.Model(&likeRecord{}).
 				Where("owner_id = ?", 42)
+			got := gormx.WhereLikeContains(query, tc.queryKey, tc.keyword)
+			if tc.keyword == "" && got != query {
+				t.Fatal("空关键词应原样返回传入的查询")
+			}
 			ids := make([]string, 0)
-			err := gormx.WhereLikeContains(query, tc.queryKey, tc.keyword).
-				Order("id ASC").
-				Pluck("id", &ids).Error
+			err := got.Order("id ASC").Pluck("id", &ids).Error
 			if err != nil || !reflect.DeepEqual(ids, tc.want) {
 				t.Fatalf("列名及原有筛选应保留，关键词按原文匹配: ids=%v want=%v err=%v", ids, tc.want, err)
 			}
 		})
 	}
+
+	t.Run("别名限定同名列", func(t *testing.T) {
+		ctx := t.Context()
+		// 自连接使两侧都有 title 列，丢失别名时查询会报列名歧义。
+		query := db.WithContext(ctx).
+			Table("like_records AS r JOIN like_records AS s ON s.id = r.id").
+			Where("r.owner_id = ?", 42)
+		got := gormx.WhereLikeContains(query, "r.title", "100%_!")
+		if got.Statement.Context != ctx {
+			t.Fatal("追加条件应保留原查询的 Context")
+		}
+		var ids []string
+		if err := got.Pluck("r.id", &ids).Error; err != nil || len(ids) != 1 || ids[0] != "TITLE" {
+			t.Fatalf("应按 r.title 匹配并保留原有筛选: ids=%v err=%v", ids, err)
+		}
+	})
 }

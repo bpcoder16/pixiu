@@ -1,33 +1,53 @@
 // Package mysqlx 提供基于 GORM 的 MySQL 连接池、显式主从选择和统一查询日志。
 //
-// 创建入口只接收 Config，客户端由应用通过 Close 或 CloseAll 显式关闭。
-// InitTimeout 为全部主从端点共用的初始化超时，默认 10 秒；实际操作仍由请求 context 控制。
-// 应用启动时创建客户端，查询时传入请求 context；以下示例需导入 context、
-// github.com/bpcoder16/pixiu/infra/mysqlx 和 gorm.io/gorm：
+// 启动时创建并复用 *Client。每次独立操作用当前请求的 context 获取会话，不跨请求复用查询会话。
+// 全部主从端点共用 InitTimeout，默认 10 秒，仅在初始化时生效。建议为请求设置期限，按需配置驱动读写超时。
+// 等待所有使用方结束后，独立客户端由创建者调用 Close，命名和默认客户端由应用统一调用 CloseAll。
+//
+// 示例中 order 是待写入的 Order，ID 为自增主键。
+// 以下示例需导入 github.com/bpcoder16/pixiu/infra/mysqlx 和 gorm.io/gorm。
 //
 //	client, err := mysqlx.New(mysqlx.Config{
 //	    Name: "orders",
 //	    SessionTimeZone: "+08:00",
-//	    LogSQL: true, // 正常查询以 Info 输出 SQL；慢查询和错误始终输出 SQL
+//	    LogSQL: true, // 允许普通查询以 Info 输出 SQL
 //	    InterpolateSQL: false, // 保留占位符；设为 true 时输出展开参数后的 SQL
 //	    Master: mysqlx.Endpoint{
-//	        Host: "db.example.com", Port: 3306,
-//	        Database: "orders", Username: dbUser, Password: dbPassword,
+//	        Host: "db.example.com",
+//	        Port: 3306,
+//	        Database: "orders",
+//	        Username: dbUser,
+//	        Password: dbPassword,
 //	    },
 //	    Slaves: []mysqlx.Endpoint{{
-//	        Host: "db-read.example.com", Port: 3306,
-//	        Database: "orders", Username: dbUser, Password: dbPassword,
+//	        Host: "db-read.example.com",
+//	        Port: 3306,
+//	        Database: "orders",
+//	        Username: dbUser,
+//	        Password: dbPassword,
 //	    }},
 //	})
-//	if err != nil { return err }
+//	if err != nil {
+//	    return err
+//	}
 //	defer client.Close() // 应用退出时在 logit.Close 前调用
 //	if autoMigrate {
-//	    if err := client.MasterDB(ctx).AutoMigrate(&Order{}); err != nil { return err }
+//	    if err := client.MasterDB(ctx).AutoMigrate(&Order{}); err != nil {
+//	        return err
+//	    }
 //	}
 //	if err := client.MasterDB(ctx).Transaction(func(tx *gorm.DB) error {
 //	    return tx.Create(&order).Error
-//	}); err != nil { return err }
-//	return client.SlaveDB(ctx).First(&order, id).Error
+//	}); err != nil {
+//	    return err
+//	}
+//	var created Order
+//	return client.MasterDB(ctx).First(&created, order.ID).Error
+//
+// 查询已有订单时，若能接受复制延迟，可使用从库。
+//
+//	var existing Order
+//	return client.SlaveDB(ctx).First(&existing, "id = ?", id).Error
 //
 // 在 MasterDB(ctx) 返回的 GORM 会话上分批写入模型切片，批大小须为正数。
 //
@@ -60,10 +80,11 @@
 //
 // 业务仓库决定是否执行自动迁移，模型只传给主库。事务和要求读己之写的查询使用
 // MasterDB；其他可接受从库延迟的读取可使用 SlaveDB。GORM 的 Info、Warn、Error
-// 诊断消息按对应级别记录，不要求包含 SQL；LogSQL 只控制正常查询的 SQL 日志。
+// 诊断消息按对应级别记录，不要求包含 SQL。LogSQL 只控制普通查询日志，Debug() 不会绕过此开关。
+// db.Scan 即使不输出日志也可能提前格式化 SQL，是否展开参数由 InterpolateSQL 决定。
+// 使用 Row().Scan 时须检查其返回的错误，GORM Trace 无法记录后续的扫描错误。
 // ctx 已调用 logit.WithStart 时，每次 GORM Trace 还会以 MySQL_<Name> 为前缀自动编号记录下游耗时，
 // 供业务调用 logit.InfoDuration 汇总；未调用 WithStart 时跳过。
-// 创建时使用内部超时 context，连接、验活与版本探测共用 InitTimeout；完成后释放，业务查询不继承它。
 //
 // 单个逻辑下游可显式初始化默认客户端，省去每次按名称查询。cfg 已由应用构造：
 //

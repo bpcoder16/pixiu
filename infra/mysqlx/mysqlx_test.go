@@ -327,6 +327,32 @@ func TestNewRejectsInvalidConfiguration(t *testing.T) {
 	}
 }
 
+func TestNewPreservesConnectorError(t *testing.T) {
+	cfg := Config{
+		Name: "orders",
+		Master: Endpoint{
+			Host:      "127.0.0.1",
+			Database:  "orders",
+			Username:  "reader",
+			Password:  "test-password",
+			TLSConfig: "mysqlx-unregistered-tls",
+		},
+	}
+	client, err := New(cfg)
+	if client != nil || err == nil {
+		t.Fatalf("未注册的 TLS 配置应导致初始化失败: client=%v err=%v", client, err)
+	}
+	if !strings.HasPrefix(err.Error(), `mysqlx: endpoint "master" has invalid driver settings`) {
+		t.Fatalf("驱动配置错误缺少端点或失败阶段: %v", err)
+	}
+	if cause := errors.Unwrap(err); cause == nil || !strings.Contains(cause.Error(), cfg.Master.TLSConfig) {
+		t.Fatalf("未保留驱动返回的 TLS 配置错误: %v", err)
+	}
+	if strings.Contains(err.Error(), cfg.Master.Password) || strings.Contains(err.Error(), "@tcp(") {
+		t.Fatal("驱动配置错误泄露密码或 DSN")
+	}
+}
+
 func TestNewRejectsWhitespaceName(t *testing.T) {
 	for _, name := range []string{"", " \t"} {
 		client, err := New(Config{Name: name})
@@ -486,6 +512,30 @@ func TestGORMTraceAndSlaveRouting(t *testing.T) {
 	}
 }
 
+func TestDebugRespectsLogSQL(t *testing.T) {
+	buf, ctx := captureRecords(t)
+	for _, logSQL := range []bool{false, true} {
+		buf.Reset()
+		l := newTraceLogger(Config{
+			Name:          "orders",
+			SlowThreshold: time.Hour,
+			LogSQL:        logSQL,
+		}, "master")
+		// 从 Warn 开始，确认 Debug 能启用 Info，但不能绕过 LogSQL。
+		db := newDryRunDB(t, l.LogMode(logger.Warn)).Session(&gorm.Session{DryRun: true})
+		if err := db.WithContext(ctx).Debug().Find(&[]testRow{}).Error; err != nil {
+			t.Fatal(err)
+		}
+		records := parseRecords(t, buf)
+		if !logSQL && len(records) != 0 {
+			t.Fatalf("Debug 绕过了 LogSQL=false: %v", records)
+		}
+		if logSQL && (len(records) != 1 || records[0]["level"] != "INFO") {
+			t.Fatalf("LogSQL=true 时 Debug 应输出一条 Info 查询日志: %v", records)
+		}
+	}
+}
+
 func TestGORMInterpolatedSQL(t *testing.T) {
 	buf, ctx := captureRecords(t)
 	db := newDryRunDB(t, newTraceLogger(Config{Name: "orders", SlowThreshold: time.Second, LogSQL: true, InterpolateSQL: true}, "master"))
@@ -516,6 +566,11 @@ func TestSlaveFallbackAndConcurrentSelection(t *testing.T) {
 	client := testClusterClient(t, master, nil)
 	if got := client.SlaveDB(ctx); got.Config.Logger != master.Config.Logger || got.Statement.Context != ctx {
 		t.Fatalf("无从库时没有使用主库或传递 context: %v", got)
+	}
+
+	client = testClusterClient(t, master, nil, slaveA)
+	if got := client.SlaveDB(ctx); got.Config.Logger != slaveA.Config.Logger || got.Statement.Context != ctx {
+		t.Fatalf("单从库时没有使用指定从库或传递 context: %v", got)
 	}
 
 	client = testClusterClient(t, master, nil, slaveA, slaveB)

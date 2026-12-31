@@ -27,8 +27,10 @@
 // # 按原文包含匹配
 //
 // WhereLikeContains(tx, queryKey, keyword) 为已有 GORM 查询追加 LIKE 包含条件，不执行查询。
-// queryKey 必须是代码指定的数据库列名，通过标识符引用，不能传入 SQL 表达式。
-// keyword 使用参数绑定，内部将 !、%、_ 转义后添加两侧的 %，并显式使用 ESCAPE '!'。
+// tx 须为非 nil 的 GORM 会话，数据库须支持 LIKE ... ESCAPE '!'。
+// queryKey 须为代码指定的非空列名，可用表名或别名限定（如 records.title 或 r.title）。
+// GORM 将列名作为标识符引用，不得直接使用外部输入或 SQL 表达式。
+// keyword 使用参数绑定，内部将 !、%、_ 转义后在两侧添加 %。
 // 空关键词原样返回 tx；非空关键词不清理空白，原有查询条件及 Context 继续保留。
 // 以下示例中的 db 为已有 GORM 会话，records 为调用方的查询结果切片：
 //

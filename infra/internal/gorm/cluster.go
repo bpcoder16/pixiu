@@ -83,6 +83,9 @@ func (c *Cluster) Slave(ctx context.Context) *gormlib.DB {
 	if len(c.slaves) == 0 {
 		return c.master.WithContext(ctx)
 	}
+	if len(c.slaves) == 1 {
+		return c.slaves[0].WithContext(ctx)
+	}
 	index := (c.nextSlave.Add(1) - 1) % uint64(len(c.slaves))
 	return c.slaves[index].WithContext(ctx)
 }

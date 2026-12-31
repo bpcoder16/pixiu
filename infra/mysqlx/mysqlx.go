@@ -32,17 +32,18 @@ type Endpoint struct {
 	Username string
 	// Password 是连接密码，可以为空；调用方不要将其写入日志。
 	Password string
-	// Charset 是连接字符集，空值使用 utf8mb4。
+	// Charset 在每条物理连接建立时设置，空值使用 utf8mb4。
+	// 非空时须为可信配置中的有效 MySQL 字符集名，不直接使用请求参数。
 	Charset string
 	// Location 是解析时间值时使用的 Go 时区名称，空值使用 Asia/Shanghai；不修改 MySQL 会话时区。
 	Location string
 	// TLSConfig 是 MySQL 驱动识别的 TLS 配置名，空值不配置 TLS。
 	TLSConfig string
-	// DialTimeout 是建立连接的超时，零值不设置驱动级超时。
+	// DialTimeout 限制单次 TCP 拨号，零值不设置驱动级超时。
 	DialTimeout time.Duration
-	// ReadTimeout 是读取连接数据的超时，零值不设置驱动级超时。
+	// ReadTimeout 限制单次网络读取，零值不设置驱动级超时。
 	ReadTimeout time.Duration
-	// WriteTimeout 是写入连接数据的超时，零值不设置驱动级超时。
+	// WriteTimeout 限制单次网络写入，零值不设置驱动级超时。
 	WriteTimeout time.Duration
 	// Pool 是此端点的连接池配置，零值使用 Pool 的默认值。
 	Pool Pool
@@ -62,13 +63,16 @@ type Config struct {
 	SessionTimeZone string
 	// SlowThreshold 是慢查询阈值，零值默认 200 毫秒；无其他错误且耗时严格超过阈值时记录 Warn。
 	SlowThreshold time.Duration
-	// LogSQL 控制是否为正常查询记录包含 SQL 的 Info 日志；慢查询和错误始终包含 SQL。
+	// LogSQL 控制普通查询的 Info 日志，不影响慢查询和错误日志。
+	// 查询日志仍受 GORM 和 logit 的日志级别过滤。
 	LogSQL bool
 	// InterpolateSQL 控制日志 SQL 是否用参数值替换占位符；开启后可能记录业务数据。
 	InterpolateSQL bool
 }
 
-// Client 持有一个主库及零个或多个从库的 GORM 连接池。
+// Client 管理主库和各从库的独立连接池，支持并发获取会话。
+// 零值不可用。通过 New、NewNamed 或 NewDefault 创建，复用返回的指针，不要复制 Client 值。
+// 所有使用方结束后，New 创建的实例由创建者调用 Close，命名和默认实例由 CloseAll 统一关闭。
 type Client struct {
 	cluster gormcore.Cluster
 }
@@ -200,7 +204,7 @@ func normalizePool(pool Pool) (Pool, error) {
 func open(ctx context.Context, cfg Config, prepared preparedEndpoint) (*gorm.DB, *sql.DB, error) {
 	connector, err := mysqldriver.NewConnector(prepared.driver)
 	if err != nil {
-		return nil, nil, fmt.Errorf("mysqlx: endpoint %q has invalid driver settings", prepared.name)
+		return nil, nil, fmt.Errorf("mysqlx: endpoint %q has invalid driver settings: %w", prepared.name, err)
 	}
 	sqlDB := sql.OpenDB(connector)
 	if err := gormcore.ConfigureAndPing(ctx, sqlDB, prepared.pool); err != nil {

@@ -15,8 +15,10 @@ func escapeLike(keyword string) string {
 	return likeReplacer.Replace(keyword)
 }
 
-// WhereLikeContains 为指定列添加按关键词原文包含匹配的条件，关键词为空时保留原查询。
-// queryKey 为代码指定的数据库列名，通过标识符引用，不能传入 SQL 表达式。
+// WhereLikeContains 追加 LIKE 条件，匹配指定列中包含 keyword 原文的记录。
+// tx 须为非 nil 的 GORM 会话，数据库须支持 LIKE ... ESCAPE '!'。
+// queryKey 须为代码指定的非空列名（如 title 或 r.title），不得直接使用外部输入或 SQL 表达式。
+// 空关键词原样返回 tx。非空关键词中的 !、%、_ 经转义后按字面匹配，匹配模式通过参数绑定。
 func WhereLikeContains(tx *gorm.DB, queryKey, keyword string) *gorm.DB {
 	if keyword == "" {
 		return tx
