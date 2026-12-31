@@ -6,25 +6,30 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/bpcoder16/pixiu/infra/internal/named"
 )
 
 type testClient struct {
-	closed atomic.Int32
-	err    error
+	closed  atomic.Int32
+	onClose func()
+	err     error
 }
 
 func (c *testClient) Close() error {
 	c.closed.Add(1)
+	if c.onClose != nil {
+		c.onClose()
+	}
 	return c.err
 }
 
-func assertPanic(t *testing.T, want string, run func()) {
+func assertPanic(t *testing.T, want any, run func()) {
 	t.Helper()
 	defer func() {
 		if got := recover(); got != want {
-			t.Fatalf("panic = %v, want %q", got, want)
+			t.Fatalf("panic = %v, want %v", got, want)
 		}
 	}()
 	run()
@@ -204,4 +209,113 @@ func TestCreateFailureAndCloseErrors(t *testing.T) {
 			t.Fatalf("客户端关闭 %d 次, want 1", got)
 		}
 	}
+}
+
+func TestCloseAllEmpty(t *testing.T) {
+	registry := named.New[*testClient]("example")
+	for range 2 {
+		if err := registry.CloseAll(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertPanic(t, "example: named clients closed", func() {
+		registry.MustDefault()
+	})
+}
+
+type panicMessage struct {
+	formatted bool
+}
+
+func (m *panicMessage) String() string {
+	m.formatted = true
+	return "close failed"
+}
+
+func TestCloseAllSinglePanic(t *testing.T) {
+	registry := named.New[*testClient]("example")
+	value := &panicMessage{}
+	client, err := registry.Create("orders", func() (*testClient, error) {
+		return &testClient{onClose: func() { panic(value) }}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertPanic(t, value, func() { _ = registry.CloseAll() })
+	err = registry.CloseAll()
+	if err == nil || value.formatted || client.closed.Load() != 1 {
+		t.Fatal("关闭结果丢失、提前格式化 panic 或重复关闭客户端")
+	}
+	if text := err.Error(); !strings.Contains(text, `example: close client "orders"`) || !strings.Contains(text, "close failed") {
+		t.Fatalf("关闭错误缺少客户端名或 panic 信息: %s", text)
+	}
+}
+
+func TestCloseAllConcurrentPanicsAndError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		registry := named.New[*testClient]("example")
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		closeErr := errors.New("close failed")
+		clients := map[string]*testClient{
+			"orders": {onClose: func() { panic("first panic") }},
+			"users": {onClose: func() {
+				<-release
+				panic("second panic")
+			}},
+			"reports": {
+				onClose: func() { <-release },
+				err:     closeErr,
+			},
+		}
+		for name, client := range clients {
+			if _, err := registry.Create(name, func() (*testClient, error) {
+				return client, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		panicked := make(chan any, 1)
+		go func() {
+			defer func() { panicked <- recover() }()
+			_ = registry.CloseAll()
+		}()
+		// 两个回调阻塞时，第一个 panic 应已被捕获，不依赖注册表的遍历顺序。
+		synctest.Wait()
+		for name, client := range clients {
+			if client.closed.Load() != 1 {
+				t.Errorf("客户端 %q 未并发开始关闭", name)
+			}
+		}
+		if len(panicked) != 0 {
+			t.Fatal("未等待全部关闭回调结束就返回或重抛了 panic")
+		}
+		assertPanic(t, "example: named clients closed", func() {
+			registry.MustGet("orders")
+		})
+		if _, err := registry.Create("later", func() (*testClient, error) {
+			t.Fatal("关闭期间仍执行了构造")
+			return nil, nil
+		}); err == nil {
+			t.Fatal("关闭期间仍能登记")
+		}
+
+		waiting := make(chan error, 1)
+		go func() { waiting <- registry.CloseAll() }()
+		unblock()
+		if got := <-panicked; got != "first panic" {
+			t.Fatalf("首次关闭重抛了 %v", got)
+		}
+		err := <-waiting
+		if !errors.Is(err, closeErr) || registry.CloseAll() != err {
+			t.Fatalf("等待方与重复调用未获得同一汇总错误: %v", err)
+		}
+		for _, want := range []string{`"orders"`, `"users"`, `"reports"`, "first panic", "second panic"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("汇总错误缺少 %q: %v", want, err)
+			}
+		}
+	})
 }

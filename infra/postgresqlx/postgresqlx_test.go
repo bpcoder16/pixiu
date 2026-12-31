@@ -17,7 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/stdlib"
-	gormpostgres "gorm.io/driver/postgres"
+	_ "github.com/mattn/go-sqlite3"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -389,10 +389,7 @@ func dryRunDB(t *testing.T, l logger.Interface) *gorm.DB {
 	}
 	sqlDB := stdlib.OpenDB(*conn)
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	db, err := gorm.Open(gormpostgres.New(gormpostgres.Config{Conn: sqlDB}), &gorm.Config{
-		DisableAutomaticPing: true,
-		Logger:               l,
-	})
+	db, err := gormcore.Open(sqlDB, newDialector(sqlDB), l)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -446,7 +443,7 @@ func TestGORMQueryRoutingAndInterpolation(t *testing.T) {
 	for i, name := range []string{"master", "slave-1", "slave-2"} {
 		details := records[i][logit.DownstreamDetailsKey].(map[string]any)
 		if records[i]["level"] != "INFO" || details["endpoint"] != name ||
-			!strings.Contains(details["sql"].(string), "token = $1") {
+			details["sql"] != `SELECT * FROM "test_rows" WHERE token = $1` {
 			t.Fatalf("第 %d 条查询日志错误: %v", i, records[i])
 		}
 	}
@@ -463,6 +460,90 @@ func TestGORMQueryRoutingAndInterpolation(t *testing.T) {
 	records = parseRecords(t, buf)
 	if len(records) != 4 || !strings.Contains(records[3][logit.DownstreamDetailsKey].(map[string]any)["sql"].(string), "hidden-secret") {
 		t.Fatalf("显式插值未生效: %v", records)
+	}
+}
+
+func TestPostgresDialector(t *testing.T) {
+	client, err := New(Config{
+		Name:   "orders",
+		Master: testPostgresEndpoint(t, ""),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	dialect := client.MasterDB(t.Context()).Dialector
+	if _, ok := dialect.(interface {
+		Apply(*gorm.Config) error
+		gorm.ErrorTranslator
+		gorm.SavePointerDialectorInterface
+	}); !ok || dialect.Name() != "postgres" {
+		t.Fatalf("PostgreSQL 方言能力丢失: %T", dialect)
+	}
+	const query = "SELECT '$1' AS literal"
+	if got := dialect.Explain(query); got != query {
+		t.Fatalf("无参数 SQL 被改写: %q", got)
+	}
+}
+
+func TestScanSQLLogging(t *testing.T) {
+	// SQLite 仅负责执行带 $1、$2 的查询，SQL 生成及日志仍走 PostgreSQL 方言。
+	pool, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	buf, ctx := captureRecords(t)
+	for _, interpolate := range []bool{false, true} {
+		cfg := Config{
+			Name:           "orders",
+			SlowThreshold:  time.Nanosecond,
+			InterpolateSQL: interpolate,
+		}
+		db, err := gormcore.Open(pool, newDialector(pool), newTraceLogger(cfg, "master"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Scan 沿用客户端过滤，Row 沿用会话过滤，两者均由会话 Logger 输出。
+		cfg.InterpolateSQL = !interpolate
+		session := db.Session(&gorm.Session{
+			Context: ctx,
+			Logger:  newTraceLogger(cfg, "session"),
+		})
+		buf.Reset()
+		const query = "SELECT ? AS token, ? AS status"
+		var row struct {
+			Token  string
+			Status int
+		}
+		if err := session.Raw(query, "hidden-secret", 7).Scan(&row).Error; err != nil || row.Token != "hidden-secret" || row.Status != 7 {
+			t.Fatalf("Scan 绑定参数错误: row=%+v err=%v", row, err)
+		}
+		const missing = " FROM missing_orders"
+		if err := session.Raw(query+missing, "hidden-secret", 7).Scan(&row).Error; err == nil {
+			t.Fatal("查询不存在的表应失败")
+		}
+		if err := session.Raw(query, "hidden-secret", 7).Row().Scan(&row.Token, &row.Status); err != nil {
+			t.Fatal(err)
+		}
+
+		scanSQL, rowSQL := "SELECT $1 AS token, $2 AS status", "SELECT 'hidden-secret' AS token, 7 AS status"
+		if interpolate {
+			scanSQL, rowSQL = rowSQL, scanSQL
+		}
+		records := parseRecords(t, buf)
+		if len(records) != 3 {
+			t.Fatalf("期望两条 Scan 及一条 Row 日志: %s", buf)
+		}
+		for i, want := range []string{scanSQL, scanSQL + missing, rowSQL} {
+			details := records[i][logit.DownstreamDetailsKey].(map[string]any)
+			if details["sql"] != want || details["endpoint"] != "session" {
+				t.Errorf("插值=%t，第 %d 条日志应由会话输出 %q，得到 %v", interpolate, i, want, details)
+			}
+		}
+		if records[0]["level"] != "WARN" || records[1]["level"] != "ERROR" || records[2]["level"] != "WARN" {
+			t.Fatalf("慢查询或错误日志分级不符: %s", buf)
+		}
 	}
 }
 

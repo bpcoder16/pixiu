@@ -25,6 +25,7 @@ type PoolConfig struct {
 }
 
 // NormalizePool 校验参数并应用模块默认值；默认空闲数不超过生效后的打开数。
+// 调用方须保证 defaults 各项非负，且 defaults.MaxOpenConns 大于零。
 func NormalizePool(pool, defaults PoolConfig) (PoolConfig, error) {
 	if pool.MaxOpenConns < 0 || pool.MaxIdleConns < 0 || pool.ConnMaxLifetime < 0 || pool.ConnMaxIdleTime < 0 {
 		return PoolConfig{}, errors.New("negative pool setting")
@@ -48,6 +49,7 @@ func NormalizePool(pool, defaults PoolConfig) (PoolConfig, error) {
 }
 
 // ConfigureAndPing 设置池参数并验活；验活失败时关闭连接池。
+// ctx 和 pool 均须非 nil，cfg 须已按模块规则归一化。
 // context 错误优先；网络超时且初始化期限已到时统一返回 context.DeadlineExceeded。
 func ConfigureAndPing(ctx context.Context, pool *sql.DB, cfg PoolConfig) error {
 	pool.SetMaxOpenConns(cfg.MaxOpenConns)
@@ -82,7 +84,8 @@ func (l rowLogger) ParamsFilter(ctx context.Context, sql string, params ...any) 
 }
 
 // Open 用已验活的连接池初始化 GORM；可选配置不能覆盖共享的 Logger 和禁用自动 Ping 约定。
-// 方言或日志回调初始化失败时关闭连接池。
+// pool、dialector 和传入的各个 configure 回调均须非 nil。方言须使用该连接池。
+// Open 返回错误时已关闭连接池，成功后由调用方负责关闭或交给 Cluster 管理。
 func Open(pool *sql.DB, dialector gormlib.Dialector, diagnostic logger.Interface, configure ...func(*gormlib.Config)) (*gormlib.DB, error) {
 	config := &gormlib.Config{}
 	for _, apply := range configure {

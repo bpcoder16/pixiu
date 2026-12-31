@@ -234,6 +234,25 @@ func normalizePool(pool Pool) (Pool, error) {
 	})
 }
 
+// 嵌入具体方言，保留 GORM 初始化、错误翻译和事务保存点等可选能力。
+type postgresDialector struct {
+	*gormpostgres.Dialector
+}
+
+func newDialector(pool *sql.DB) gorm.Dialector {
+	return postgresDialector{Dialector: &gormpostgres.Dialector{
+		Config: &gormpostgres.Config{Conn: pool},
+	}}
+}
+
+func (d postgresDialector) Explain(sql string, vars ...any) string {
+	// ParamsFilter 隐去参数后，原生 Explain 仍会将 $1 改成 $1$。
+	if len(vars) == 0 {
+		return sql
+	}
+	return d.Dialector.Explain(sql, vars...)
+}
+
 func open(ctx context.Context, cfg Config, prepared preparedEndpoint) (*gorm.DB, *sql.DB, error) {
 	sqlDB := stdlib.OpenDB(*prepared.driver, stdlib.OptionAfterConnect(func(_ context.Context, conn *pgx.Conn) error {
 		registerTimestampLocation(conn.TypeMap(), prepared.location)
@@ -242,9 +261,7 @@ func open(ctx context.Context, cfg Config, prepared preparedEndpoint) (*gorm.DB,
 	if err := gormcore.ConfigureAndPing(ctx, sqlDB, prepared.pool); err != nil {
 		return nil, nil, initializationError("ping", prepared.name, err)
 	}
-	db, err := gormcore.Open(sqlDB, gormpostgres.New(gormpostgres.Config{
-		Conn: sqlDB,
-	}), newTraceLogger(cfg, prepared.name))
+	db, err := gormcore.Open(sqlDB, newDialector(sqlDB), newTraceLogger(cfg, prepared.name))
 	if err != nil {
 		return nil, nil, initializationError("initialize", prepared.name, err)
 	}

@@ -35,6 +35,10 @@
 //	}
 //	return client.SlaveDB(ctx).First(&order, id).Error
 //
+// MasterDB 和 SlaveDB 返回的会话使用包装后的 PostgreSQL 方言，以保留日志中的 SQL 占位符。
+// 判断数据库类型请使用 db.Dialector.Name() == "postgres"。将 db.Dialector 直接断言为
+// *postgres.Dialector 会失败。
+//
 // 在 MasterDB(ctx) 返回的 GORM 会话上分批写入模型切片，批大小须为正数。
 //
 //	return client.MasterDB(ctx).CreateInBatches(&orders, 500).Error

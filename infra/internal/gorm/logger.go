@@ -9,7 +9,10 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-// Config 配置 GORM 日志核心。调用方负责先归一化慢查询阈值。
+// Config 配置 GORM 日志核心。调用方须在创建 Logger 前归一化 SlowThreshold。
+// Message 和 Name 分别标识数据库类型和逻辑库名，均须非空。
+// DurationPrefix 必填，通常取 Message + "_" + Name。若为空、"self" 或 "total"，
+// LogTrace 会在日志级别过滤前 panic。
 type Config struct {
 	Message        string
 	Name           string

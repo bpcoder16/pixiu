@@ -10,7 +10,8 @@ import (
 	gormlib "gorm.io/gorm"
 )
 
-// Cluster 持有 GORM 主从会话及其底层连接池。初始化阶段登记，查询阶段只读。
+// Cluster 持有 GORM 主从会话及其底层连接池。启动时用 BuildCluster 初始化一次，
+// 成功后可并发获取会话。首次使用后不得复制或重新初始化。
 type Cluster struct {
 	master    *gormlib.DB
 	slaves    []*gormlib.DB
@@ -37,6 +38,8 @@ func (c *Cluster) addSlave(db *gormlib.DB, pool *sql.DB) {
 }
 
 // BuildCluster 依次打开主库与从库；回调失败时关闭已登记的连接池。
+// cluster 和 open 均须非 nil。open 成功时须返回非 nil 的 *gorm.DB，
+// 返回的非 nil 连接池由 Cluster 统一管理。
 // 回调失败时若返回了连接池，由此函数关闭；否则回调须自行关闭尚未交出的连接池。
 // 构建失败后的 Cluster 不可重用。
 func BuildCluster[T any](
@@ -78,7 +81,7 @@ func (c *Cluster) Master(ctx context.Context) *gormlib.DB {
 	return c.master.WithContext(ctx)
 }
 
-// Slave 返回绑定请求 context 的从库会话；无从库时回退主库。
+// Slave 返回绑定请求 context 的从库会话，无从库时回退主库。调用方保证 ctx 非 nil。
 func (c *Cluster) Slave(ctx context.Context) *gormlib.DB {
 	if len(c.slaves) == 0 {
 		return c.master.WithContext(ctx)
