@@ -463,6 +463,30 @@ func TestGORMQueryRoutingAndInterpolation(t *testing.T) {
 	}
 }
 
+func TestDebugRespectsLogSQL(t *testing.T) {
+	buf, ctx := captureRecords(t)
+	for _, logSQL := range []bool{false, true} {
+		buf.Reset()
+		l := newTraceLogger(Config{
+			Name:          "orders",
+			SlowThreshold: time.Hour,
+			LogSQL:        logSQL,
+		}, "master")
+		// 从 Warn 开始，确认 Debug 能启用 Info，但不能绕过 LogSQL。
+		db := dryRunDB(t, l.LogMode(logger.Warn)).Session(&gorm.Session{DryRun: true})
+		if err := db.WithContext(ctx).Debug().Find(&[]testRow{}).Error; err != nil {
+			t.Fatal(err)
+		}
+		records := parseRecords(t, buf)
+		if !logSQL && len(records) != 0 {
+			t.Fatalf("Debug 绕过了 LogSQL=false: %v", records)
+		}
+		if logSQL && (len(records) != 1 || records[0]["level"] != "INFO") {
+			t.Fatalf("LogSQL=true 时 Debug 应输出一条 Info 查询日志: %v", records)
+		}
+	}
+}
+
 func TestPostgresDialector(t *testing.T) {
 	client, err := New(Config{
 		Name:   "orders",
@@ -551,11 +575,17 @@ func TestSlaveFallbackAndConcurrentSelection(t *testing.T) {
 	master := dryRunDB(t, newTraceLogger(Config{Name: "orders"}, "master"))
 	slaveA := dryRunDB(t, newTraceLogger(Config{Name: "orders"}, "slave-1"))
 	slaveB := dryRunDB(t, newTraceLogger(Config{Name: "orders"}, "slave-2"))
-	ctx := context.Background()
+	ctx := t.Context()
 	client := testClusterClient(t, master, nil)
 	if got := client.SlaveDB(ctx); got.Config.Logger != master.Config.Logger || got.Statement.Context != ctx {
-		t.Fatalf("无从库未回退主库: %v", got)
+		t.Fatalf("无从库时没有使用主库或传递 context: %v", got)
 	}
+
+	client = testClusterClient(t, master, nil, slaveA)
+	if got := client.SlaveDB(ctx); got.Config.Logger != slaveA.Config.Logger || got.Statement.Context != ctx {
+		t.Fatalf("单从库时没有使用指定从库或传递 context: %v", got)
+	}
+
 	client = testClusterClient(t, master, nil, slaveA, slaveB)
 	const count = 100
 	selected := make(chan logger.Interface, count)

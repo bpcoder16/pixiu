@@ -34,11 +34,12 @@ type Endpoint struct {
 	Database string
 	// Username 是必填的数据库用户名。
 	Username string
-	// Password 是连接密码，可以为空；调用方不要将其写入日志。
+	// Password 为空时 pgx 可能使用 PGPASSWORD 或密码文件。不要将密码写入日志。
 	Password string
 	// Charset 是客户端编码；空值或 UTF8/UTF-8 均使用 UTF8，其他编码无效。
 	Charset string
-	// Location 解释无时区 timestamp 的 Go 时区；空值使用 Asia/Shanghai。
+	// Location 指定读取无时区 timestamp 标量时使用的 Go 时区，默认 Asia/Shanghai。
+	// 不改变 timestamptz 的时刻或 PostgreSQL 会话时区。
 	Location string
 	// SSLMode 是 pgx 支持的 TLS 模式，空值使用 prefer。
 	SSLMode string
@@ -46,7 +47,8 @@ type Endpoint struct {
 	SSLRootCert string
 	SSLCert     string
 	SSLKey      string
-	// DialTimeout 是建立连接的超时，零值不设置驱动级超时。
+	// DialTimeout 限制地址解析后的拨号、TLS 握手和认证，切换地址时可能重新计时。
+	// 零值沿用 pgx 解析的配置，可能受 PGCONNECT_TIMEOUT 影响。
 	DialTimeout time.Duration
 	// Pool 是此端点的连接池配置，零值使用 Pool 的默认值。
 	Pool Pool
@@ -54,7 +56,8 @@ type Endpoint struct {
 
 // Config 配置一个逻辑 PostgreSQL 数据库及其日志行为。
 type Config struct {
-	// InitTimeout 限制全部端点连接、验活和版本探测的总耗时；零值默认 10 秒，负值无效。
+	// InitTimeout 限制配置解析后全部端点的地址解析、建连和验活总耗时。
+	// 零值默认 10 秒，负值无效。
 	InitTimeout time.Duration
 	// Name 是必填的逻辑库名，用作日志中的下游标识。
 	Name string
@@ -62,20 +65,24 @@ type Config struct {
 	Master Endpoint
 	// Slaves 是可选的从库配置；SlaveDB 轮询选择，未配置时回退主库。
 	Slaves []Endpoint
-	// SessionTimeZone 设置新连接的 PostgreSQL 会话时区；空值沿用服务端默认值。
+	// SessionTimeZone 设置新连接的 PostgreSQL 会话时区。
+	// 空值沿用 pgx 解析的配置（如 PGTZ），未指定时使用服务端默认值。
 	SessionTimeZone string
 	// SlowThreshold 是慢查询阈值，零值默认 200 毫秒；无其他错误且耗时严格超过阈值时记录 Warn。
 	SlowThreshold time.Duration
-	// LogSQL 控制正常查询是否记录带 SQL 的 Info 日志；慢查询和错误始终包含 SQL。
+	// LogSQL 控制普通查询的 Info 日志，不影响慢查询和错误日志。
+	// 查询日志仍受 GORM 和 logit 的日志级别过滤。
 	LogSQL bool
-	// InterpolateSQL 控制日志 SQL 是否用参数值替换占位符；开启后可能记录业务数据。
+	// InterpolateSQL 默认关闭，保留 SQL 占位符。开启后诊断 SQL 可能包含业务数据。
 	InterpolateSQL bool
 	// DisableStatementCache 禁用 pgx 自动命名预备语句缓存，改用 cache_describe
 	// 缓存参数和结果类型；类型描述未命中时多一次往返。
 	DisableStatementCache bool
 }
 
-// Client 持有一个主库及零个或多个从库的 GORM 连接池。
+// Client 管理主库和各从库的独立连接池，支持并发获取会话。
+// 零值不可用。复用 New、NewNamed 或 NewDefault 返回的指针，不要复制 Client 值。
+// 所有使用方结束后，独立客户端由创建者调用 Close，命名和默认客户端由应用统一调用 CloseAll。
 type Client struct {
 	cluster gormcore.Cluster
 }
@@ -174,13 +181,14 @@ func prepare(endpoint Endpoint, name, sessionTimeZone string, disableStatementCa
 	if endpoint.SSLKey != "" {
 		params.Set("sslkey", endpoint.SSLKey)
 	}
+	// pgx 不把查询参数中的 + 解码为空格。Encode 已将字面量 + 转为 %2B。
 	uri := url.URL{
 		Scheme:   "postgres",
 		User:     url.UserPassword(endpoint.Username, endpoint.Password),
 		Host:     net.JoinHostPort(endpoint.Host, strconv.Itoa(port)),
 		Path:     "/" + endpoint.Database,
 		RawPath:  "/" + url.PathEscape(endpoint.Database),
-		RawQuery: params.Encode(),
+		RawQuery: strings.ReplaceAll(params.Encode(), "+", "%20"),
 	}
 	driver, err := pgx.ParseConfig(uri.String())
 	if err != nil {
@@ -285,7 +293,8 @@ func initializationError(stage, endpoint string, err error) error {
 	return fmt.Errorf("postgresqlx: %s endpoint %q: %s", stage, endpoint, err)
 }
 
-// MasterDB 返回带 ctx 的主库会话。
+// MasterDB 返回绑定当前请求 ctx 的主库会话。传入 nil 会 panic。
+// 写入、事务和强一致读使用主库。事务内继续使用回调的 tx。
 func (c *Client) MasterDB(ctx context.Context) *gorm.DB {
 	if ctx == nil {
 		panic("postgresqlx: nil context")
@@ -293,7 +302,8 @@ func (c *Client) MasterDB(ctx context.Context) *gorm.DB {
 	return c.cluster.Master(ctx)
 }
 
-// SlaveDB 返回带 ctx 的从库会话；未配置从库时使用主库。
+// SlaveDB 返回绑定当前请求 ctx 的会话，适用于能接受复制延迟的读取。传入 nil 会 panic。
+// 未配置从库时回退主库，多个从库按配置顺序轮询。
 func (c *Client) SlaveDB(ctx context.Context) *gorm.DB {
 	if ctx == nil {
 		panic("postgresqlx: nil context")

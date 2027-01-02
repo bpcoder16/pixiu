@@ -169,12 +169,15 @@ func TestInitializationErrorKeepsContextAndSQLState(t *testing.T) {
 func TestPrepareReportsCertificateConfigurationCause(t *testing.T) {
 	endpoint := validEndpoint()
 	endpoint.SSLMode = "verify-full"
-	endpoint.SSLRootCert = filepath.Join(t.TempDir(), "missing-ca.pem")
-	_, err := prepare(endpoint, "master", "", false)
-	if err == nil || !strings.Contains(err.Error(), "missing-ca.pem") || !strings.Contains(err.Error(), "no such file") {
-		t.Fatalf("证书配置失败缺少原因: %v", err)
-	}
-	if strings.Contains(err.Error(), endpoint.Password) || strings.Contains(err.Error(), "postgres://") {
-		t.Fatalf("证书配置错误泄露凭据: %v", err)
+	dir := t.TempDir()
+	for _, name := range []string{"missing-ca.pem", "missing ca.pem", "missing+ca.pem", "missing ca+root.pem"} {
+		endpoint.SSLRootCert = filepath.Join(dir, name)
+		_, err := prepare(endpoint, "master", "", false)
+		if err == nil || !strings.Contains(err.Error(), endpoint.SSLRootCert) || !strings.Contains(err.Error(), "no such file") {
+			t.Fatalf("证书配置错误未保留路径 %q 或失败原因: %v", endpoint.SSLRootCert, err)
+		}
+		if strings.Contains(err.Error(), endpoint.Password) || strings.Contains(err.Error(), "postgres://") {
+			t.Fatalf("证书配置错误泄露凭据: %v", err)
+		}
 	}
 }

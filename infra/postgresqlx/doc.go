@@ -1,9 +1,11 @@
 // Package postgresqlx 提供基于 GORM 的 PostgreSQL 连接池、显式主从选择和统一查询日志。
 //
-// 创建入口只接收 Config，客户端由应用通过 Close 或 CloseAll 显式关闭。
-// InitTimeout 为全部主从端点共用的初始化超时，默认 10 秒；实际操作仍由请求 context 控制。
-// 应用启动时创建客户端，查询时传入请求 context；以下示例需导入 context、
-// github.com/bpcoder16/pixiu/infra/postgresqlx 和 gorm.io/gorm：
+// 启动时用 Config 创建并复用 *Client。每次独立操作用当前请求的 ctx 获取会话，不跨请求复用查询链。
+// 全部主从端点共用 InitTimeout，默认 10 秒。业务操作应通过请求 context 设置期限。
+// 等待所有使用方结束后，独立客户端由创建者调用 Close，命名和默认客户端由应用统一调用 CloseAll。
+//
+// 示例中 order 是待写入的 Order，ID 为自增主键。
+// 以下示例需导入 github.com/bpcoder16/pixiu/infra/postgresqlx 和 gorm.io/gorm。
 //
 //	client, err := postgresqlx.New(postgresqlx.Config{
 //	    Name: "orders",
@@ -33,18 +35,25 @@
 //	}); err != nil {
 //	    return err
 //	}
-//	return client.SlaveDB(ctx).First(&order, id).Error
+//	var created Order
+//	return client.MasterDB(ctx).First(&created, order.ID).Error
+//
+// 查询已有订单时，若能接受复制延迟，可使用从库。
+//
+//	var existing Order
+//	return client.SlaveDB(ctx).First(&existing, "id = ?", id).Error
 //
 // MasterDB 和 SlaveDB 返回的会话使用包装后的 PostgreSQL 方言，以保留日志中的 SQL 占位符。
 // 判断数据库类型请使用 db.Dialector.Name() == "postgres"。将 db.Dialector 直接断言为
 // *postgres.Dialector 会失败。
 //
-// 在 MasterDB(ctx) 返回的 GORM 会话上分批写入模型切片，批大小须为正数。
+// 在 MasterDB(ctx) 返回的会话上分批写入，批大小须为正数。
+// 扩展查询协议下单条 SQL 最多绑定 65,535 个参数，选择批大小时应计入额外参数。
 //
 //	return client.MasterDB(ctx).CreateInBatches(&orders, 500).Error
 //
-// 启用默认事务时，各批共用一个事务。失败后 RowsAffected 可能包含已回滚的行，
-// 重试前应检查输入模型中已回填的 ID 和时间戳。
+// 启用默认事务时，各批共用一个事务。失败后不能用 RowsAffected 推断已提交行数。
+// 重试前应核实提交结果，检查输入模型中已回填的 ID 和时间戳。
 //
 // 多个逻辑库可用 NewNamed 按 Config.Name 创建并登记；Named 按名称取得共享客户端。
 // 使用 lifecycle 统一管理资源时，由应用先登记日志关闭函数，再登记 CloseAll；
@@ -53,7 +62,9 @@
 // github.com/bpcoder16/pixiu/logit，logger 已由调用方创建：
 //
 //	var stack lifecycle.Stack
-//	if err := stack.Register(func() error { return logit.Close(logger) }); err != nil {
+//	if err := stack.Register(func() error {
+//	    return logit.Close(logger)
+//	}); err != nil {
 //	    return err
 //	}
 //	if err := stack.Register(postgresqlx.CloseAll); err != nil {
@@ -68,21 +79,20 @@
 //	// 停止使用命名客户端的任务后，统一关闭连接池，最后关闭日志。
 //	return stack.Close()
 //
-// 业务仓库决定是否执行自动迁移，模型只传给主库。事务和要求读己之写的查询使用
-// MasterDB；其他可接受从库延迟的读取可使用 SlaveDB。GORM 的 Info、Warn、Error
-// 诊断消息按对应级别记录；LogSQL 只控制正常查询的 SQL 日志。
-// Raw(...).Scan(...) 的插值由客户端 InterpolateSQL 控制；Session 更换 Logger 后，
-// 日志仍由会话 Logger 接收，但其 ParameterizedQueries 不覆盖 Scan 的插值配置。
-// 需要隐藏绑定参数时，在创建客户端时设置 InterpolateSQL=false；普通 Row/Rows 沿用会话过滤规则。
-// Charset 固定为 UTF8；Location 默认 Asia/Shanghai，只解释无时区 timestamp，不改变 timestamptz。
-// DisableStatementCache 禁用 pgx 自动命名预备语句缓存，改用 cache_describe 按数据库参数类型编码，
-// 保留无时区 timestamp 的年月日时分秒及 timestamptz 的时刻；此开关不禁止显式 Prepare 或 GORM PrepareStmt。
-// 类型描述未命中时多一次往返，后续复用描述；表结构或 search_path 变化可能使描述失效并导致查询报错，
-// 模块不自动重试。代理须支持扩展查询协议的 Parse/Describe。
-// 初始化错误保留网络、TLS 和证书配置的具体原因，服务端错误保留 SQLSTATE；
+// 应用决定是否执行自动迁移。迁移、写入、事务和写后立即读取使用 MasterDB，事务内使用回调的 tx。
+// Charset 固定为 UTF8。Location 默认 Asia/Shanghai，用于读取无时区 timestamp 标量，
+// 不改变 timestamptz。SessionTimeZone 单独设置会话时区，留空时可能继承 PGTZ。
+// DisableStatementCache 改用 cache_describe 缓存类型描述，代理须支持扩展查询协议的 Parse/Describe。
+// 表结构或 search_path 变化可能使描述失效，模块不主动重试。显式 Prepare 和 GORM PrepareStmt 仍可用。
+// 初始化错误保留网络、TLS 和证书配置的具体原因，服务端错误保留 SQLSTATE。
 // 返回错误不携带完整连接 URI 或含凭据的驱动配置。
-// ctx 已调用 logit.WithStart 时，每次 GORM Trace 以 PostgreSQL_<Name> 为前缀自动编号记录下游耗时，
-// 供业务调用 logit.InfoDuration 汇总；直接调用底层 *sql.DB 不经过 Trace。
+//
+// LogSQL 只控制普通查询的 Info 日志，Debug() 不会绕过此开关。慢查询、错误和诊断消息仍受级别过滤。
+// db.Scan 即使不输出日志也可能提前格式化 SQL。插值由客户端 InterpolateSQL 控制，默认保留占位符。
+// 更换会话 Logger 后，Scan 日志由新 Logger 接收，其 ParameterizedQueries 不覆盖客户端的插值设置。
+// 普通 Row/Rows 沿用会话过滤规则。使用 Row().Scan 时须检查 Scan 返回的错误，GORM Trace 已经结束。
+// ctx 启用计时后，每次 GORM Trace 都会以 PostgreSQL_<Name> 为前缀自动编号登记下游耗时，
+// 供 logit.InfoDuration 汇总。关闭查询日志不影响计时，直接调用底层 *sql.DB 不经过 Trace。
 //
 // 单个逻辑下游可显式初始化默认客户端，省去每次按名称查询。cfg 已由应用构造：
 //
