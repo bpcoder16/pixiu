@@ -113,7 +113,7 @@ func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")
-		http.Error(w, "GET required", http.StatusMethodNotAllowed)
+		serveError(w, "GET required", http.StatusMethodNotAllowed)
 		return
 	}
 	if name == "" {
@@ -129,15 +129,16 @@ func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	param, valid := parameter(name, r.URL.RawQuery)
 	if !valid {
-		http.Error(w, "invalid profiling parameters", http.StatusBadRequest)
+		serveError(w, "invalid profiling parameters", http.StatusBadRequest)
 		return
 	}
-	// 快照导出不会主动检查请求取消，计时采集也有启动成本，先跳过已取消的请求。
+	// 采集前跳过已取消的请求，显式返回 503 以免 net/http 补发空的 200 响应。
 	if r.Context().Err() != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 	if !capture.TryLock() {
-		http.Error(w, "profiling in progress", http.StatusTooManyRequests)
+		serveError(w, "profiling in progress", http.StatusTooManyRequests)
 		return
 	}
 	defer capture.Unlock()
@@ -155,6 +156,12 @@ func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			panic(http.ErrAbortHandler)
 		}
 	}
+}
+
+// go tool pprof 通过该响应头识别并展示纯文本错误详情。
+func serveError(w http.ResponseWriter, message string, status int) {
+	w.Header().Set("X-Go-Pprof", "1")
+	http.Error(w, message, status)
 }
 
 // 每个端点只接受一个参数，拒绝重复键、强制 GC 和无界时长。
@@ -206,13 +213,12 @@ func timed(w http.ResponseWriter, r *http.Request, name string, duration time.Du
 		writeTimeout = duration + time.Second
 	}
 	if err := setCaptureWriteDeadline(w, r, writeTimeout); err != nil && !errors.Is(err, http.ErrNotSupported) {
-		http.Error(w, "cannot set "+name+" write deadline", http.StatusInternalServerError)
+		serveError(w, "cannot set "+name+" write deadline", http.StatusInternalServerError)
 		return
 	}
 	if err := start(w); err != nil {
 		// 其他组件可能已启动进程采集，不能调用 Stop 结束它的会话。
-		w.Header().Del("Content-Type")
-		http.Error(w, "profiling in progress", http.StatusTooManyRequests)
+		serveError(w, "profiling in progress", http.StatusTooManyRequests)
 		return
 	}
 	defer stop()

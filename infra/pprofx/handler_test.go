@@ -50,7 +50,8 @@ func TestEndpoints(t *testing.T) {
 		if trace.IsEnabled() {
 			t.Fatal("构造 Handler 或访问目录不应启动跟踪")
 		}
-		if index.Code != 200 || index.Header().Get("Cache-Control") != "no-store" {
+		if index.Code != 200 || index.Header().Get("Cache-Control") != "no-store" ||
+			index.Result().Header.Get("X-Go-Pprof") != "" {
 			t.Fatalf("目录响应 = %v", index.Result())
 		}
 		for _, name := range tc.enabled {
@@ -62,7 +63,9 @@ func TestEndpoints(t *testing.T) {
 			}
 		}
 		for _, name := range append(tc.disabled, "cmdline", "symbol", "threadcreate", "unknown", "heap/x", "../heap") {
-			if strings.Contains(index.Body.String(), "/debug/pprof/"+name) || get(tc.h, name).Code != 404 {
+			w := get(tc.h, name)
+			if strings.Contains(index.Body.String(), "/debug/pprof/"+name) || w.Code != 404 ||
+				w.Result().Header.Get("X-Go-Pprof") != "" {
 				t.Fatalf("意外暴露 %s", name)
 			}
 		}
@@ -74,7 +77,8 @@ func TestEndpoints(t *testing.T) {
 
 func checkProfile(t *testing.T, w *httptest.ResponseRecorder) {
 	t.Helper()
-	if w.Code != 200 || w.Header().Get("Content-Type") != "application/octet-stream" {
+	if w.Code != 200 || w.Header().Get("Content-Type") != "application/octet-stream" ||
+		w.Result().Header.Get("X-Go-Pprof") != "" {
 		t.Fatalf("采集响应 = %d %v", w.Code, w.Header())
 	}
 	z, err := gzip.NewReader(w.Body)
@@ -87,12 +91,25 @@ func checkProfile(t *testing.T, w *httptest.ResponseRecorder) {
 	}
 }
 
+func checkPprofError(t *testing.T, target string, w *httptest.ResponseRecorder, status int, message string) {
+	t.Helper()
+	header := w.Result().Header
+	if marker := header.Get("X-Go-Pprof"); marker != "1" {
+		t.Errorf("%s 返回 HTTP %d，X-Go-Pprof = %q，期望 1", target, w.Code, marker)
+	}
+	if w.Code != status || !strings.HasPrefix(header.Get("Content-Type"), "text/plain") ||
+		w.Body.String() != message+"\n" {
+		t.Errorf("%s 期望 HTTP %d 和纯文本 %q，得到 %d %v %q", target, status, message, w.Code, header, w.Body)
+	}
+}
+
 func TestParameters(t *testing.T) {
 	h := NewWithConfig(Config{EnableBlock: true})
 	for _, method := range []string{"POST", "HEAD", "PUT"} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(method, "/debug/pprof/heap", nil))
-		if w.Code != 405 || w.Header().Get("Allow") != "GET" {
+		checkPprofError(t, method, w, http.StatusMethodNotAllowed, "GET required")
+		if w.Header().Get("Allow") != "GET" {
 			t.Fatalf("%s 响应 = %v", method, w.Result())
 		}
 	}
@@ -102,20 +119,44 @@ func TestParameters(t *testing.T) {
 		"profile?seconds=18446744073709551616", "profile?seconds=%xx", "heap?gc=1", "allocs?seconds=2",
 		"heap?debug=2", "block?debug=x", "goroutine?debug=3", "goroutine?debug=1&debug=2",
 	} {
-		if w := get(h, path); w.Code != 400 {
-			t.Errorf("%s 状态 = %d", path, w.Code)
-		}
+		checkPprofError(t, path, get(h, path), http.StatusBadRequest, "invalid profiling parameters")
 	}
 	checkProfile(t, get(h, "heap?debug=0"))
 	for _, path := range []string{"heap?debug=1", "goroutine?debug=2"} {
 		w := get(h, path)
-		if w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/plain") {
+		if w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/plain") ||
+			w.Result().Header.Get("X-Go-Pprof") != "" {
 			t.Fatalf("%s 响应 = %v", path, w.Result())
 		}
 		if strings.HasPrefix(path, "goroutine") && !strings.Contains(w.Body.String(), "TestParameters") {
 			t.Fatal("缺少当前协程调用栈")
 		}
 	}
+}
+
+type failedSnapshotWriter struct {
+	*httptest.ResponseRecorder
+}
+
+func (w failedSnapshotWriter) Write(p []byte) (int, error) {
+	// 模拟响应刚写出一个字节，客户端就断开连接。
+	n, _ := w.ResponseRecorder.Write(p[:min(1, len(p))])
+	return n, io.ErrClosedPipe
+}
+
+func TestSnapshotWriteFailure(t *testing.T) {
+	h := New()
+	w := failedSnapshotWriter{httptest.NewRecorder()}
+	defer func() {
+		if v := recover(); v != http.ErrAbortHandler {
+			t.Fatalf("快照写出失败应中断响应，得到 %v", v)
+		}
+		if w.Body.Len() != 1 {
+			t.Errorf("写出失败后仍追加了数据，响应长度 %d", w.Body.Len())
+		}
+		checkProfile(t, get(h, "heap"))
+	}()
+	h.ServeHTTP(w, httptest.NewRequest("GET", prefix+"heap", nil))
 }
 
 type deadlineRecorder struct {
@@ -139,8 +180,11 @@ func TestCanceledBeforeCapture(t *testing.T) {
 	for _, path := range []string{"profile", "trace", "heap", "allocs", "goroutine?debug=2", "mutex", "block"} {
 		w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
 		h.ServeHTTP(w, httptest.NewRequestWithContext(ctx, "GET", prefix+path, nil))
-		if w.Body.Len() != 0 || !w.deadline.IsZero() {
-			t.Errorf("请求已取消仍采集 %s，响应 %d 字节，写入期限 %v", path, w.Body.Len(), w.deadline)
+		if w.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s 采集前取消返回 HTTP %d，期望 503", path, w.Code)
+		}
+		if w.Body.Len() != 0 || !w.deadline.IsZero() || w.Result().Header.Get("X-Go-Pprof") != "" {
+			t.Errorf("%s 采集前取消后响应头 %v，正文 %d 字节，写入期限 %v", path, w.Header(), w.Body.Len(), w.deadline)
 		}
 	}
 	checkProfile(t, get(h, "heap"))
@@ -162,8 +206,10 @@ func TestCaptureWriteDeadline(t *testing.T) {
 		w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder(), err: io.ErrClosedPipe}
 		start := time.Now()
 		h.ServeHTTP(w, httptest.NewRequest("GET", prefix+tc.path, nil))
-		if w.Code != http.StatusInternalServerError || trace.IsEnabled() {
-			t.Fatalf("%s 设置写入期限失败时返回 %d，跟踪状态 %t", tc.path, w.Code, trace.IsEnabled())
+		name, _, _ := strings.Cut(tc.path, "?")
+		checkPprofError(t, tc.path, w.ResponseRecorder, http.StatusInternalServerError, "cannot set "+name+" write deadline")
+		if trace.IsEnabled() {
+			t.Fatalf("%s 设置写入期限失败后仍启动了跟踪", tc.path)
 		}
 		if w.deadline.Before(start.Add(tc.timeout)) || w.deadline.After(time.Now().Add(tc.timeout)) {
 			t.Fatalf("%s 写入期限 %v，期望预留 %v", tc.path, w.deadline, tc.timeout)
@@ -203,7 +249,8 @@ func TestTimedProfiles(t *testing.T) {
 	h := New()
 	checkProfile(t, get(h, "profile?seconds=1"))
 	w := get(h, "trace")
-	if w.Code != 200 || !bytes.HasPrefix(w.Body.Bytes(), []byte("go 1.")) || trace.IsEnabled() {
+	if w.Code != 200 || !bytes.HasPrefix(w.Body.Bytes(), []byte("go 1.")) ||
+		w.Result().Header.Get("X-Go-Pprof") != "" || trace.IsEnabled() {
 		t.Fatalf("执行跟踪响应 = %v，长度 %d", w.Result(), w.Body.Len())
 	}
 }
@@ -226,8 +273,9 @@ func TestCaptureBusyAndCancel(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if get(New(), "heap").Code != 429 || get(h, "").Code != 200 {
-		t.Error("采集应跨 Handler 互斥，目录仍应可用")
+	checkPprofError(t, "heap", get(New(), "heap"), http.StatusTooManyRequests, "profiling in progress")
+	if get(h, "").Code != 200 {
+		t.Error("采集期间目录仍应可用")
 	}
 	cancel()
 	select {
@@ -244,17 +292,63 @@ func TestCaptureBusyAndCancel(t *testing.T) {
 	checkProfile(t, get(h, "goroutine"))
 }
 
+type cancelOnWaitContext struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
+func (ctx cancelOnWaitContext) Done() <-chan struct{} {
+	// timed 在启动采集后读取 Done，此时取消无需猜测采集启动耗时。
+	ctx.cancel()
+	return ctx.Context.Done()
+}
+
+func TestCPUProfileCancel(t *testing.T) {
+	h := New()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req := httptest.NewRequestWithContext(cancelOnWaitContext{
+		Context: ctx,
+		cancel:  cancel,
+	}, "GET", prefix+"profile", nil)
+	w := httptest.NewRecorder()
+	start := time.Now()
+	h.ServeHTTP(w, req)
+	if elapsed := time.Since(start); ctx.Err() != context.Canceled || elapsed > 5*time.Second {
+		t.Fatalf("CPU 采集未在取消后提前结束，耗时 %v，错误 %v", elapsed, ctx.Err())
+	}
+	checkProfile(t, w)
+	if err := pprof.StartCPUProfile(io.Discard); err != nil {
+		t.Fatalf("取消后无法重新启动 CPU 采集：%v", err)
+	}
+	pprof.StopCPUProfile()
+	checkProfile(t, get(h, "heap"))
+}
+
 func TestExternalCPUProfile(t *testing.T) {
 	if err := pprof.StartCPUProfile(io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	defer pprof.StopCPUProfile()
-	if status := get(New(), "profile").Code; status != 429 {
-		t.Fatalf("外部 CPU 采集冲突返回 %d", status)
-	}
+	checkPprofError(t, "profile", get(New(), "profile"), http.StatusTooManyRequests, "profiling in progress")
 	if pprof.StartCPUProfile(io.Discard) == nil {
 		t.Fatal("误停了外部采集")
 	}
+}
+
+func TestExternalTrace(t *testing.T) {
+	h := New()
+	if err := trace.Start(io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	w := get(h, "trace")
+	enabled := trace.IsEnabled()
+	trace.Stop()
+	checkPprofError(t, "trace", w, http.StatusTooManyRequests, "profiling in progress")
+	if !enabled {
+		t.Fatal("误停了外部跟踪")
+	}
+	checkProfile(t, get(h, "heap"))
 }
 
 func TestSampling(t *testing.T) {

@@ -8,20 +8,26 @@
 // 默认提供 profile、heap、allocs、goroutine 和 trace，可通过 Config 的 DisableCPU、DisableHeap、
 // DisableAllocs、DisableGoroutine 和 DisableTrace 分别关闭。关闭堆或分配端点不会修改 runtime.MemProfileRate。
 //
-// 采集前跳过已取消的请求。CPU 分析和执行跟踪按请求启动，取消请求会提前结束计时。
+// 采集请求通过校验后，若请求上下文已取消或超时，返回 503，正文为空。
+// CPU 分析和执行跟踪按请求启动，采集过程中取消请求会提前结束计时。
 // profile?seconds=10 采集 10 秒，默认和上限均为 30 秒。trace 默认跟踪 1 秒，最多可请求 5 秒。
 // 写入期限从采集前开始计算。profile 在请求采样时长上预留 3 秒生成、压缩和写出样本，
 // trace 在请求跟踪时长上预留 1 秒写完剩余数据。预留时间不延长采集计时。
 // 宿主若要求更严格的写入期限，应通过请求 Context 的 Deadline 传递。
 // profile 和 trace 会采用更早的请求截止时间。仅在中间件中调用 SetWriteDeadline
 // 设置的期限可能被覆盖。传输超时可能导致结果不完整。
-// 自定义 ResponseWriter 应实现 Unwrap 或 SetWriteDeadline，否则只能依赖宿主的写入超时。
+//
+// 普通快照不单独设置写入期限。宿主应设置写入超时，避免慢客户端长期占用采集名额。
+// 诊断端点建议跳过通用响应压缩中间件。自定义 ResponseWriter 应实现 Unwrap 或
+// SetWriteDeadline，否则只能依赖宿主的写入超时。
 //
 // 快照默认返回二进制样本，debug=1 返回文本。线上优先用默认格式排查协程堆积。
 // goroutine?debug=2 逐个打印堆栈时会暂停业务协程，缓冲区扩容时可能多次暂停，
 // 并产生较多临时内存分配。Go 1.27 会截断超过 64 MiB 的输出。
+//
 // 进程内所有 pprofx Handler 同时仅允许一次采集，繁忙时返回 429。
 // 仅支持 GET，未启用的端点返回 404，非法参数返回 400。
+// 400、405、429 和 500 响应带有 X-Go-Pprof: 1，供 go tool pprof 显示错误详情。
 //
 // # 可选采样
 //

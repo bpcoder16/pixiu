@@ -218,7 +218,9 @@ func checkHealth() error {
 
 ### 运行时诊断
 
-在独立的回环端口上使用 `pprofx.New()`，例如将它作为 `httpserver.New` 的 Handler，监听 `127.0.0.1:6060`，将 `WriteTimeout` 设为 `45 * time.Second`。诊断结果可能包含业务堆栈，避免将端口暴露到公网或通过业务网关转发。
+在独立的回环端口上使用 `pprofx.New()`，例如将它作为 `httpserver.New` 的 Handler，监听 `127.0.0.1:6060`。诊断结果可能包含业务堆栈，避免将端口暴露到公网或通过业务网关转发。
+
+请为诊断服务设置写入超时，避免慢客户端在下载普通快照时长期占用唯一的采集名额。`infra/httpserver` 的 `WriteTimeout` 默认为 15 秒。要完整采集默认的 30 秒 CPU 样本，建议显式设为 `45 * time.Second`，为前置处理和样本写出留出时间。
 
 ```sh
 curl -fsS http://127.0.0.1:6060/debug/pprof/
@@ -230,7 +232,7 @@ curl -fsS -o trace.out 'http://127.0.0.1:6060/debug/pprof/trace?seconds=3'
 go tool trace trace.out
 ```
 
-默认开放 `profile`、`heap`、`allocs`、`goroutine` 和 `trace`。采集前跳过已取消的请求。CPU 采样和执行跟踪按请求启动，取消请求会提前结束计时。需要关闭跟踪端点时使用 `pprofx.NewWithConfig(pprofx.Config{DisableTrace: true})`。链接堆分析能力可能让 Go 保留内存分配采样，关闭端点不会改变 `runtime.MemProfileRate`。
+默认开放 `profile`、`heap`、`allocs`、`goroutine` 和 `trace`。采集请求通过校验后，若请求上下文已取消或超时，返回 `503`，正文为空。CPU 采样和执行跟踪按请求启动，采集过程中取消请求会提前结束计时。需要关闭跟踪端点时使用 `pprofx.NewWithConfig(pprofx.Config{DisableTrace: true})`。链接堆分析能力可能让 Go 保留内存分配采样，关闭端点不会改变 `runtime.MemProfileRate`。
 
 为避免慢客户端长时间占用采集名额，`profile` 和 `trace` 在采集前统一设置响应写入期限。额外预留的时间只用于收尾，不延长采集计时。
 
@@ -249,7 +251,7 @@ defer cancel()
 h.ServeHTTP(w, r.WithContext(ctx))
 ```
 
-包装 `http.ResponseWriter` 时应提供 `Unwrap` 或 `SetWriteDeadline`，否则只能依赖宿主设置的写入超时。超时可能导致文件不完整，请丢弃后重新采集。
+建议让诊断端点跳过通用响应压缩中间件，避免重复压缩已使用 gzip 的二进制 pprof 样本。包装 `http.ResponseWriter` 时应提供 `Unwrap` 或 `SetWriteDeadline`，否则只能依赖宿主设置的写入超时。超时可能导致文件不完整，请丢弃后重新采集。
 
 排查协程堆积时优先使用 `go tool pprof` 读取默认二进制快照。需要逐个查看堆栈时再使用 `goroutine?debug=2`。该模式会暂停业务协程，缓冲区扩容时可能多次暂停并增加临时内存开销。Go 1.27 会截断超过 64 MiB 的输出。
 
