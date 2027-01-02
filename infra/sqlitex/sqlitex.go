@@ -52,25 +52,30 @@ type Config struct {
 	DSN string
 	// JournalMode 设置 SQLite 日志模式；空值沿用 DSN 或驱动默认值。
 	JournalMode JournalMode
-	// BusyTimeout 设置锁等待时间，范围为 0～2147483647 毫秒，零值沿用 DSN 或驱动默认值。
-	// DSN 中 _timeout 优先于 _busy_timeout，显式传入 0 可关闭锁等待。
-	// 驱动等待写锁时可能晚于请求 context 的期限返回。
+	// BusyTimeout 设置锁等待时间，须为 0～2147483647 的整数毫秒。非零时覆盖 DSN。
+	// 零值时先取 DSN 中的 _timeout，缺失时再取 _busy_timeout。
+	// 参数缺失或值为空时沿用驱动默认值，显式传入 0 可关闭锁等待。
+	// 等待写锁时，驱动可能在请求 context 到期后才返回。
 	BusyTimeout time.Duration
 	// Synchronous 设置同步级别；空值沿用 DSN 或驱动默认值。
 	Synchronous SynchronousMode
-	// ForeignKeys 设置是否启用外键；nil 沿用 DSN 或驱动默认值。
+	// ForeignKeys 设置是否启用外键，nil 沿用 DSN 或驱动默认值。依赖外键约束时应显式启用。
 	ForeignKeys *bool
 	// Pool 配置连接池；私有内存库只能使用一个打开连接，内存库不能设置回收时间。
 	Pool Pool
-	// SlowThreshold 是慢查询阈值，零值默认 200 毫秒。
+	// SlowThreshold 是慢查询阈值，零值默认 200 毫秒，负值无效。
+	// 查询无错误且耗时严格超过阈值时记录 Warn。
 	SlowThreshold time.Duration
-	// LogSQL 控制是否为正常查询记录包含 SQL 的 Info 日志；慢查询和错误始终包含 SQL。
+	// LogSQL 控制普通查询的 Info 日志，不影响慢查询和错误日志。
+	// 查询日志仍受 GORM 和 logit 的日志级别过滤。
 	LogSQL bool
-	// InterpolateSQL 控制日志 SQL 是否用参数值替换占位符；开启后可能记录业务数据。
+	// InterpolateSQL 默认关闭，日志中的 SQL 保留占位符。开启后可能记录业务数据。
 	InterpolateSQL bool
 }
 
-// Client 持有一个可并发使用的 GORM SQLite 连接池。
+// Client 管理 SQLite 连接池，支持并发获取独立的 GORM 会话。
+// 零值不可用。复用 New、NewNamed 或 NewDefault 返回的指针，不要复制 Client 值。
+// 所有使用方结束后，独立客户端由创建者调用 Close，命名和默认客户端由应用统一调用 CloseAll。
 type Client struct {
 	db       *gorm.DB
 	pool     *sql.DB
@@ -258,7 +263,8 @@ func classifyMemoryDSN(name string, query url.Values) (memory, private bool, err
 	return false, false, nil
 }
 
-// DB 返回绑定 ctx 的 GORM 会话。
+// DB 返回绑定当前请求 ctx 的 GORM 会话。传入 nil 会 panic。
+// 每次独立操作重新获取会话，不跨请求复用查询链。
 func (c *Client) DB(ctx context.Context) *gorm.DB {
 	if ctx == nil {
 		panic("sqlitex: nil context")

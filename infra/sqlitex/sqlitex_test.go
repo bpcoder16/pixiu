@@ -1173,6 +1173,38 @@ func TestRealGORMQueryLoggingAndInterpolation(t *testing.T) {
 	}
 }
 
+func TestDebugRespectsLogSQL(t *testing.T) {
+	buf, ctx := captureRecords(t)
+	for _, logSQL := range []bool{false, true} {
+		client, err := New(Config{
+			Name:          "local",
+			DSN:           ":memory:",
+			SlowThreshold: time.Hour,
+			LogSQL:        logSQL,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+
+		// 从 Warn 开始，确认 Debug 能启用 Info，但不能绕过 LogSQL。
+		db := client.DB(ctx)
+		warn := db.Session(&gorm.Session{Logger: db.Logger.LogMode(logger.Warn)})
+		buf.Reset()
+		var value int
+		if err := warn.Debug().Raw("SELECT 1").Scan(&value).Error; err != nil || value != 1 {
+			t.Fatalf("LogSQL=%t 时查询结果错误: value=%d err=%v", logSQL, value, err)
+		}
+		records := parseRecords(t, buf)
+		if !logSQL && len(records) != 0 {
+			t.Fatalf("Debug 绕过了 LogSQL=false: %v", records)
+		}
+		if logSQL && (len(records) != 1 || records[0]["level"] != "INFO") {
+			t.Fatalf("LogSQL=true 时 Debug 应输出一条 Info 查询日志: %v", records)
+		}
+	}
+}
+
 func TestScanLoggingRespectsInterpolation(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

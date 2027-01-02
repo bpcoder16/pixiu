@@ -1,8 +1,10 @@
 // Package sqlitex 提供基于 GORM 的 SQLite 单库连接池和统一查询日志。
 //
-// 创建入口只接收 Config，客户端由应用通过 Close 或 CloseAll 显式关闭。
-// 应用启动时创建客户端，查询时传入请求 context；以下示例需导入
-// github.com/bpcoder16/pixiu/infra/sqlitex 和 time：
+// 启动时用 Config 创建并复用 *Client。为业务请求设置合理的超时时间。
+// 每次独立操作用当前请求的 ctx 获取会话，不跨请求复用查询链。
+// 所有使用方结束后，独立实例由创建者调用 Close，命名和默认实例由应用统一调用 CloseAll。
+//
+// 以下示例需导入 github.com/bpcoder16/pixiu/infra/sqlitex 和 time。
 //
 //	foreignKeys := true
 //	client, err := sqlitex.New(sqlitex.Config{
@@ -25,12 +27,17 @@
 //	}
 //	return client.DB(ctx).Create(&record).Error
 //
+// 默认连接池最多打开一条连接。事务回调和 GORM Hook 内应使用传入的 tx。
+// 使用 Rows() 时及时关闭结果集，遍历结束后检查 rows.Err()。单连接下，
+// 持有结果集期间再从同一连接池申请连接会阻塞。
+//
 // 在 DB(ctx) 返回的 GORM 会话上分批写入模型切片，批大小须为正数。
+// 每批的绑定参数总数不能超过 SQLite 单条 SQL 的参数上限。
 //
 //	return client.DB(ctx).CreateInBatches(&records, 500).Error
 //
-// 启用默认事务时，各批共用一个事务。失败后 RowsAffected 可能包含已回滚的行，
-// 重试前应检查输入模型中已回填的 ID 和时间戳。
+// 启用默认事务时，各批共用一个事务。失败后不能用 RowsAffected 推断已提交行数。
+// 重试前应核实提交结果，检查输入模型中已回填的 ID 和时间戳。
 //
 // 多个逻辑库可用 NewNamed 按 Config.Name 登记，再用 Named 取得共享客户端。
 // 使用 lifecycle 统一关闭时，应先登记日志关闭函数，再登记 CloseAll，使日志
@@ -72,13 +79,13 @@
 //
 // 业务仓库负责创建目录、决定迁移时机及配置 SQLite 参数。常用的日志模式、
 // 锁等待时间、同步级别和外键可用 Config 字段设置，其他驱动参数仍可写入 DSN。
-// 默认连接池只有一条连接，事务回调内应继续使用传入的 tx 进行查询。
-// 等待写锁时，驱动可能在请求 context 到期后才返回 SQLITE_BUSY。
-// 请结合请求预算配置 BusyTimeout。LogSQL 控制正常
-// 查询的 Info 日志；错误和慢查询始终记录 SQL。InterpolateSQL 默认关闭，
-// 需要输出展开参数后的 SQL 时可显式开启。已调用 logit.WithStart 的请求会
-// 以 SQLite_<Name> 为前缀自动编号记录下游耗时，供 logit.InfoDuration 汇总。命名客户端由
-// CloseAll 关闭；独立 New 创建的客户端仍由调用方单独关闭。
+// 等待写锁时，驱动可能在请求 context 到期后才返回 SQLITE_BUSY。请结合请求预算配置 BusyTimeout。
+//
+// LogSQL 只控制普通查询的 Info 日志，Debug() 不会绕过此开关。慢查询和错误日志仍受级别过滤。
+// db.Scan 可能在日志过滤前格式化 SQL。InterpolateSQL 默认关闭，开启后即使 LogSQL=false，
+// db.Scan 也可能展开绑定参数。使用 Row().Scan 时须检查 Scan 返回的错误，GORM Trace 已经结束。
+// 调用 logit.WithStart 启用计时后，每次 GORM Trace 都会以 SQLite_<Name> 为前缀自动编号
+// 记录下游耗时，供 logit.InfoDuration 汇总。关闭查询日志不影响计时。
 //
 // 内存库依赖物理连接存活。事务进行中取消或超时可能使 database/sql 自动回滚并
 // 丢弃连接；最后一条连接关闭后，私有或共享内存库的表和已提交数据都会消失。
