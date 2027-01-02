@@ -26,6 +26,7 @@ type Config struct {
 }
 
 // Client 持有一个可并发使用的 Redis 客户端。
+// 零值不可用。复用 New、NewNamed 或 NewDefault 返回的指针，不要复制 Client 值。
 type Client struct {
 	redis    *redis.Client
 	close    sync.Once
@@ -34,7 +35,8 @@ type Client struct {
 
 type startupPingKey struct{}
 
-// New 创建客户端并验活；初始化超时和重试由 Config.Options 控制。
+// New 创建独立客户端并验活。初始化超时和重试由 Config.Options 控制，不另设总期限。
+// New 在建连前校验连接池大小，并在 Options 副本上启用 ContextTimeoutEnabled。
 // 客户端由调用方显式 Close，初始化失败时自动关闭已创建的客户端。
 func New(cfg Config) (*Client, error) {
 	if strings.TrimSpace(cfg.Name) == "" {
@@ -80,13 +82,22 @@ func validatePool(options redis.Options) error {
 			return fmt.Errorf("redisx: invalid %s", setting.name)
 		}
 	}
+	// Pipeline 参数允许负值。关闭独立池后，驱动忽略其最小空闲连接数。
+	if options.PipelinePoolSize > math.MaxInt32 {
+		return errors.New("redisx: invalid PipelinePoolSize")
+	}
+	if options.PipelinePoolSize >= 0 && options.PipelineMinIdleConns > math.MaxInt32 {
+		return errors.New("redisx: invalid PipelineMinIdleConns")
+	}
 	return nil
 }
 
-// Client 返回底层客户端；调用方不能自行关闭它或在运行期修改配置与 Hook。
+// Client 返回底层客户端，运行期不得修改配置与 Hook。
+// 它与 WithTimeout 返回的客户端共享连接池，调用方不得单独关闭其中任何一个。
+// 通过 Conn、EphemeralConn 或 Subscribe 等方法取得的连接或订阅句柄由调用方关闭。
 func (c *Client) Client() *redis.Client { return c.redis }
 
-// Close 关闭连接池；重复调用返回首次关闭结果。
+// Close 关闭独立客户端的连接池，重复调用返回首次关闭结果。命名和默认客户端由 CloseAll 统一关闭。
 func (c *Client) Close() error {
 	c.close.Do(func() { c.closeErr = c.redis.Close() })
 	return c.closeErr

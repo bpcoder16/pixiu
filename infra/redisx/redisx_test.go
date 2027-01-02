@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"slices"
 	"strconv"
@@ -73,6 +74,104 @@ func TestNewValidatesConfig(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if _, err := New(tt.cfg); err == nil {
 				t.Fatal("New 应拒绝无效配置")
+			}
+		})
+	}
+}
+
+func TestValidatePipelinePoolLimits(t *testing.T) {
+	// 合法上限只做静态校验，避免实际创建超大连接池。
+	if err := validatePool(redis.Options{
+		PipelinePoolSize:     math.MaxInt32,
+		PipelineMinIdleConns: math.MaxInt32,
+	}); err != nil {
+		t.Fatalf("应接受 Pipeline 连接池参数上限: %v", err)
+	}
+	if strconv.IntSize == 32 {
+		return
+	}
+	tooLarge := int64(math.MaxInt32) + 1
+	if err := validatePool(redis.Options{
+		PipelinePoolSize:     -1,
+		PipelineMinIdleConns: int(tooLarge),
+	}); err != nil {
+		t.Fatalf("关闭独立池时应忽略 PipelineMinIdleConns: %v", err)
+	}
+
+	for _, tt := range []struct {
+		field   string
+		options redis.Options
+	}{
+		{
+			field:   "PipelinePoolSize",
+			options: redis.Options{PipelinePoolSize: int(tooLarge)},
+		},
+		{
+			field:   "PipelineMinIdleConns",
+			options: redis.Options{PipelineMinIdleConns: int(tooLarge)},
+		},
+	} {
+		t.Run(tt.field, func(t *testing.T) {
+			tt.options.Addr = "test"
+			client, err := New(Config{
+				Name:    "cache",
+				Options: tt.options,
+			})
+			if client != nil {
+				_ = client.Close()
+				t.Fatal("参数越界时不应返回客户端")
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.field) {
+				t.Fatalf("错误应包含配置项 %s，得到 %v", tt.field, err)
+			}
+		})
+	}
+}
+
+func TestNewPipelinePool(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		poolSize int
+		minIdle  int
+		wantPool bool
+	}{
+		{
+			name:     "default",
+			wantPool: true,
+		},
+		{
+			name:     "disabled",
+			poolSize: -1,
+		},
+		{
+			name:     "negative min idle",
+			minIdle:  -1,
+			wantPool: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dialer, _ := pingDialer("+PONG\r\n", false)
+			client, err := New(Config{
+				Name: "cache",
+				Options: redis.Options{
+					Addr:                 "test",
+					Dialer:               dialer,
+					Protocol:             2,
+					DisableIdentity:      true,
+					MaxRetries:           -1,
+					PipelinePoolSize:     tt.poolSize,
+					PipelineMinIdleConns: tt.minIdle,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = client.Close() })
+			if got := client.Client().PoolStats().PipelineStats != nil; got != tt.wantPool {
+				t.Fatalf("独立 Pipeline 池启用状态 = %t，期望 %t", got, tt.wantPool)
+			}
+			if got := client.Client().Options().PipelineMinIdleConns; got != tt.minIdle {
+				t.Fatalf("PipelineMinIdleConns = %d，期望 %d", got, tt.minIdle)
 			}
 		})
 	}
