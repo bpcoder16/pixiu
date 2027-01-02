@@ -1,6 +1,8 @@
 // Package prometheusx 提供独立的 Prometheus 指标注册表和抓取 Handler。
 // 每次 New 创建一个实例，默认采集 Go 运行时和当前进程指标，不合并默认注册表。
 // 宿主负责路由、监听、访问控制和停机。建议只向监控端开放指标路由。
+// 宿主应设置有效的 HTTP 写入超时（如 http.Server.WriteTimeout），
+// 避免慢客户端长期占用抓取名额。
 //
 // # 注册与抓取
 //
@@ -47,8 +49,11 @@
 //
 // Handler 尽力恢复抓取阶段的 panic。响应提交前捕获的采集错误返回 HTTP 500
 // 和固定文本 “metrics collection failed”。流式响应开始后无法改写状态码，
-// 写出失败时通过 http.ErrAbortHandler 中断传输。抓取失败时用请求的 Context
-// 通过 logit 记录 Error 级别的 PrometheusScrapeFailed，err 字段可能含内部信息或堆栈。
+// 写出失败时通过 http.ErrAbortHandler 中断传输。外层 Recovery 中间件捕获
+// http.ErrAbortHandler 时须原样重新抛出，否则客户端可能将不完整的指标响应视为成功。
+//
+// 抓取失败时用请求的 Context 通过 logit 记录 Error 级别的 PrometheusScrapeFailed，
+// err 字段可能含内部信息或堆栈。
 // 注册错误、抓取前取消和并发超限不记录抓取失败日志。
 //
 // 自定义采集器和响应写入器返回的错误必须能安全调用 Error()。
@@ -56,5 +61,5 @@
 // 本次日志可能缺失，Handler 仍会返回 HTTP 500 或中断已开始的响应。
 //
 // 抓取前已取消的请求返回 HTTP 503，响应正文为空，不占用抓取名额。
-// 请求取消无法中止正在执行的 Collect。
+// 写入超时或请求取消均不能强制中止正在执行的 Collect。
 package prometheusx
