@@ -18,6 +18,8 @@ Pixiu 是一个按包使用的 Go 后端基础库。可以从一条结构化日�
 
 **HTTP CookieJar 的兼容性例外**　从 v1.0.26 或更早版本升级时，[`httpcall`](infra/httpcall/doc.go) 默认关闭 CookieJar，复用客户端不会自动保存响应中的 `Set-Cookie`。依赖 Cookie 维持会话的应用须在 `OptResty` 中调用 `r.SetCookieJar(jar)`，不同用户不要共享同一个 Jar。客户端和请求显式设置的 Cookie 仍会发送。
 
+**NATS BackOff 配置兼容性例外**　JetStream 消费者的 `BackOff` 各档时长必须大于零。升级前请检查已有配置，包含零值或负值的声明会导致整批预检失败。
+
 **JSON 解码与 Elasticsearch 响应的兼容性例外**
 
 - 原先使用的 `jsonx.DecodeOne` 已随包移除。处理完整报文时，先检查读取错误，再用标准库 `encoding/json` 的 `json.Unmarshal` 解码。连续读取多个值时，复用同一个 `json.Decoder`。

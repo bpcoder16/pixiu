@@ -1,6 +1,7 @@
 package natsx
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -8,10 +9,124 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bpcoder16/pixiu/logit"
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
+
+func TestDisconnectLogAfterConsumerDrain(t *testing.T) {
+	// 等 SDK 完成重连回调后再主动关闭，避免断连回调还在排队时就进入连接关闭阶段。
+	reconnected := make(chan struct{}, 1)
+	var buf bytes.Buffer
+	writer := registrationWriteFunc(func(p []byte) (int, error) {
+		if bytes.Contains(p, []byte(`"nats_event":"reconnected"`)) {
+			reconnected <- struct{}{}
+		}
+		return buf.Write(p)
+	})
+	logger := logit.MustNew(logit.OptEncoder(logit.DefaultJSONEncoder), logit.OptWriter(logit.NewWriter(writer)))
+	old := logit.Default()
+	logit.SetDefault(logger)
+	t.Cleanup(func() {
+		logit.SetDefault(old)
+		_ = logit.Close(logger)
+	})
+	c := registrationClient(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	c.StopConsumers()
+	if err := c.WaitConsumers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Conn().ForceReconnect(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-reconnected:
+	case <-ctx.Done():
+		t.Fatal("停收后未收到重连日志")
+	}
+	if _, err := c.Conn().Subscribe("ping", func(msg *nats.Msg) {
+		_ = msg.Respond([]byte("pong"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Publish(ctx, "events", nil); err != nil {
+		t.Fatal(err)
+	}
+	if reply, err := c.Request(ctx, "ping", nil); err != nil || string(reply.Data) != "pong" {
+		t.Fatalf("重连后请求失败: %v, %v", reply, err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var warnings int
+	for _, record := range readLogs(t, &buf) {
+		if record["nats_event"] == "disconnected" && record["level"] == "WARN" {
+			warnings++
+		}
+	}
+	if warnings != 1 {
+		t.Fatalf("停收后重连应告警一次，主动关闭不应再告警，实际 %d 次", warnings)
+	}
+}
+
+func TestDisconnectLogDuringClose(t *testing.T) {
+	buf := captureLogs(t)
+	c := registrationClient(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := c.RegisterStreams(ctx, jetstream.StreamConfig{
+		Name:     "NOACK",
+		Subjects: []string{"noack"},
+		Storage:  jetstream.MemoryStorage,
+		NoAck:    true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.PublishJetStreamAsync(ctx, "noack", nil, "event"); err != nil {
+		t.Fatal(err)
+	}
+	// 保留一个在途回调，依次让 Close 停在消费排空和等待 PubAck 两个阶段。
+	c.coreHandlers.Add(1)
+	finish := sync.OnceFunc(c.coreHandlers.Done)
+	defer finish()
+	defer c.JetStream().CleanupPublisher()
+	closed := make(chan error, 1)
+	go func() { closed <- c.Close() }()
+	for !c.closing.Load() {
+		select {
+		case <-ctx.Done():
+			t.Fatal("Close 未开始停收")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	// 直接触发已安装的回调，真实断连会同时清空 SDK 的待确认集合。
+	c.nc.Opts.DisconnectedErrCB(c.nc, errors.New("draining"))
+	finish()
+	for !c.publishClosed.Load() {
+		select {
+		case <-ctx.Done():
+			t.Fatal("Close 未进入等待 PubAck 阶段")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	c.nc.Opts.DisconnectedErrCB(c.nc, errors.New("pending"))
+	c.JetStream().CleanupPublisher()
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	var warnings []any
+	for _, record := range readLogs(t, buf) {
+		if record["nats_event"] == "disconnected" {
+			warnings = append(warnings, record["err"])
+		}
+	}
+	if len(warnings) != 2 || warnings[0] != "draining" || warnings[1] != "pending" {
+		t.Fatalf("等待消费与异步确认时均应记录断连，主动关闭不应告警: %v", warnings)
+	}
+}
 
 func TestJetStreamResumesConsumptionAndAckAfterServerRestart(t *testing.T) {
 	for _, mode := range []string{"idle", "inflight"} {

@@ -21,8 +21,10 @@ type ConsumeConfig struct {
 	// 有效值不得超过 Consumer 配置的非零 MaxRequestBatch。
 	// 服务端 MaxAckPending 和 ACK 等待期限仍由业务 ConsumerConfig 决定。
 	MaxMessages int
-	// ErrorHandler 在模块记录消费运行错误后同步调用；nil 时仅记录日志。
-	// 不得阻塞或在这里调用 Client.Close；心跳丢失后继续拉取，其他迭代器错误终止消费。
+	// ErrorHandler 由调度协程在记录拉取错误后同步调用，nil 时仅记录日志。
+	// 回调不得阻塞、panic 或调用 Client.Close。为避免自锁，不得在回调中调用
+	// 同一客户端的 WaitConsumers 或等待传入句柄的 Closed() 通知。
+	// 心跳丢失后继续拉取，其他迭代器错误终止消费。
 	ErrorHandler jetstream.ConsumeErrHandlerFunc
 }
 

@@ -49,13 +49,17 @@ const (
 type JetStreamHandler func(context.Context, jetstream.Msg) error
 
 // CoreHandler 返回的错误仅记录日志，不重投；panic 恢复后记录堆栈。
+// 消息仅在回调期间借用，返回后组件仍可能读取原消息写日志，不得异步修改原消息。
+// 异步处理或跨回调保留数据时，须先复制所需的 Data 和 Header（含各值切片）。
 // 不得直接或间接调用 runtime.Goexit，否则会终止 SDK 的消费协程。
-// 需要响应时显式调用 Msg.Respond；不得在回调中调用 Client.Close。
+// 需要响应时显式调用 Msg.Respond 或 Msg.RespondMsg。不得在回调中调用 Client.Close。
 type CoreHandler func(context.Context, *nats.Msg) error
 
 // JetStreamConsumer 绑定远端 Pull Consumer 配置、本地消费参数与 handler。
-// Config 必须提供 Durable 并使用 AckExplicitPolicy，且显式配置正值 AckWait 或非空 BackOff；
-// 两者同时配置时 BackOff 优先，Name 非空时必须等于 Durable，DeliverSubject 必须为空。
+// Config 必须提供 Durable 并使用 AckExplicitPolicy，且显式配置正值 AckWait 或非空 BackOff。
+// BackOff 各档时长必须大于零，同时配置 AckWait 时以 BackOff 为准。
+// Name 非空时必须等于 Durable，DeliverSubject 必须为空。
+// 托管拉取不指定优先级组，Config.PriorityGroups 须留空，PriorityPolicy 保持默认值。
 type JetStreamConsumer struct {
 	Stream string
 	// Mode 独立于所属 Stream，零值为 create；upsert 不删除重建 Consumer。
@@ -218,6 +222,8 @@ func (c *Client) RegisterStreamRegistrations(ctx context.Context, specs ...Strea
 // 只在依赖就绪后的启动期串行调用，不与 Close 并发。
 // 通过入口检查后，每个 Client 只允许调用一次；须一次传入全部配置，空清单或失败也不可重试。
 // 本地参数、模式及 (Stream, Durable) 判重在创建或更新本批任何远端 Consumer 前完成。
+// 本地预检不检查 PriorityGroups，配置非空时可能在远端准备完成后才启动失败。
+// 运行期间须保持远端 MaxDeliver、MaxRequestBatch 和 MaxRequestExpires 不变，组件不会动态刷新这些值。
 // create（含零值）同配置复用、冲突报错；upsert 使用完整配置创建或更新，非字段合并。
 // 不可更新的字段由服务端报错，不删除重建；失败不回滚前序远端创建或更新。
 // Stream、Durable 必须非空且无首尾空白；过滤条件允许省略，已提供的主题元素须非空且无首尾空白。

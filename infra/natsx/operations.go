@@ -82,6 +82,7 @@ func (c *Client) Request(ctx context.Context, subject string, data []byte, heade
 }
 
 // PublishJetStream 同步发布并等待服务端 PubAck；messageID 必须非空，不自动生成。
+// 为避免 SDK 编码后 ID 变空或冲突，messageID 应无首尾空白且不含回车或换行。
 // subject 使用原始主题，由 Client 自动添加 namespace 前缀；空 namespace 保持原样。
 // 同一业务事件重试时复用 messageID，不同事件使用不同 ID；去重仅在同一 Stream 的去重窗口内生效。
 // headers 可省略或传入一个 Header（可为 nil），多传返回参数错误；data 允许 nil。
@@ -114,9 +115,11 @@ func (c *Client) PublishJetStream(ctx context.Context, subject string, data []by
 
 // PublishJetStreamAsync 提交消息并返回原生 future；提交成功不表示服务端已持久化。
 // subject 使用原始主题，由 Client 自动添加 namespace 前缀；空 namespace 保持原样。
-// messageID 必须非空，Header 至多一个；复制 data 和 Header，不修改调用方输入。
+// messageID 必须非空，格式与去重规则同 [Client.PublishJetStream]。
+// Header 至多一个，复制 data 和 Header，不修改调用方输入。
 // 调用期间输入不得并发修改，返回后可复用；future.Msg() 是 SDK 持有的消息，不得修改。
-// ctx 仅用于提交前取消检查、追踪和耗时，不撤销已提交消息或控制后续 PubAck 等待。
+// SDK 待确认数满额时，提交会等待空位，超时直接返回 nil 和 jetstream.ErrTooManyStalledMsgs。
+// ctx 仅用于提交前取消检查、追踪和耗时，不中断空位等待，不撤销已提交消息或控制后续 PubAck 等待。
 // 最终结果通过 future.Ok/Err 获取，异步错误同时记录日志；Close 等待已提交的确认。
 func (c *Client) PublishJetStreamAsync(ctx context.Context, subject string, data []byte, messageID string, headers ...nats.Header) (jetstream.PubAckFuture, error) {
 	if err := c.checkOperation(ctx, subject); err != nil {

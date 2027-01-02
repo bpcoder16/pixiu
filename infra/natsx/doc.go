@@ -22,7 +22,7 @@
 // Stream Subjects、Consumer FilterSubject/FilterSubjects、Core Subject 添加原始 namespace.，保留大小写和通配符。
 // 空 queue 保持广播，空过滤条件保持整个 Stream；原始参数先校验，转换不修改调用方配置或主题切片。
 // 其他 SDK 高级字段（如 Mirror、Sources、RePublish、SubjectTransform）原样传递，须自行填写实际值。
-// 不猜测或去重已有前缀；客户端实例名、Handler 名称、messageID 不变。
+// 不猜测或去重已有前缀，客户端实例名、Handler 名称和 messageID 均不加 namespace 前缀。
 // 回调、日志、PubAck 和异步 future 保留真实名称及主题；把回调主题重新传入发送入口会再次添加前缀。
 // Request 回复使用 Msg.Respond/RespondMsg；回复 inbox、JetStream ACK 和管理协议主题保持原样。
 // 原生 Conn()/JetStream() 不添加 namespace，直接操作时须使用完整名称和主题。
@@ -72,6 +72,7 @@
 // 未初始化、名称不存在或 CloseAll 开始后查询会 panic。CloseAll 只关闭已登记实例，
 // 默认实例只关闭一次，并汇总错误；重复调用返回同一次结果。
 // 统一停机先调用 StopConsumers，WaitConsumers(ctx) 等待已接收消息、Handler、ACK 和日志完成。
+// 传入的 ctx 只控制本次等待。WaitConsumers 确认排空后取消消息处理上下文，再返回 nil。
 // Core 注册日志在停收锁外写入，成功和失败日志都纳入实际排空；慢日志不阻塞停收和取消。
 // 停收期间保留共享连接和发布/请求能力，不设独立消费排空期限；托管服务共享 30 秒。
 // 排空超时调用 CancelConsumers，然后继续资源栈回收。StopConsumers 与 Close 复用同一次停收状态。
@@ -118,6 +119,8 @@
 // PublishJetStream 在 data 后要求非空 messageID，再接收可选 Header，不开放 jetstream.PublishOpt。
 // 例如：ack, err := client.PublishJetStream(ctx, "orders.created", payload, eventID)。
 // messageID 不自动生成，覆盖消息 Header 副本的 Nats-Msg-Id；同一事件重试时复用，不同事件使用不同 ID。
+// 同步和异步发布都只检查 messageID 是否为空字符串。为保证去重，应使用无首尾空白且不含回车或换行的 ID。
+// SDK 编码时会裁剪首尾空白并将内部回车、换行替换为空格，可能导致 ID 变空或不同 ID 发生冲突。
 // 发布去重仅在同一 Stream 的去重窗口内生效，不代表消费者业务处理只执行一次。
 // Publish、Request、PublishJetStream 从 meta 读取 logit.LogId，覆盖消息的 X-Log-Id；
 // 缺失或为空时为消息 Header 生成新 ID，不回写调用方 context。
@@ -156,20 +159,23 @@
 // 全空白队列名无效；handler 返回 error，成功时返回 nil。
 // 集中注册入口只应在启动阶段调用，不能从消息回调中追加注册。
 // 注册返回前可能接收消息，handler 依赖的资源应预先就绪。
-// New 不接收外部 ctx；注册入口的 ctx 仅约束准备阶段，消费生命周期由 Client.Close 管理。
-// 托管订阅和消费均由 Client.Close 统一排空；消费注册仅返回启动错误。
+// New 不接收外部 ctx，注册入口的 ctx 仅约束准备阶段。消费注册只返回启动错误。
+// 托管消费可单独排空，也可由 Client.Close 统一排空。
 // 直接关闭、排空原生连接后，不保证封装层的优雅排空及在途回调等待。
-// 每条消息获得独立日志作用域的 ctx，由 Client 在关闭完成或超时后取消；
-// Close 排空期间 ctx 保持有效，仍允许回调发布和请求；回调内不得调用 Close。
+// 每条消息获得独立日志作用域的 ctx。连接永久关闭或 Close 结束时也会取消消息处理上下文。
+// 正常排空期间 ctx 保持有效，仍允许回调发布和请求。回调内不得调用 Close 或等待自身排空。
 // Publish、Request、PublishJetStream 仍接收调用方 ctx，回调内可按需派生 WithTimeout。
 // RegisterJetStreamConsumers 使用 Messages 迭代器和固定 worker；ConsumeConfig.Workers 零值默认 1，负值无效，
 // MaxMessages 为零时等于有效 Workers 的两倍；不开放完整拉取选项。
+// 托管消费不支持优先级组，PriorityGroups 须留空，PriorityPolicy 保持默认值。ValidateRegistrations 不检查此项。
 // 拉取期限固定使用 jetstream.DefaultExpires（当前为 30 秒）。注册时校验声明及服务端有效配置：
 // MaxRequestExpires 为零或不低于默认期限时允许，正值低于默认期限时在创建迭代器前报错。
 // MaxRequestBatch 为零或不低于有效 MaxMessages 时允许，超限时在创建迭代器前报错，不自动缩小预取数量。
-// 调用方须在运行期间保持相关限制不变。
+// 失败时按注册时取得的服务端 MaxDeliver 判断投递次数是否耗尽。运行期间须保持远端 MaxDeliver 和上述两项拉取限制不变。
 // 其余拉取参数由 SDK 按默认规则设置。
-// ErrorHandler 在运行错误日志之后执行；心跳丢失后继续拉取，运行中意外关闭迭代器等终止错误会通知回调，主动停收导致的迭代结束正常收尾。
+// ConsumeConfig.ErrorHandler 在调度协程记录拉取错误后同步执行，不得阻塞、panic、调用 Close 或同步等待本次消费排空。
+// 需要停机时，以非阻塞方式通知应用协调协程后返回。
+// 心跳丢失后继续拉取，运行中意外关闭迭代器等终止错误会通知回调，主动停收导致的迭代结束正常收尾。
 // 多 worker 不保证业务完成顺序，确认和重试由组件按 handler 的返回结果管理。
 //
 // 连接失败可用 errors.Is(err, natsx.ErrConnect) 判断，同时保留原始错误链，
@@ -255,7 +261,7 @@
 // 本地已执行工作和远端资源不回滚。
 // 不同 Client 可共享同一 Durable 分摊消息，服务重启可复用其进度。
 // 每个 Consumer 必须显式配置正值 AckWait 或非空 BackOff，至少一项；两者同时配置时 BackOff 优先。
-// MaxDeliver 为正数时，BackOff 的档数最多为 MaxDeliver，超出时整批预检失败。
+// BackOff 各档时长必须大于零，MaxDeliver 为正数时档数不得超过 MaxDeliver，否则整批预检失败。
 // 无论 RetryDelay 是否为正，都在准备本批远端 Consumer 前检查确认超时配置。
 // 新注册入口默认一个 worker，handler 返回 nil 时 ACK，错误或 panic 且尚有投递次数时按 RetryDelay 决定重投方式；
 // 失败且达到 MaxDeliver 后记录 exhausted，不 ACK/Term/主动 NAK，不自动删除或转入死信队列；
@@ -272,7 +278,8 @@
 //
 // Core 通过 RegisterCoreConsumers(setupCtx, CoreConsumer{...}) 集中注册：
 // Name 必须非空且无首尾空白，同批名称按原值判重；不同 Name 可使用相同 Subject 和 Queue，不同 Client 可使用相同 Name。
-// Queue 为空时广播，否则竞争消费；Handler 返回错误只记日志，不重投，使用 Msg.Respond 显式应答。
+// Queue 为空时广播，否则竞争消费；Handler 返回错误只记日志，不重投，使用 Msg.Respond 或 Msg.RespondMsg 显式应答。
+// CoreHandler 仅在回调期间借用消息。异步处理前须复制所需数据，浅拷贝 nats.Msg 仍会共享 Data 和 Header。
 // DefaultCoreConsumer(name, subject, handler) 构建广播声明，Subscribers 显式设为 1。
 // DefaultCoreQueueConsumer(name, subject, queue, subscribers, handler) 构建同组声明，subscribers 原样写入，注册时零值默认 1。
 // 两者只构建可修改的声明，不建立连接或校验参数；pending 保留零值以沿用 SDK 默认。
@@ -292,7 +299,9 @@
 // PublishJetStreamAsync 的参数与同步方法相同，要求非空 messageID，返回原生 PubAckFuture。
 // 同一事件重试复用 ID，不同事件使用不同 ID；去重仍受同一 Stream 的服务端窗口限制。
 // 异步方法复制 data/Header，不修改原始输入，调用返回后即可复用；不得修改 future.Msg()。
-// ctx 只用于提交前取消检查、日志与追踪，不取消已提交消息，也不控制后续确认等待。
+// 当前 SDK 默认每个 JetStream 上下文最多有 4000 条待确认的异步发布。满额时默认等待空位 200 毫秒，
+// 超时直接返回 jetstream.ErrTooManyStalledMsgs。可用 client.JetStream().PublishAsyncPending() 观察待确认数。
+// ctx 只用于提交前取消检查、日志与追踪，不中断空位等待，不取消已提交消息，也不控制后续确认等待。
 // 先检查方法返回的提交 error，再检查 future.Ok()/Err()；异步错误同时记录日志。
 // async_publish_error 从消息 Header 读取已有的非空 Nats-Msg-Id、X-Log-Id，
 // 分别输出 message_id、logId，缺失时不生成替代 ID，使用 Config.LoggerName 指定的路由。

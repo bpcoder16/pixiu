@@ -338,7 +338,10 @@ func testCorePublishRequestLogs(t *testing.T, logDetails bool) {
 			Name:    "created",
 			Subject: "orders.created",
 			Handler: func(_ context.Context, m *nats.Msg) error {
-				received <- m
+				received <- &nats.Msg{
+					Data:   bytes.Clone(m.Data),
+					Header: cloneHeader(m.Header),
+				}
 				return nil
 			},
 		},
@@ -483,7 +486,10 @@ func TestRequestOptionalHeaders(t *testing.T) {
 		Name:    "request",
 		Subject: "optional.request",
 		Handler: func(_ context.Context, msg *nats.Msg) error {
-			received <- msg
+			received <- &nats.Msg{
+				Data:   bytes.Clone(msg.Data),
+				Header: cloneHeader(msg.Header),
+			}
 			err := msg.Respond([]byte("reply"))
 			if err != nil {
 				t.Error(err)

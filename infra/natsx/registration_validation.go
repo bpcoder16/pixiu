@@ -141,6 +141,12 @@ func validateJetStreamConsumers(specs []JetStreamConsumer) error {
 		if len(spec.Config.BackOff) > 0 && spec.RetryDelay > 0 {
 			return fmt.Errorf("natsx: consumer %q cannot combine BackOff with positive RetryDelay", spec.Config.Durable)
 		}
+		// 服务端可能接受零值并停止检查待确认消息，启动前逐档拒绝无效时长。
+		for j, delay := range spec.Config.BackOff {
+			if delay <= 0 {
+				return fmt.Errorf("natsx: consumer %q/%q BackOff[%d]=%s must be positive", spec.Stream, spec.Config.Durable, j, delay)
+			}
+		}
 		if err := validatePullLimits(spec.Config, registrationConsumeConfig(spec.Consume).MaxMessages); err != nil {
 			return err
 		}

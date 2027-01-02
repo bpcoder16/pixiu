@@ -90,6 +90,8 @@ type Client struct {
 	closing atomic.Bool
 	// publishClosed 在 Close 排空消费后或关闭流程结束时置位，阻止新增发布与请求。
 	publishClosed atomic.Bool
+	// connClosing 仅在主动排空或关闭底层连接前置位，等待消费和 PubAck 时仍须报告断连。
+	connClosing atomic.Bool
 	// streamRegistrationStarted 保证每个 Client 仅尝试一次 Stream 注册，失败不重置。
 	streamRegistrationStarted atomic.Bool
 	// jetStreamRegistrationStarted 保证每个 Client 仅尝试一次 JetStream 消费注册，失败不重置。
@@ -275,8 +277,8 @@ func New(cfg Config, options ...nats.Option) (*Client, error) {
 	)
 	if err != nil {
 		// 初始化失败后的主动清理不应记录意外断连告警。
-		c.closing.Store(true)
 		c.cancelHandlers()
+		c.connClosing.Store(true)
 		nc.Close()
 		return nil, fmt.Errorf("natsx: create JetStream context: %w", err)
 	}
@@ -287,10 +289,10 @@ func New(cfg Config, options ...nats.Option) (*Client, error) {
 
 func (c *Client) installCallbacks(opts *nats.Options, asyncErrorHandler nats.ErrHandler) {
 	// DisconnectedErrCB：当前连接断开时触发，如网络中断、服务端关闭或心跳超时；后续可能重连。
-	// 主动关闭也可能触发且 err 为 nil；Client.Close 期间通过 closing 标记抑制断连告警。
+	// 主动关闭连接也可能触发此回调，单独停收消费时仍应记录意外断连。
 	// 使用此回调后，旧版 DisconnectedCB 保持 nil。
 	opts.DisconnectedErrCB = func(_ *nats.Conn, err error) {
-		if !c.closing.Load() {
+		if !c.connClosing.Load() {
 			c.logState(logit.WarnLevel, "disconnected", "", err)
 		}
 	}
@@ -376,6 +378,7 @@ func (c *Client) close() error {
 		return c.forceClose()
 	}
 	if !c.nc.IsClosed() {
+		c.connClosing.Store(true)
 		if err := c.nc.Drain(); err != nil {
 			c.nc.Close()
 			return fmt.Errorf("natsx: drain: %w", err)
@@ -425,7 +428,10 @@ func (c *Client) StopConsumers() {
 	})
 }
 
-// WaitConsumers 等待消费回调、确认和日志（含 Core 注册日志）完成；期限只控制等待，不自动取消业务。
+// WaitConsumers 等待托管消费回调、消息确认和日志（含 Core 注册日志）完成。
+// 本方法不发起停收，须先调用 [Client.StopConsumers] 或 [Client.CancelConsumers]。
+// ctx 必须非 nil，仅控制本次等待。返回 ctx.Err() 时不主动取消在途业务，可再次等待。
+// 排空后先取消消息处理上下文，再返回 nil。本方法不关闭共享连接。
 func (c *Client) WaitConsumers(ctx context.Context) error {
 	if ctx == nil {
 		return errors.New("natsx: nil wait context")
@@ -461,6 +467,7 @@ func (c *Client) CancelConsumers() {
 
 func (c *Client) forceClose() error {
 	c.publishClosed.Store(true)
+	c.connClosing.Store(true)
 	c.nc.Close()
 	// 关闭连接不会立即结束 SDK 的待确认 future，显式清理，避免继续等待原有确认超时。
 	c.js.CleanupPublisher()

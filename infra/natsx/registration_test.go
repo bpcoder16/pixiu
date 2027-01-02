@@ -103,6 +103,39 @@ func TestValidateRegistrationsStreamDuplicateWindow(t *testing.T) {
 	}
 }
 
+func TestValidateRegistrationsBackOffDurations(t *testing.T) {
+	spec := DefaultJetStreamConsumer("EVENTS", "worker", func(context.Context, jetstream.Msg) error { return nil })
+	for _, tc := range []struct {
+		ackWait time.Duration
+		backOff []time.Duration
+	}{
+		{time.Minute, nil},
+		{time.Minute, []time.Duration{}},
+		{0, []time.Duration{time.Second}},
+		{time.Minute, []time.Duration{time.Second, 5 * time.Second, 10 * time.Second}},
+		{time.Minute, []time.Duration{5 * time.Second, 2 * time.Second, time.Second}},
+		{time.Minute, []time.Duration{time.Second, time.Second}},
+	} {
+		spec.Config.AckWait = tc.ackWait
+		spec.Config.BackOff = tc.backOff
+		if err := ValidateRegistrations(nil, []JetStreamConsumer{spec}, nil); err != nil {
+			t.Errorf("AckWait=%v BackOff=%v 应通过预检: %v", tc.ackWait, tc.backOff, err)
+		}
+	}
+
+	for _, invalid := range []time.Duration{0, -time.Second} {
+		for i := range 3 {
+			spec.Config.BackOff = []time.Duration{time.Second, 2 * time.Second, 3 * time.Second}
+			spec.Config.BackOff[i] = invalid
+			want := fmt.Sprintf(`"EVENTS"/"worker" BackOff[%d]=%s`, i, invalid)
+			err := ValidateRegistrations(nil, []JetStreamConsumer{spec}, nil)
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("预检错误应包含 %s，得到 %v", want, err)
+			}
+		}
+	}
+}
+
 func TestValidateRegistrationsBackOffMaxDeliver(t *testing.T) {
 	spec := DefaultJetStreamConsumer("EVENTS", "worker", func(context.Context, jetstream.Msg) error { return nil })
 	spec.Config.BackOff = []time.Duration{time.Second, 2 * time.Second}
@@ -1386,6 +1419,24 @@ func TestRegistrationRejectsInvalidRetryConfigBeforePreparingBatch(t *testing.T)
 			retryDelay: time.Second,
 			wantError:  "BackOff with positive RetryDelay",
 		},
+		{
+			name:      "zero first backoff",
+			ackWait:   time.Minute,
+			backOff:   []time.Duration{0},
+			wantError: "BackOff[0]=0s",
+		},
+		{
+			name:      "zero last backoff",
+			ackWait:   time.Minute,
+			backOff:   []time.Duration{time.Second, 0},
+			wantError: "BackOff[1]=0s",
+		},
+		{
+			name:      "negative backoff",
+			ackWait:   time.Minute,
+			backOff:   []time.Duration{time.Second, -time.Second},
+			wantError: "BackOff[1]=-1s",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			captureLogs(t)
@@ -1408,12 +1459,19 @@ func TestRegistrationRejectsInvalidRetryConfigBeforePreparingBatch(t *testing.T)
 				},
 				Handler: func(context.Context, jetstream.Msg) error { return nil },
 			}
+			existing := first
+			existing.Config.Durable = "existing"
+			if _, err := c.JetStream().CreateConsumer(ctx, existing.Stream, existing.Config); err != nil {
+				t.Fatal(err)
+			}
+			existing.Mode = ConsumerModeUpsert
+			existing.Config.AckWait = 2 * time.Minute
 			second := first
 			second.Config.Durable = "second"
 			second.Config.AckWait = test.ackWait
 			second.Config.BackOff = test.backOff
 			second.RetryDelay = test.retryDelay
-			if err := c.RegisterJetStreamConsumers(ctx, first, second); err == nil || !strings.Contains(err.Error(), test.wantError) {
+			if err := c.RegisterJetStreamConsumers(ctx, first, existing, second); err == nil || !strings.Contains(err.Error(), test.wantError) {
 				t.Fatalf("未拒绝无效的重投配置: %v", err)
 			}
 			if len(c.jetStreamConsumers) != 0 {
@@ -1421,6 +1479,16 @@ func TestRegistrationRejectsInvalidRetryConfigBeforePreparingBatch(t *testing.T)
 			}
 			if _, err := c.JetStream().Consumer(ctx, "ACK_CONFIG", "first"); !errors.Is(err, jetstream.ErrConsumerNotFound) {
 				t.Fatalf("重投配置校验失败仍创建了前面的 Consumer: %v", err)
+			}
+			consumer, err := c.JetStream().Consumer(ctx, existing.Stream, existing.Config.Durable)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := consumer.CachedInfo().Config.AckWait; got != time.Minute {
+				t.Fatalf("重投配置校验失败仍更新了已有 Consumer 的 AckWait: %v", got)
+			}
+			if err := c.RegisterJetStreamConsumers(ctx); err == nil || !strings.Contains(err.Error(), "already called") {
+				t.Fatalf("预检失败的注册应占用次数: %v", err)
 			}
 		})
 	}
